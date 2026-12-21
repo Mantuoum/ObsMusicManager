@@ -177,9 +177,10 @@ budget upward must say so in its plan entry.
 
 ### UI layout variations (decided before M2 is built)
 
-The sketch is the starting point, not a mandate. Before the final layout is built,
+The sketch is the starting point, not a mandate. **Right after the Rune spike (M0)**,
 produce **3–4 variations** as headless Rune snapshots (PNG, dummy data) and let the
-user pick one for the MVP. Themes and styling stay SoundDeck-like in all of them.
+user pick one for the MVP, so the choice is made before any real UI is built. Themes
+and styling stay SoundDeck-like in all of them.
 
 | Variant | Shape | Best for |
 | --- | --- | --- |
@@ -206,6 +207,8 @@ recorded here and becomes the default dock layout.
       every scene; `SetInputAudioMonitorType(none)`; verify tone in OBS meter only
 - [ ] Verify: inaudible in speakers and in a Discord screen share; audible with
       Monitor and Output; survives scene switches
+- [ ] Render 3–4 layout variations (V1–V4, §6) headlessly from Rune with dummy data →
+      user picks the MVP layout
 - [ ] Write findings into `docs/AUDIO_ROUTING.md` and note measured numbers
 
 ### M1 — Core, no UI
@@ -222,7 +225,7 @@ recorded here and becomes the default dock layout.
       output captured and asserted; real OBS smoke run
 
 ### M2 — UI shell
-- [ ] Present 3–4 UI layout variations as headless snapshots (§6) → user picks the MVP layout
+- [ ] Build the chosen layout variant as the default dock layout
 - [ ] Rune app: undecorated window, custom titlebar, File and Docks menus, window buttons
 - [ ] `Dock` workspace with Library / Scene Playlist / Scenes; maximize/restore per panel
 - [ ] Dock layout persistence + Reset docks
