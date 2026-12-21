@@ -1,25 +1,36 @@
-//! Library panel: search, filters, Discord-style collapsible groups, multi-select rows,
+//! Library panel: search, filters, Discord-style collapsible groups, multi-select rows/cards,
 //! footer actions (add to playlist / new group / delete) and inline URL + group inputs.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use rune::{
-    col, el, icon, row, text, Color, Cursor, El, FileDialogOptions, Mods, ScrollSpec, TextEdit, Tx,
+    col, el, icon, row, text, Color, Cursor, DragPayload, El, FileDialogOptions, Mods, ScrollSpec,
+    TextEdit, Tx,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize as CS, Kit, Menu, MenuItem, Select, SelectAppearance,
     SelectOption, TextInput,
 };
 
-use super::theme::Pal;
+use super::theme::{Heights, Pal, Radius, Space};
 use super::widgets::{self, *};
 use super::{
-    panel_header, playlist_for_scene, toast, toggle_select, AppState, Confirm, LibraryFilter,
-    PanelId,
+    mark_pane, panel_header, playlist_for_scene, toast, toggle_select, AppState, Confirm,
+    LibraryFilter, PanelId,
 };
-use crate::api::{Command, Group, GroupId, PlayState, Track, TrackId};
+use crate::api::{Command, Group, GroupId, ItemView, PlayState, Track, TrackId};
 use rune_kit::ScrollBar as _;
+
+/// Payload of an in-app drag from the Library panel (a track row/card or the current
+/// selection) so the Scene Playlist panel can add those tracks on drop.
+#[derive(Clone, Debug)]
+pub struct LibraryDrag {
+    pub track_ids: Vec<TrackId>,
+}
+
+/// Width of a library box-view card (fits `Heights::COVER_GRID` art plus padding/border).
+const CARD_W: f32 = 124.0;
 
 /// One displayed section of the library (a group, or `Ungrouped` when `group` is `None`).
 pub(super) struct Section<'a> {
@@ -170,7 +181,7 @@ fn submit_url(s: &mut AppState, tx: &mut Tx) {
     toast(
         s,
         tx,
-        "YouTube URL queued — yt-dlp resolves it in the background",
+        "YouTube URL queued \u{2014} yt-dlp resolves it in the background",
     );
 }
 
@@ -247,11 +258,87 @@ fn open_files_dialog(_s: &mut AppState, tx: &mut Tx) {
     });
 }
 
+/// Payload for dragging a library track: the whole selection when the dragged track is part of
+/// it, otherwise just the dragged track.
+fn library_drag(s: &AppState, id: TrackId) -> DragPayload {
+    let track_ids = if s.library_selection.contains(&id) {
+        s.selected_ids()
+    } else {
+        vec![id]
+    };
+    DragPayload::new(LibraryDrag { track_ids })
+}
+
+/// Drag preview label: the selection count when dragging a multi-selection, else the title.
+fn drag_label(s: &AppState, selected: bool, title: &str) -> String {
+    if selected && s.library_selection.len() > 1 {
+        format!("{} tracks", s.library_selection.len())
+    } else {
+        title.to_string()
+    }
+}
+
+fn track_help(t: &Track) -> String {
+    let mut help = format!(
+        "{}\n{}",
+        t.title,
+        if t.is_youtube() {
+            "YouTube"
+        } else {
+            "Local file"
+        }
+    );
+    if let Some(ch) = &t.channel {
+        help.push_str(&format!("\nChannel: {ch}"));
+    }
+    if let Some(path) = t.local_path() {
+        help.push_str(&format!("\n{}", path.display()));
+    }
+    if let Some(url) = t.youtube_url() {
+        help.push_str(&format!("\n{url}"));
+    }
+    help.push_str("\nDrag to a playlist to add");
+    help
+}
+
+fn kind_tag(t: &Track, k: &Kit, p: &Pal) -> El {
+    if t.is_youtube() {
+        pill("YT", p.red.alpha(0.16), p.red_text(), k.ty.small_medium)
+    } else {
+        pill(
+            "FILE",
+            p.purple.alpha(0.16),
+            p.purple_text(),
+            k.ty.small_medium,
+        )
+    }
+}
+
+fn playing_indicator(s: &AppState, t: &Track, p: &Pal) -> Option<El> {
+    let pb = &s.snap().playback;
+    if pb.track_id == Some(t.id) && pb.state != PlayState::Stopped {
+        Some(
+            icon(
+                if pb.state == PlayState::Paused {
+                    &widgets::PAUSE
+                } else {
+                    &widgets::PLAY
+                },
+                10.0,
+            )
+            .color(p.accent),
+        )
+    } else {
+        None
+    }
+}
+
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let snap = s.snap();
     let lib = &snap.library;
     let selected_scene = s.selected_scene.clone();
     let scene_pl = playlist_for_scene(snap, selected_scene.as_deref());
+    let box_view = snap.settings.library_view == ItemView::Box;
 
     let mut root = col()
         .key("panel-library")
@@ -308,9 +395,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         row()
             .key("library-toolbar-top")
             .w_full()
-            .px(8.0)
-            .pt(8.0)
-            .gap(4.0)
+            .px(Space::MD)
+            .pt(Space::MD)
+            .gap(Space::XS)
             .center_y()
             .child(search_wrap)
             .child(filter_select),
@@ -320,9 +407,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let actions = row()
         .key("library-actions")
         .w_full()
-        .px(8.0)
-        .pt(6.0)
-        .gap(6.0)
+        .px(Space::MD)
+        .pt(Space::SM)
+        .gap(Space::SM)
         .flex_wrap()
         .center_y()
         .child(
@@ -379,9 +466,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             row()
                 .key("url-row")
                 .w_full()
-                .px(8.0)
-                .pt(6.0)
-                .gap(6.0)
+                .px(Space::MD)
+                .pt(Space::SM)
+                .gap(Space::SM)
                 .center_y()
                 .child(
                     el().key("url-input-wrap").grow(1.0).min_w(0.0).child(
@@ -420,9 +507,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             row()
                 .key("group-create-row")
                 .w_full()
-                .px(8.0)
-                .pt(6.0)
-                .gap(6.0)
+                .px(Space::MD)
+                .pt(Space::SM)
+                .gap(Space::SM)
                 .center_y()
                 .child(
                     el().key("group-input-wrap").grow(1.0).min_w(0.0).child(
@@ -456,7 +543,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         );
     }
 
-    // Body: list or empty state
+    // Body: list/grid or empty state
     let query = s.library_query();
     let searching = !query.is_empty();
     let sections = s.library_sections();
@@ -470,8 +557,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .center()
-                .gap(8.0)
-                .px(18.0)
+                .gap(Space::MD)
+                .px(Space::XL)
                 .child(icon(&widgets::MUSIC, 28.0).color(p.faint))
                 .child(text("Your library is empty").font(k.ty.ui_medium).color(p.text))
                 .child(
@@ -482,14 +569,18 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 ),
         );
     } else {
-        let mut rows = col().key("library-rows").w_full().min_w(0.0).gap(1.0);
+        let mut rows = col()
+            .key("library-rows")
+            .w_full()
+            .min_w(0.0)
+            .gap(Space::XXS);
 
         if shown == 0 && searching {
             rows = rows.child(
                 row()
                     .key("library-no-match")
                     .w_full()
-                    .h(48.0)
+                    .py(Space::XL)
                     .center()
                     .child(
                         text(format!(
@@ -514,13 +605,19 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                                     .font(k.ty.small)
                                     .color(p.faint)
                                     .wrap()
-                                    .px(8.0)
-                                    .py(4.0),
+                                    .px(Space::MD)
+                                    .py(Space::XS),
                             );
                         }
-                        for t in sec.tracks {
-                            rows = rows.child(track_row(s, t, k, p));
-                        }
+                        rows = push_tracks(
+                            rows,
+                            &sec.tracks,
+                            box_view,
+                            format!("library-grid-g{}", g.id),
+                            s,
+                            k,
+                            p,
+                        );
                     }
                 }
                 None => {
@@ -530,9 +627,15 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     if !lib.groups.is_empty() || !sec.tracks.is_empty() {
                         rows = rows.child(ungrouped_header(sec.tracks.len(), k, p));
                     }
-                    for t in sec.tracks {
-                        rows = rows.child(track_row(s, t, k, p));
-                    }
+                    rows = push_tracks(
+                        rows,
+                        &sec.tracks,
+                        box_view,
+                        "library-grid-ungrouped".to_string(),
+                        s,
+                        k,
+                        p,
+                    );
                 }
             }
         }
@@ -542,8 +645,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .px(6.0)
-                .py(6.0)
+                .px(Space::SM)
+                .py(Space::SM)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -559,7 +662,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         let mut top = row()
             .key("sel-top")
             .w_full()
-            .gap(6.0)
+            .gap(Space::SM)
             .center_y()
             .child(
                 text(format!("{count} selected"))
@@ -594,7 +697,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         let mut bottom = row()
             .key("sel-bottom")
             .w_full()
-            .gap(6.0)
+            .gap(Space::SM)
             .flex_wrap()
             .center_y();
         // "Add to..." menu listing every playlist
@@ -665,9 +768,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             col()
                 .key("selection-footer")
                 .w_full()
-                .px(8.0)
-                .py(6.0)
-                .gap(6.0)
+                .px(Space::MD)
+                .py(Space::SM)
+                .gap(Space::SM)
                 .fill(p.panel_deep)
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
                 .child(top)
@@ -675,7 +778,41 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         );
     }
 
-    root
+    mark_pane(root, PanelId::Library)
+}
+
+/// Appends one section's tracks to `rows`: either a wrapping grid of box cards or list rows.
+fn push_tracks(
+    rows: El,
+    tracks: &[&Track],
+    box_view: bool,
+    grid_key: String,
+    s: &AppState,
+    k: &Kit,
+    p: &Pal,
+) -> El {
+    if box_view {
+        if tracks.is_empty() {
+            return rows;
+        }
+        let mut grid = row()
+            .key(grid_key)
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .items_start()
+            .gap(Space::MD);
+        for t in tracks {
+            grid = grid.child(track_card(s, t, k, p));
+        }
+        rows.child(grid)
+    } else {
+        let mut rows = rows;
+        for t in tracks {
+            rows = rows.child(track_row(s, t, k, p));
+        }
+        rows
+    }
 }
 
 fn group_header(
@@ -694,8 +831,8 @@ fn group_header(
         .key(format!("lib-group-{}", g.id))
         .w_full()
         .min_w(0.0)
-        .h(28.0)
-        .gap(4.0)
+        .h(Heights::BUTTON_SM)
+        .gap(Space::XS)
         .center_y();
 
     if renaming {
@@ -713,7 +850,7 @@ fn group_header(
                     .key(format!("group-rename-input-{}", g.id)),
             );
         return outer
-            .px(2.0)
+            .px(Space::XXS)
             .child(wrap)
             .child(
                 icon_btn(&widgets::CHECK, "Save group name")
@@ -734,11 +871,11 @@ fn group_header(
         .key(format!("lib-group-toggle-{}", g.id))
         .grow(1.0)
         .min_w(0.0)
-        .h(26.0)
-        .px(4.0)
-        .gap(4.0)
+        .h(Heights::BUTTON_SM)
+        .px(Space::XS)
+        .gap(Space::XS)
         .center_y()
-        .radius(5.0)
+        .radius(Radius::MD)
         .cursor(Cursor::Pointer)
         .hover(p.hover())
         .press(p.press())
@@ -823,9 +960,9 @@ fn ungrouped_header(count: usize, k: &Kit, p: &Pal) -> El {
     row()
         .key("lib-group-ungrouped")
         .w_full()
-        .h(26.0)
-        .px(4.0)
-        .gap(4.0)
+        .h(Heights::BUTTON_SM)
+        .px(Space::XS)
+        .gap(Space::XS)
         .center_y()
         .child(el().w(11.0))
         .child(text("Ungrouped").font(k.ty.small_medium).color(p.muted))
@@ -834,62 +971,17 @@ fn ungrouped_header(count: usize, k: &Kit, p: &Pal) -> El {
 }
 
 fn track_row(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
-    let snap = s.snap();
-    let pb = &snap.playback;
     let selected = s.library_selection.contains(&t.id);
-    let playing = pb.track_id == Some(t.id) && pb.state != PlayState::Stopped;
     let id = t.id;
-
-    let tag = if t.is_youtube() {
-        pill("YT", p.red.alpha(0.16), p.red_text(), k.ty.small_medium)
-    } else {
-        pill(
-            "FILE",
-            p.purple.alpha(0.16),
-            p.purple_text(),
-            k.ty.small_medium,
-        )
-    };
-
-    let indicator = if playing {
-        Some(
-            icon(
-                if pb.state == PlayState::Paused {
-                    &widgets::PAUSE
-                } else {
-                    &widgets::PLAY
-                },
-                10.0,
-            )
-            .color(p.accent),
-        )
-    } else {
-        None
-    };
-
-    let mut help = format!(
-        "{}\n{}",
-        t.title,
-        if t.is_youtube() {
-            "YouTube"
-        } else {
-            "Local file"
-        }
-    );
-    if let Some(ch) = &t.channel {
-        help.push_str(&format!("\nChannel: {ch}"));
-    }
-    if let Some(path) = t.local_path() {
-        help.push_str(&format!("\n{}", path.display()));
-    }
-    if let Some(url) = t.youtube_url() {
-        help.push_str(&format!("\n{url}"));
-    }
+    let indicator = playing_indicator(s, t, p);
+    let tag = kind_tag(t, k, p);
+    let help = track_help(t);
+    let label = drag_label(s, selected, &t.title);
 
     pressable_row(format!("lib-track-{}", t.id), p)
-        .h(32.0)
-        .px(6.0)
-        .gap(6.0)
+        .h(Heights::ROW)
+        .px(Space::SM)
+        .gap(Space::SM)
         .center_y()
         .fill(if selected {
             p.selected_fill()
@@ -909,10 +1001,20 @@ fn track_row(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
         .a11y_selected(selected)
         .help(help)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.selected_pane = PanelId::Library;
             let mods = tx.mods();
             s.select_track(id, mods);
         })
+        .on_drag_payload(move |s: &AppState| Some(library_drag(s, id)))
+        .drag_preview_label(label)
         .child(indicator_slot(indicator))
+        .child(cover_el(
+            s.cover_for(t.id),
+            Heights::COVER_LIST,
+            Radius::SM,
+            k,
+            p,
+        ))
         .child(tag)
         .child(
             text(t.title.clone())
@@ -935,4 +1037,81 @@ fn track_row(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
             .w(42.0)
             .nowrap(),
         )
+}
+
+fn track_card(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
+    let selected = s.library_selection.contains(&t.id);
+    let id = t.id;
+    let indicator = playing_indicator(s, t, p);
+    let tag = kind_tag(t, k, p);
+    let help = track_help(t);
+    let label = drag_label(s, selected, &t.title);
+
+    let mut meta = row()
+        .key(format!("lib-card-meta-{}", t.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::XS)
+        .center_y();
+    if let Some(ind) = indicator {
+        meta = meta.child(ind);
+    }
+    meta = meta.child(tag).child(el().grow(1.0)).child(
+        text(
+            t.duration_ms
+                .map(format_ms)
+                .unwrap_or_else(|| "--:--".to_string()),
+        )
+        .key("duration")
+        .font(k.ty.small)
+        .color(p.muted)
+        .nowrap(),
+    );
+
+    col()
+        .key(format!("lib-card-{}", t.id))
+        .w(CARD_W)
+        .gap(Space::XS)
+        .padding(Space::SM)
+        .radius(Radius::LG)
+        .fill(if selected { p.selected_fill() } else { p.card })
+        .border(
+            if selected { 1.5 } else { 1.0 },
+            if selected {
+                p.accent.alpha(0.55)
+            } else {
+                p.border_soft
+            },
+        )
+        .hover(p.hover())
+        .press(p.press())
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .role("option")
+        .label(t.title.clone())
+        .a11y_selected(selected)
+        .help(help)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.selected_pane = PanelId::Library;
+            let mods = tx.mods();
+            s.select_track(id, mods);
+        })
+        .on_drag_payload(move |s: &AppState| Some(library_drag(s, id)))
+        .drag_preview_label(label)
+        .child(cover_el(
+            s.cover_for(t.id),
+            Heights::COVER_GRID,
+            Radius::MD,
+            k,
+            p,
+        ))
+        .child(
+            text(t.title.clone())
+                .key("title")
+                .font(k.ty.ui_medium)
+                .color(p.text)
+                .truncate()
+                .help(t.title.clone()),
+        )
+        .child(meta)
 }

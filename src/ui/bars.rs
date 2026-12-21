@@ -6,7 +6,7 @@ use rune_kit::{
     SegmentedControl, Slider, Spinner,
 };
 
-use super::theme::Pal;
+use super::theme::{Heights, Pal, Radius, Space};
 use super::widgets::{self, *};
 use super::{
     active_playlist_id, playlist_by_id, playlist_for_scene, sync_drafts, AppState, Screen,
@@ -15,6 +15,10 @@ use super::{
 use crate::api::{Command, LogLine, PlayState, PlaybackMode};
 
 /// Full-width transport bar below the dock workspace.
+///
+/// Two rows: a full-width seek/progress row on top, then a three-column row with now-playing
+/// on the left, previous / play / stop / next exactly centered (left and right columns share
+/// equal `grow(1.0)` flex), and mode + volume on the right.
 pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let snap = s.snap();
     let pb = &snap.playback;
@@ -60,7 +64,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .key("now-playing-title-row")
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(Space::SM)
         .center_y()
         .child(
             text(title.clone())
@@ -82,11 +86,11 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .role("status")
                 .label(format!("Playback error: {err}"))
                 .shrink()
-                .gap(4.0)
-                .px(6.0)
-                .h(18.0)
+                .gap(Space::XS)
+                .px(Space::SM)
+                .h(Space::XL)
                 .center()
-                .radius(5.0)
+                .radius(Radius::SM)
                 .fill(p.red.alpha(0.16))
                 .border(1.0, p.red.alpha(0.55))
                 .help(err.clone())
@@ -105,7 +109,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .key("now-playing")
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(Space::XXS)
         .child(title_row)
         .child(
             text(subtitle.clone())
@@ -116,7 +120,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .help(subtitle),
         );
 
-    // Seek / progress column (idle when nothing is playing)
+    // Row 1: seek / progress (idle when nothing is playing).
     let duration = if nothing {
         None
     } else {
@@ -127,7 +131,15 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     } else {
         s.scrubbing_ms.unwrap_or(pb.position_ms)
     };
-    let seek_row: El = match duration {
+    let elapsed_text = match duration {
+        Some(d) => format_ms(pos_ms.min(d)),
+        None => format_ms(pos_ms),
+    };
+    let total_text = match duration {
+        Some(d) => format_ms(d),
+        None => "--:--".to_string(),
+    };
+    let seek_slider: El = match duration {
         Some(dur) => {
             let pos_secs = (pos_ms.min(dur) as f32) / 1000.0;
             let dur_secs = (dur as f32) / 1000.0;
@@ -146,40 +158,49 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     }
                 })
                 .build(k)
+                .grow(1.0)
+                .min_w(0.0)
         }
         None => row()
             .key("seek-inert")
-            .w_full()
-            .h(18.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(Space::XL)
             .center_y()
-            .child(el().w_full().h(6.0).radius(3.0).fill(p.card_hover)),
+            .child(
+                el().w_full()
+                    .h(Space::SM)
+                    .radius(Radius::SM)
+                    .fill(p.card_hover),
+            ),
     };
-    let time_text = match duration {
-        Some(d) => format!("{} / {}", format_ms(pos_ms.min(d)), format_ms(d)),
-        None => format!("{} / --:--", format_ms(pos_ms)),
-    };
-    let seek_col = col()
+    let seek_row = row()
         .key("seek")
-        .grow(1.15)
-        .min_w(150.0)
-        .gap(0.0)
-        .justify_center()
-        .child(seek_row)
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::MD)
+        .center_y()
         .child(
-            row()
-                .key("seek-times")
-                .w_full()
-                .justify_between()
-                .child(
-                    text(time_text.clone())
-                        .key("elapsed")
-                        .font(k.ty.small)
-                        .color(p.muted),
-                )
-                .child(text("Seek").font(k.ty.small).color(p.faint)),
+            row().w(48.0).justify_end().center_y().child(
+                text(elapsed_text)
+                    .key("elapsed")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .nowrap(),
+            ),
+        )
+        .child(seek_slider)
+        .child(
+            row().w(48.0).center_y().child(
+                text(total_text)
+                    .key("duration")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .nowrap(),
+            ),
         );
 
-    // Mode toggle (per played playlist)
+    // Row 2: controls.
     let mode = active_pl.map(|pl| pl.mode).unwrap_or(PlaybackMode::Shuffle);
     let mode_idx = if mode == PlaybackMode::Ordered { 1 } else { 0 };
     let mode_pick_id = active_id;
@@ -206,7 +227,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     };
     let play_btn = IconButton::new(play_icon)
         .label(play_label)
-        .help(format!("{play_label} (Space)"))
+        .help(format!("{play_label} (Space, Ctrl+Alt+P)"))
         .variant(IconButtonVariant::Contrast)
         .disabled(!has_live)
         .on_press(|s: &mut AppState| s.send(Command::TogglePause))
@@ -215,7 +236,8 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
 
     let buttons = row()
         .key("transport-buttons")
-        .gap(2.0)
+        .shrink()
+        .gap(Space::SM)
         .center_y()
         .child(
             icon_btn_ghost(&widgets::PREV, "Previous track")
@@ -240,7 +262,6 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .key("transport-next"),
         );
 
-    // Volume
     let vol = s
         .volume_drag
         .unwrap_or(snap.settings.volume)
@@ -249,7 +270,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .range(0.0..=1.0)
         .label("Volume")
         .hide_label()
-        .width(96.0)
+        .width(88.0)
         .on_change(|s: &mut AppState, v, done| {
             let v = v.clamp(0.0, 1.0);
             s.volume_drag = Some(v);
@@ -262,7 +283,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .key("volume-slider");
     let volume = row()
         .key("volume")
-        .gap(5.0)
+        .gap(Space::SM)
         .center_y()
         .child(icon(&widgets::VOLUME, 14.0).color(p.muted))
         .child(vol_slider)
@@ -274,27 +295,38 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .w(34.0),
         );
 
-    row()
-        .key("transport-bar")
+    let controls = row()
+        .key("transport-controls")
         .w_full()
-        .h(70.0)
-        .px(12.0)
-        .gap(14.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(Space::LG)
         .center_y()
-        .fill(p.panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
         .child(now_playing)
-        .child(seek_col)
+        .child(buttons)
         .child(
             row()
-                .key("transport-controls")
-                .shrink()
-                .gap(8.0)
+                .key("transport-right")
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_end()
                 .center_y()
+                .gap(Space::MD)
                 .child(mode_seg)
-                .child(buttons)
                 .child(volume),
-        )
+        );
+
+    col()
+        .key("transport-bar")
+        .w_full()
+        .h(Heights::TRANSPORT)
+        .px(Space::LG)
+        .py(Space::SM)
+        .gap(Space::XS)
+        .fill(p.panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(seek_row)
+        .child(controls)
 }
 
 /// Thin status bar at the bottom of the main screen.
@@ -306,9 +338,9 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
     let mut bar = row()
         .key("status-bar")
         .w_full()
-        .h(28.0)
-        .px(10.0)
-        .gap(12.0)
+        .h(Heights::STATUS)
+        .px(Space::MD)
+        .gap(Space::LG)
         .center_y()
         .fill(p.panel_deep)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft);
@@ -325,7 +357,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
     };
     let mut obs_row = row()
         .key("status-obs")
-        .gap(5.0)
+        .gap(Space::SM)
         .center_y()
         .child(dot(if obs.connected { p.accent } else { p.red }, 8.0))
         .child(
@@ -361,7 +393,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
     bar = bar.child(
         row()
             .key("status-audio")
-            .gap(5.0)
+            .gap(Space::SM)
             .center_y()
             .child(dot(if audio.device_ok { p.accent } else { p.amber }, 6.0))
             .child(
@@ -388,7 +420,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
         bar = bar.child(
             row()
                 .key(format!("job-{}", job.id))
-                .gap(5.0)
+                .gap(Space::SM)
                 .center_y()
                 .child(Spinner::new().size(12.0).color(p.accent).build(k))
                 .child(
@@ -449,7 +481,7 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
     let snap = s.snap();
     let start = snap.logs.len().saturating_sub(200);
     let lines: Vec<&LogLine> = snap.logs[start..].iter().collect();
-    let mut list = col().key("log-lines").w_full().gap(3.0);
+    let mut list = col().key("log-lines").w_full().gap(Space::XS);
     if lines.is_empty() {
         list = list.child(text("No log lines yet.").font(k.ty.small).color(p.muted));
     }
@@ -466,7 +498,7 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
                 .key(format!("log-{i}"))
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(Space::MD)
                 .items_start()
                 .child(
                     text(line.level.to_ascii_uppercase())
@@ -487,12 +519,17 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
                 ),
         );
     }
-    let footer = row().w_full().padding(12.0).justify_end().child(
-        Button::new("Close")
-            .variant(ButtonVariant::Neutral)
-            .on_press(|s: &mut AppState| s.log_open = false)
-            .build(k),
-    );
+    let footer = row()
+        .w_full()
+        .padding(Space::LG)
+        .gap(Space::MD)
+        .justify_end()
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut AppState| s.log_open = false)
+                .build(k),
+        );
     Dialog::new("log-dialog", "Activity log")
         .description(format!(
             "Last {} log lines (newest at the bottom)",

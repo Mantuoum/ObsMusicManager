@@ -1,9 +1,9 @@
 //! Small shared visual pieces and the SVG icon set (no external icon font needed).
 
-use rune::{el, row, text, Color, Cursor, El, Icon, TextEdit, TextStyle};
+use rune::{el, icon, row, text, Color, Cursor, El, Icon, TextEdit, TextStyle};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
-use super::theme::Pal;
+use super::theme::{Heights, Pal, Radius, Space};
 
 macro_rules! ic {
     ($name:ident, $id:literal, $body:literal) => {
@@ -26,9 +26,9 @@ ic!(
     r#"<rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/>"#
 );
 ic!(
-    RESTORE,
-    "omm-restore",
-    r#"<rect x="3" y="5.2" width="7.8" height="7.8" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.4 3.2h6a1.4 1.4 0 011.4 1.4v6" fill="none" stroke="currentColor" stroke-width="1.3"/>"#
+    KEYBOARD,
+    "omm-keyboard",
+    r#"<rect x="1.8" y="4" width="12.4" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M4.4 6.4h.9M7.5 6.4h.9M10.6 6.4h.9M4.6 9.2h6.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
 );
 ic!(
     MINIMIZE,
@@ -198,12 +198,45 @@ pub fn icon_btn_ghost(icon: &'static Icon, label: &str) -> IconButton {
 pub fn pill(label: impl Into<String>, fill: Color, fg: Color, font: TextStyle) -> El {
     let label: String = label.into();
     row()
-        .h(16.0)
-        .px(5.0)
+        .h(Space::XL)
+        .px(Space::SM)
         .center()
-        .radius(4.0)
+        .radius(Radius::SM)
         .fill(fill)
         .child(text(label).font(font).color(fg).nowrap())
+}
+
+/// A small rounded keycap pill for shortcut labels (used by the Keyboard shortcuts screen).
+pub fn keycap(label: &str, k: &Kit, p: &Pal) -> El {
+    row()
+        .h(Heights::BUTTON_SM)
+        .px(Space::SM)
+        .center()
+        .radius(Radius::SM)
+        .fill(p.card)
+        .border(1.0, p.border_soft)
+        .shrink()
+        .child(
+            text(label.to_string())
+                .font(k.ty.mono)
+                .color(p.text)
+                .nowrap(),
+        )
+}
+
+/// Cover art element: the decoded RGBA pixels clipped to a rounded square, or a neutral music
+/// placeholder when no cover is available yet. Callers add keys.
+pub fn cover_el(pixels: Option<&rune::Pixels>, size: f32, radius: f32, _k: &Kit, p: &Pal) -> El {
+    match pixels {
+        Some(px) => el().size(size, size).radius(radius).pixels(px),
+        None => el()
+            .size(size, size)
+            .radius(radius)
+            .fill(p.card_hover)
+            .border(1.0, p.border_soft)
+            .center()
+            .child(icon(&MUSIC, size * 0.38).color(p.faint)),
+    }
 }
 
 /// Small status dot.
@@ -284,5 +317,5 @@ pub fn pressable_row(key: String, p: &Pal) -> El {
         .press(p.press())
         .cursor(Cursor::Pointer)
         .focusable(true)
-        .radius(6.0)
+        .radius(Radius::MD)
 }

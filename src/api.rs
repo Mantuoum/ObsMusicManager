@@ -167,6 +167,59 @@ impl OnEnter {
     }
 }
 
+/// How library and playlist items are laid out in the UI.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemView {
+    #[default]
+    List,
+    Box,
+}
+
+impl ItemView {
+    pub fn label(self) -> &'static str {
+        match self {
+            ItemView::List => "List",
+            ItemView::Box => "Box",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            ItemView::List => ItemView::Box,
+            ItemView::Box => ItemView::List,
+        }
+    }
+}
+
+/// Transition applied to the OBS source when playback switches (e.g. scene change).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneTransition {
+    Cut,
+    #[default]
+    Crossfade,
+}
+
+impl SceneTransition {
+    pub fn label(self) -> &'static str {
+        match self {
+            SceneTransition::Cut => "Cut",
+            SceneTransition::Crossfade => "Crossfade",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            SceneTransition::Cut => SceneTransition::Crossfade,
+            SceneTransition::Crossfade => SceneTransition::Cut,
+        }
+    }
+}
+
+/// Upper bound (ms) for crossfade transition settings.
+pub const SCENE_TRANSITION_MAX_MS: u32 = 2000;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Playlist {
     pub id: PlaylistId,
@@ -199,6 +252,14 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     pub start_minimized: bool,
     pub ytdlp_path: String,
+    /// Item layout in the Library panel.
+    pub library_view: ItemView,
+    /// Item layout in the Scene Playlist panel.
+    pub playlist_view: ItemView,
+    /// Transition used when playback switches between tracks/scenes.
+    pub scene_transition: SceneTransition,
+    /// Crossfade length in milliseconds (0..=SCENE_TRANSITION_MAX_MS).
+    pub scene_transition_ms: u32,
 }
 
 impl Default for Settings {
@@ -216,6 +277,10 @@ impl Default for Settings {
             minimize_to_tray: true,
             start_minimized: false,
             ytdlp_path: String::new(),
+            library_view: ItemView::List,
+            playlist_view: ItemView::List,
+            scene_transition: SceneTransition::Crossfade,
+            scene_transition_ms: 500,
         }
     }
 }
@@ -242,6 +307,7 @@ impl Settings {
             self.theme = "graphite".into();
         }
         self.ytdlp_path = self.ytdlp_path.trim().to_string();
+        self.scene_transition_ms = self.scene_transition_ms.min(SCENE_TRANSITION_MAX_MS);
     }
 }
 
@@ -295,6 +361,41 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// A decoded RGBA cover image (width * height * 4 bytes in `rgba`).
+#[derive(Clone)]
+pub struct CoverImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for CoverImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CoverImage {{ width: {}, height: {}, bytes: {} }}",
+            self.width,
+            self.height,
+            self.rgba.len()
+        )
+    }
+}
+
+/// State of a yt-dlp auto-install job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YtdlpInstallState {
+    Downloading,
+    Done,
+    Failed,
+}
+
+/// Progress/result of a yt-dlp auto-install, surfaced in the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YtdlpInstallView {
+    pub state: YtdlpInstallState,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub library: Library,
@@ -305,6 +406,8 @@ pub struct Snapshot {
     pub audio: AudioView,
     pub jobs: Vec<JobView>,
     pub logs: Vec<LogLine>,
+    pub covers: std::collections::BTreeMap<TrackId, std::sync::Arc<CoverImage>>,
+    pub ytdlp_install: Option<YtdlpInstallView>,
 }
 
 impl Snapshot {
@@ -385,6 +488,15 @@ impl Snapshot {
                 items: vec![8],
                 paused: true,
             },
+            Playlist {
+                id: 4,
+                name: "Scene 4".into(),
+                scene: Some("Scene 4".into()),
+                mode: PlaybackMode::Shuffle,
+                on_enter: OnEnter::Fresh,
+                items: vec![],
+                paused: false,
+            },
         ];
         Snapshot {
             library,
@@ -433,6 +545,8 @@ impl Snapshot {
                     text: "Playing: Neon Skyline".into(),
                 },
             ],
+            covers: Default::default(),
+            ytdlp_install: None,
         }
     }
 }
@@ -517,6 +631,12 @@ pub enum Command {
     RefreshObsScenes,
     SetupObsSource,
     ReconnectObs,
+
+    // Extras
+    /// Download and install the official Windows yt-dlp release beside the app.
+    InstallYtdlp,
+    /// Ask the core to load (and cache) the cover for one track.
+    RequestCover(TrackId),
 }
 
 /// What the core publishes to the UI. One instance per change; cheap to clone (Arc).

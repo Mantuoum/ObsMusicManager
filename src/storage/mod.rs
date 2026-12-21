@@ -3,10 +3,12 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 1, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 2, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse is moved
 //! to `<file>.corrupt` (numbered if taken) and `<file>.bak` is tried, else defaults.
+//! Playlists are normalized on load to the one-playlist-per-scene contract: unbound
+//! playlists and duplicate ids/scene bindings are dropped (first wins).
 
 use std::fs;
 use std::io::Write;
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{Group, Library, Playlist, Settings, Track};
 
 /// Schema version written into every document.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const RENAME_RETRY_DELAY: Duration = Duration::from_millis(40);
@@ -307,6 +309,10 @@ mod tests {
             minimize_to_tray: false,
             start_minimized: true,
             ytdlp_path: "C:/tools/yt-dlp.exe".into(),
+            library_view: crate::api::ItemView::Box,
+            playlist_view: crate::api::ItemView::Box,
+            scene_transition: crate::api::SceneTransition::Cut,
+            scene_transition_ms: 1200,
         }
     }
 
@@ -363,7 +369,7 @@ mod tests {
             Playlist {
                 id: 4,
                 name: "BRB".into(),
-                scene: None,
+                scene: Some("Scene B".into()),
                 mode: PlaybackMode::Shuffle,
                 on_enter: OnEnter::Restart,
                 items: vec![7],
@@ -419,7 +425,7 @@ mod tests {
                 "{name} must not start with a BOM"
             );
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(v["version"], 1, "{name}");
+            assert_eq!(v["version"], SCHEMA_VERSION, "{name}");
             assert!(v.get(key).is_some(), "{name} should carry `{key}`");
         }
     }
@@ -715,35 +721,58 @@ mod tests {
         let by_id: Vec<PlaylistId> = pls.iter().map(|p| p.id).collect();
         assert_eq!(
             by_id,
-            vec![1, 2, 3, 4, 5],
-            "duplicate playlist ids are dropped"
+            vec![1, 4],
+            "unbound, blank-scene and duplicate id/scene playlists are dropped"
         );
 
         let get = |id: PlaylistId| pls.iter().find(|p| p.id == id).unwrap();
         assert_eq!(
             get(1).scene.as_deref(),
             Some("Scene 1"),
-            "first keeps the scene"
+            "first playlist for a scene keeps it"
         );
-        assert_eq!(get(2).scene, None, "later duplicate loses the scene");
         // paused / on_enter / mode preserved as-is.
         assert!(get(1).paused);
         assert_eq!(get(1).mode, PlaybackMode::Ordered);
         assert_eq!(get(1).on_enter, OnEnter::Resume);
         assert_eq!(get(1).items, vec![3, 7]);
-        assert!(!get(2).paused);
-        assert_eq!(get(2).mode, PlaybackMode::Shuffle);
-        assert_eq!(get(2).on_enter, OnEnter::Fresh);
-        assert_eq!(get(3).scene, None, "whitespace-only scene becomes None");
-        assert_eq!(get(3).on_enter, OnEnter::Restart);
-        assert_eq!(get(4).scene.as_deref(), Some("Scene 2"));
         assert_eq!(
-            get(5).scene,
-            None,
-            "third duplicate of Scene 1 also loses it"
+            get(4).scene.as_deref(),
+            Some("Scene 2"),
+            "duplicate id was dropped before claiming Scene 2, so id 4 keeps it"
         );
+        assert_eq!(get(4).mode, PlaybackMode::Shuffle);
+        assert_eq!(get(4).on_enter, OnEnter::Fresh);
+        assert!(get(4).items.is_empty());
+        assert!(!get(4).paused);
         // Unknown track ids are left for the core to prune.
         assert_eq!(get(1).items, vec![3, 7]);
+    }
+
+    #[test]
+    fn v1_unbound_playlists_are_dropped_on_load() {
+        let d = TempDir::new("v1-unbound");
+        raw_doc(
+            &d.path().join("playlists.json"),
+            r#"{
+                "version": 1,
+                "playlists": [
+                    { "id": 1, "name": "Unbound", "items": [3] },
+                    { "id": 2, "name": "Blank", "scene": "   ", "mode": "ordered" },
+                    { "id": 3, "name": "Bound", "scene": " Scene 1 ", "items": [7] },
+                    { "id": 4, "name": "DupScene", "scene": "Scene 1" }
+                ]
+            }"#,
+        );
+        let pls = load_playlists(d.path());
+        let ids: Vec<PlaylistId> = pls.iter().map(|p| p.id).collect();
+        assert_eq!(
+            ids,
+            vec![3],
+            "only the first playlist bound to Scene 1 survives"
+        );
+        assert_eq!(pls[0].scene.as_deref(), Some("Scene 1"), "scene is trimmed");
+        assert_eq!(pls[0].items, vec![7]);
     }
 
     #[test]
@@ -802,16 +831,59 @@ mod tests {
         let d = TempDir::new("pl-minimal");
         raw_doc(
             &d.path().join("playlists.json"),
-            r#"{ "version": 1, "playlists": [ { "id": 9, "name": "Min" } ] }"#,
+            r#"{ "version": 1, "playlists": [
+                { "id": 9, "name": "Min", "scene": "Scene 9" },
+                { "id": 10, "name": "Unbound" }
+            ] }"#,
         );
         let pls = load_playlists(d.path());
-        assert_eq!(pls.len(), 1);
+        assert_eq!(pls.len(), 1, "unbound minimal entry is dropped");
         assert_eq!(pls[0].id, 9);
-        assert_eq!(pls[0].scene, None);
+        assert_eq!(pls[0].name, "Min");
+        assert_eq!(pls[0].scene.as_deref(), Some("Scene 9"));
         assert_eq!(pls[0].mode, PlaybackMode::Shuffle);
         assert_eq!(pls[0].on_enter, OnEnter::Fresh);
         assert!(pls[0].items.is_empty());
         assert!(!pls[0].paused);
+    }
+
+    #[test]
+    fn v1_settings_without_new_fields_get_new_defaults_and_clamp_transition() {
+        let d = TempDir::new("v1-defaults");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 1,
+                "settings": {
+                    "obs_host": "127.0.0.1",
+                    "obs_port": 4455,
+                    "obs_password": "",
+                    "obs_source_name": "Scene Music",
+                    "output_device": null,
+                    "output_device_name": "",
+                    "volume": 0.8,
+                    "default_on_enter": "fresh",
+                    "theme": "graphite",
+                    "minimize_to_tray": true,
+                    "start_minimized": false,
+                    "ytdlp_path": ""
+                }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.library_view, crate::api::ItemView::List);
+        assert_eq!(s.playlist_view, crate::api::ItemView::List);
+        assert_eq!(s.scene_transition, crate::api::SceneTransition::Crossfade);
+        assert_eq!(s.scene_transition_ms, 500);
+
+        // Out-of-range crossfade length is clamped to SCENE_TRANSITION_MAX_MS on load.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 1, "settings": { "scene_transition_ms": 99999 } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.scene_transition_ms, crate::api::SCENE_TRANSITION_MAX_MS);
+        assert_eq!(s.scene_transition_ms, 2000);
     }
 
     #[test]

@@ -13,6 +13,17 @@ and `plan.md` are gitignored — never commit them. Post-MVP backlog, the Stream
 and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 `docs/AUDIO_ROUTING.md`.
 
+## Orchestration (non-negotiable)
+
+- The main agent is the **orchestrator**: it plans, splits work, writes briefs, reviews output and
+  integrates. It does **not** implement features directly.
+- **Only sub-agents implement** code, tests and docs for features/fixes. Run independent
+  sub-agents in parallel on disjoint files wherever possible; the orchestrator verifies gates and
+  commits. The orchestrator may only edit coordination files (`plan.md`, `context.md`) and tiny
+  integration fixes when no sub-agent is available.
+- Every implementation brief names the exact files the sub-agent owns so parallel agents never
+  edit the same file. If a shared contract must change, stop and report it to the orchestrator.
+
 ## Commands & gotchas
 
 - Build: `cargo build`. The first build compiles Rune from git; it takes 5–15+ minutes
@@ -20,10 +31,17 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Focused tests: `cargo test audio::`, `cargo test source::`, `cargo test obs::`,
   `cargo test core::`, `cargo test storage::`.
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
-  → expect **255 lib tests** (4 ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
-  (1 ignored = YouTube through the core) + doc tests. `mvp_flow` needs VB-Audio Virtual Cable.
+  → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
+  (1 ignored = YouTube through the core) + doc tests. The lib count grows every round —
+  read the latest verified count in `plan.md`. `mvp_flow` needs VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
   `cargo test --lib source:: -- --ignored --nocapture`.
+- **Build script & icon:** `build.rs` uses the build-dependency `winres` (MIT, build-time
+  only) to embed `assets/app.ico` + ProductName/FileDescription/ProductVersion on Windows,
+  and `src/icon.rs` embeds `assets/icon.png` for the window/taskbar (`rune::set_app_icon`)
+  and 32 px colored tray icon. Regenerate the icon set with
+  `python assets\make_icon.py` (Python + Pillow, dev-time only). `winres`/`toml` are
+  build-time only and listed separately in `THIRD_PARTY_NOTICES.md`.
 - PowerShell can report exit code 1 for cargo even on success (progress on stderr). Trust
   the output, or check with `cmd /c "cargo test > nul 2>&1 & echo %ERRORLEVEL%"`.
 - **Review build for the user:** `cargo build --release` (incremental ~3 min; first build
@@ -49,11 +67,17 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `OMM_UI_LAYOUT=v1..v4` overrides, a saved `config/dock_layout.json` wins, Reset docks
   resets to the active preset. Changing the default also touches README layout table,
   SPEC §8/§10 and `docs/layouts/compare.html` (previews `docs/layouts/v1..v4.png`).
+- **UI tokens are mandatory** — all spacing, padding, gaps, radii and control heights come
+  from `theme::Space` / `theme::Radius` / `theme::Heights` in `src/ui/theme.rs`; no raw
+  geometry numbers for those outside `theme.rs`/tokens. Pane fullscreen is click-to-select
+  + `~` (no per-pane maximize button); minimum pane width 220 px.
 - UI is verified **headlessly** (debug builds include Rune's CLI):
   `target\debug\obs-music-manager.exe --snap target\ui-main.png --size 1280x800`,
   `--tree out.json`, `--list-scenes`. Never claim UI works without a snapshot; never leave
   a GUI window/test instance running.
 - Config dir: `<exe dir>/config`, overridable with `OMM_CONFIG_DIR` (tests use temp dirs).
+  Derived runtime data inside it: `config/tools/yt-dlp.exe` (auto-installed, never bundled
+  or committed) and `config/covers/` (regenerated cover cache, safe to delete).
 - Windows: never delete files with shell remove commands; use Python (`os.remove`,
   `shutil.rmtree`). Don't run `cargo fmt` on the whole tree while others are editing.
 - Rune reference checkout is at `C:\My files\Open code projects\temp\rune-ref` (re-clone with
@@ -70,41 +94,110 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   commands, internal events and a 250 ms tick; debounced atomic saves); `obsmm-mixer` +
   `obsmm-render` (WASAPI); one decoder thread per playing track; obs worker thread
   (obs-websocket v5, hand-rolled over blocking `tungstenite`); short-lived worker threads for
-  yt-dlp resolves. The UI thread never blocks on disk/network/device work.
-- **Audio contract** (`src/audio/mod.rs` doc comment is authoritative): one voice, 48 kHz
-  stereo f32, decoder → bounded channel (`StreamMsg::Chunk`/`End`) → mixer → 0.15 s ring →
-  WASAPI shared render on the chosen render endpoint (default = cable "CABLE Input").
-  `frames_played` resets on `Play`; `TrackEnded` fires once per ended voice; `SetPaused(true)`
-  outputs silence without consuming the voice; `Play` replacing a voice or `SetDevice` while
-  playing emits no `TrackEnded`. Output must never fall back to speakers when a cable exists.
+  yt-dlp resolves, cover loads and the yt-dlp installer. The UI thread never blocks on
+  disk/network/device work.
+- **Audio contract** (`src/audio/mod.rs` doc comment is authoritative): one audible voice,
+  48 kHz stereo f32, decoder → bounded channel (`StreamMsg::Chunk`/`End`) → mixer → 0.15 s
+  ring → WASAPI shared render on the chosen render endpoint (default = cable "CABLE Input").
+  `frames_played` resets on `Play` and when a `Transition`'s new voice starts; `TrackEnded`
+  fires once per ended voice; `SetPaused(true)` outputs silence without consuming the voice;
+  `Play` replacing a voice, `Transition`, or `SetDevice` while playing emits no
+  `TrackEnded`. `AudioCommand::FadeOut { duration_ms }` fades the active voice out then
+  emits `TrackEnded` once. `AudioCommand::Transition { rx, fade_out_ms, fade_in_ms }` fades
+  the old voice out, then starts `rx` and fades it in — sequential, never emitting
+  `TrackEnded` for the old or pending voice; a second `Transition` replaces the pending
+  stream. Output must never fall back to speakers when a cable exists.
 - **Playback rules** (`src/core/player.rs`, pure + tested): shuffle bag never repeats the
   last track first across a cycle boundary when >1 item; ordered wraps at the end; per-playlist
   `on_enter` = `fresh` (default) / `resume` / `restart`; `paused` lives in the playlist and
-  survives scene switches (paused playlist stays silent when its scene returns). Scene switch:
-  save position → stop old source → resolve the new scene's playlist (none/empty/paused =
-  silence) → apply `on_enter`. OBS disconnect must not cut music; only a real scene change
-  (re)activates.
+  survives scene switches (paused playlist stays silent when its scene returns).
+- **One playlist per scene** (`core::playlists::ensure_scene_playlist`): the engine
+  auto-creates the single playlist of every OBS scene reported by the obs worker (unique
+  name = scene, `Shuffle`, `default_on_enter`, empty, not paused). No unbound state; empty
+  playlist = silence; rename/mode/on-enter/paused/items stay editable. Scene switch: save
+  position → transition old audio per `settings.scene_transition`/`scene_transition_ms`
+  (`Crossfade` with ms>0: core sends `AudioCommand::Transition`; silent target = `FadeOut`;
+  `Cut`/0 ms = immediate replace/stop) → resolve the new scene's playlist → apply
+  `on_enter`. OBS disconnect must not cut music; only a real scene change (re)activates.
+  Transitions apply to OBS scene switches only — not natural track end, Next/Prev/Seek or
+  device changes.
 - **Stream-only, always.** No whole-track decode, no preload cache. Local files decode
   sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. YouTube:
   yt-dlp `-g` direct audio URL streamed with Range via a custom Symphonia `MediaSource`
   (ureq 3). **Symphonia has no Opus decoder** — always request AAC/MP4
-  (`bestaudio[ext=m4a]/…`), never webm/opus. yt-dlp is external (not bundled).
+  (`bestaudio[ext=m4a]/…`), never webm/opus. yt-dlp is external (not bundled); Settings →
+  YouTube auto-installs the official Windows release to `config/tools/yt-dlp.exe` and sets
+  `settings.ytdlp_path`.
 - **Storage** (`src/storage/`): `settings.json`, `library.json`, `playlists.json` in config
-  dir, `{ "version": 1, ... }`, atomic tmp → rotate valid main to `.bak` → rename; corrupt
-  main moved to `.corrupt` then `.bak` tried; normalize on load. Unique scene binding is
-  enforced in storage and the engine. Schema change = bump `SCHEMA_VERSION` + load old files.
+  dir, `{ "version": 2, ... }`, atomic tmp → rotate valid main to `.bak` → rename; corrupt
+  main moved to `.corrupt` then `.bak` tried; normalize on load. One playlist per scene:
+  `scene` is required; normalize drops unbound playlists and duplicate scenes/ids (first
+  wins); bound playlists are kept even if the scene is missing. Settings add
+  `library_view`/`playlist_view` (`ItemView::List` default), `scene_transition`
+  (`SceneTransition::Crossfade` default), `scene_transition_ms` (0..=2000, default 500).
+  Schema change = bump `SCHEMA_VERSION` + load old files (v1 loads with defaults for the
+  new fields).
+- **Covers** (`src/covers/`): blocking `load_cover(track, cache_dir, size)` on worker
+  threads only (local embedded art via `lofty` or folder/stem files; YouTube thumbnail
+  `i.ytimg.com/vi/<id>/mqdefault.jpg`), 96×96 RGBA, disk cache `config/covers/`, bounded
+  in-memory caches (~64 entries in core and UI). Core loads lazily on
+  `Command::RequestCover(track_id)` and publishes `Snapshot.covers`; the UI never touches
+  image files. Crates: `lofty` (MIT OR Apache-2.0), `image` (MIT OR Apache-2.0).
+- **App icon & Windows resource** (`src/icon.rs`, `assets/`, `build.rs`): `assets/icon.png`
+  (512×512 RGBA master) is embedded with `include_bytes!`; `icon::decode_png` /
+  `icon::resize_rgba` feed `icon::tray_pixels()` (32 px colored tray icon) and
+  `icon::apply_window_icon` (`rune::set_app_icon`, skipped in headless runs).
+  `build.rs` uses the build-dependency `winres` (MIT, build-time only) to embed
+  `assets/app.ico` (16–256 multi-res) and ProductName/FileDescription/ProductVersion into
+  the Windows exe. `assets/make_icon.py` (Python + Pillow, dev-time only) regenerates the
+  icon set; no third-party fonts or images, no runtime dependency.
+- **yt-dlp installer** (`source::install_ytdlp`): `Command::InstallYtdlp` downloads the
+  official Windows release
+  (`https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe`) into
+  `config/tools/yt-dlp.exe` on a worker thread, verifies `--version`, then sets
+  `settings.ytdlp_path`. Progress/result in `Snapshot.ytdlp_install`. Failures leave
+  settings unchanged; yt-dlp is never committed.
 - **OBS** (`src/obs/`): worker retries with backoff on the last `Connect` config; emits
   `Connected`/`Disconnected`/`Scenes`/`CurrentScene`/`SetupResult`. `SetupSource` is
   idempotent: ensure `wasapi_input_capture` input named `source_name` with the capture
   endpoint (`CABLE Output`) id, monitor type NONE, add as scene item to every scene (OBS only
   mixes sources present in the active scene). Source is immediately sent to `current` when
-  its `Scenes`/`CurrentScene` event implies a change from the last live scene.
+  its `Scenes`/`CurrentScene` event implies a change from the last live scene. Scene
+  discovery (`Scenes`/`CurrentScene`) also drives auto-creation of the scene's one playlist.
 - **UI** (`src/ui/`, Rune + rune-kit): driven solely by `Snapshot`; uses rune-kit's
   `shell::Dock` + `DockLayout` for the rearrangeable panels (Library, Scene Playlist, Scenes),
-  custom titlebar with File (Settings, Help, Exit) and Docks (Reset docks, Guide) menus,
-  transport bar, status bar, Settings tabs, Help guide. Five SoundDeck palette themes
-  (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`; source colors in
-  `C:\My files\Open code projects\active\SoundDeck\review\config\themes\*.json`).
+  custom titlebar with File (Settings, Help, Keyboard shortcuts, Exit) and Docks (Reset docks,
+  Fullscreen selected pane, Guide) menus, transport bar, status bar, Settings tabs (OBS,
+  Audio, Playback, YouTube, Appearance, About), Help guide, Keyboard shortcuts screen.
+  - **Spacing tokens are mandatory:** all spacing/padding/gaps/radii/control heights come
+    from `Space` / `Radius` / `Heights` in `src/ui/theme.rs` (`Space` XXS..XXL =
+    2,4,6,8,12,16,24; `Radius` SM..XL = 4,6,8,10; `Heights` TOP_BAR=40, PANEL_HEADER=34,
+    ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78, STATUS=28, COVER_LIST=28,
+    COVER_GRID=104, MIN_PANE=220). No raw geometry numbers for these outside
+    `theme.rs`/tokens. Transport bar: full-width seek row on top; bottom row has now-playing
+    left, prev / play / stop / next exactly centered, mode + volume right.
+  - Panes: click a pane to select it (subtle accent outline); `~` (or Docks → Fullscreen
+    selected pane) toggles maximize/restore of the selected pane; the per-pane maximize
+    button is gone; minimum pane width 220 px (`Heights::MIN_PANE`).
+  - Panels: Library and Scene Playlist have **List** (rows + small cover) and **Box**
+    (cover-card grid) via `settings.library_view` / `playlist_view` (toggled in Settings →
+    Appearance); lazy covers through `Command::RequestCover` + `Snapshot.covers`
+    (placeholder when missing). Playlist rows/cards drag-reorder (↑/↓ buttons remain);
+    drag a library track/card or selection onto Scene Playlist to add it. The Scene
+    Playlist panel edits name, on-enter and items only — Shuffle/Ordered and paused toggles
+    live in the transport bar (paused also shown as a badge); no create/delete/assign/
+    unbind controls anywhere. Scenes panel shows each scene's playlist name + track count
+    ("Empty" when 0).
+  - Shortcuts: `Space` play/pause (window focused), global `Ctrl+Alt+P` play/pause (works
+    while hidden to tray), media Play/Pause/Next/Previous keys, `~` pane fullscreen,
+    `Ctrl+,` Settings, `F1` Help, `Ctrl+Q` quit, `Esc` back/close overlay. File → Keyboard
+    shortcuts opens a screen listing them with a Play/Pause button (separate from F1 Help).
+  - Five built-in palette themes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`; hex
+    source colors in `C:\My files\Open code projects\active\SoundDeck\review\config\themes\*.json`).
+    Call them built-in palettes/themes in user-facing text — no "inspired by SoundDeck"
+    wording; legacy MIT source-attribution comments stay in code.
+  - About: credits grouped into cards (UI, Audio, Networking/data, External tools) with
+    license pills; `THIRD_PARTY_NOTICES.md` stays in sync.
   `ui::run` keeps the window on Rune's **CPU painter** (`app.cpu_first(CpuFirst::Only)`)
   unless `RUNE_CPU_FIRST` is set — that is the ~18 MB private working set vs ~54 MB on GPU;
   don't remove it. Tray (Show/Hide, Play/Pause, Exit) + `keep_running` + close-to-tray when
@@ -121,20 +214,33 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Fixed budgets (`SPEC.md` §1.1): hidden idle ≤ 12 MB, window idle ≤ 20 MB, streaming
   ≤ 30 MB flat. Anything that changes that must be measured and recorded.
 - Settled decisions (`SPEC.md` §10) are not re-litigated: cable now + native OBS plugin
-  later behind the audio sink; on-enter default `fresh` with all 3 options; paused stays
-  paused; multi-select + library groups; YouTube videos + playlists expanded on add.
-- One decision, one place: `playback` rules in `core/player.rs`, storage rules in `storage/`,
-  types in `api.rs`, audio semantics in `audio/mod.rs`.
+  later behind the audio sink; one playlist per scene auto-created (no unbound state,
+  empty = silence); on-enter default `fresh` with all 3 options; paused stays paused;
+  scene-switch crossfade default 500 ms (Cut option), OBS scene switches only; mode and
+  paused controls live in the transport bar only; List default with Box cover view and
+  lazy covers; multi-select + library groups; YouTube videos + playlists expanded on add;
+  yt-dlp auto-installs to `config/tools/yt-dlp.exe` and is never bundled.
+- One decision, one place: `playback` rules in `core/player.rs`, playlist auto-creation
+  and normalization in `core/playlists.rs`, storage rules in `storage/`, types in `api.rs`,
+  audio semantics in `audio/mod.rs`, UI spacing/radii/control heights in `ui/theme.rs`.
+  All new UI spacing/padding/radii/control heights MUST use the `theme::Space` /
+  `theme::Radius` / `theme::Heights` tokens — never raw numbers.
 - **Public repo — never commit secrets.** OBS/Streamer.bot passwords and API tokens live only
   in runtime `config/settings.json` (gitignored). No real credentials in docs, tests, fixtures
   or logs. Before pushing: `git status` clean of `config/`, `.env`, logs; grep the staged diff
   for tokens. Remote: `https://github.com/Mantuoum/ObsMusicManager` (`master`); commit and push
-  completed units, MVP not done until pushed.
+  completed units, MVP not done until pushed. Never commit `config/tools/yt-dlp.exe` or
+  `config/covers/`.
 - Licensing (F-23): when adding a dependency or external tool, list it with its license in
-  `THIRD_PARTY_NOTICES.md` and the in-app About/Licenses view (Rune, rune-kit, Symphonia,
-  windows, tungstenite, ureq, serde, crossbeam-channel, sha1/sha2/base64; external: yt-dlp,
-  VB-Audio Virtual Cable, OBS Studio). `THIRD_PARTY_NOTICES.md` is generated from
-  `cargo metadata` (`Cargo.lock`) — regenerate it when dependencies change.
-- Docs split (SoundDeck style): `SPEC.md` = tracked behaviour contract; `docs/BACKLOG.md` =
-  tracked post-MVP backlog (F-01..F-23) + Streamer.bot spec + playbook; `context.md` +
+  `THIRD_PARTY_NOTICES.md` and the in-app About credits (Rune, rune-kit, Symphonia,
+  windows, tungstenite, ureq, serde, crossbeam-channel, sha1/sha2/base64, `image` and
+  `lofty` both MIT OR Apache-2.0; external: yt-dlp (Unlicense/public domain), VB-Audio
+  Virtual Cable, OBS Studio; build-time only: `winres` (MIT), `toml` (MIT/Apache-2.0)).
+  `THIRD_PARTY_NOTICES.md` is generated from `cargo metadata --format-version 1 --locked`
+  (`Cargo.lock`; date + package count in the header) — regenerate it when dependencies
+  change. Its license table covers every lock package; build-time-only tools (`winres`,
+  `toml`) are also called out in their own section. About groups components into UI,
+  Audio, Networking/data and External tools cards with license pills.
+- Docs split: `SPEC.md` = tracked behaviour contract; `docs/BACKLOG.md` = tracked post-MVP
+  backlog (F-01..F-24) + Streamer.bot spec + F-24 volume spec + playbook; `context.md` +
   `plan.md` = local, gitignored handoff/work list (never commit them).

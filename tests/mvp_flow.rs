@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
 use obs_music_manager::api::{
-    Command, OnEnter, PlayState, PlaybackMode, Settings, Snapshot, TrackId,
+    Command, OnEnter, PlayState, PlaybackMode, Playlist, Settings, Snapshot, TrackId,
 };
 use obs_music_manager::core::{spawn_core_in, CoreHandle};
 
@@ -640,6 +640,12 @@ fn wait_snap(
     }
 }
 
+fn playlist_for_scene<'a>(snap: &'a Snapshot, scene: &str) -> Option<&'a Playlist> {
+    snap.playlists
+        .iter()
+        .find(|p| p.scene.as_deref() == Some(scene))
+}
+
 fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + timeout;
     loop {
@@ -722,19 +728,29 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     write_sine_wav(&short_wav, 440.0, 1200);
     write_sine_wav(&long_wav, 660.0, 2400);
 
-    // Mock OBS starts on Scene B (no playlist), so nothing plays until Scene A.
+    // Mock OBS starts on Scene B, whose auto-created playlist is empty, so nothing
+    // plays until Scene A has music.
     let mock = MockObs::start(&["Scene A", "Scene B", "Scene C"], "Scene B");
     write_test_settings(&config_dir, mock.port);
 
     let handle = spawn_core_in(config_dir.clone());
 
     // ---- 1. Connect to the mock OBS + real audio device --------------------
-    let snap = wait_snap(&handle, "OBS connected with scenes A/B/C", STEP, |s| {
-        s.obs.connected
-            && ["Scene A", "Scene B", "Scene C"]
-                .iter()
-                .all(|want| s.obs.scenes.iter().any(|got| got == want))
-    });
+    let snap = wait_snap(
+        &handle,
+        "OBS connected with scenes A/B/C and one playlist each",
+        STEP,
+        |s| {
+            s.obs.connected
+                && ["Scene A", "Scene B", "Scene C"]
+                    .iter()
+                    .all(|want| s.obs.scenes.iter().any(|got| got == want))
+                && ["Scene A", "Scene B", "Scene C"]
+                    .iter()
+                    .all(|scene| playlist_for_scene(s, scene).is_some())
+                && s.playlists.len() == 3
+        },
+    );
     assert_eq!(
         snap.obs.scenes,
         vec!["Scene A", "Scene B", "Scene C"],
@@ -746,6 +762,28 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         1,
         "exactly one handshake with the mock OBS"
     );
+    // Every scene gets exactly one auto-created, empty, unpaused Shuffle playlist.
+    for scene in ["Scene A", "Scene B", "Scene C"] {
+        let pl = playlist_for_scene(&snap, scene)
+            .unwrap_or_else(|| panic!("no playlist for scene {scene}"));
+        assert_eq!(pl.name, scene);
+        assert_eq!(pl.mode, PlaybackMode::Shuffle);
+        assert_eq!(pl.on_enter, OnEnter::Fresh);
+        assert!(pl.items.is_empty());
+        assert!(!pl.paused);
+    }
+    let pid_b = playlist_for_scene(&snap, "Scene B").unwrap().id;
+    assert_eq!(
+        snap.playback.playlist_id,
+        Some(pid_b),
+        "Scene B is live with its auto-created playlist"
+    );
+    assert_eq!(
+        snap.playback.state,
+        PlayState::Stopped,
+        "an empty scene playlist is silent"
+    );
+    assert!(snap.playback.track_id.is_none());
 
     let snap = wait_snap(
         &handle,
@@ -806,19 +844,14 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     );
     println!("[mvp_flow] imported 2 tracks after {:?}", started.elapsed());
 
-    // ---- 3. Create playlist "Chill" bound to Scene A, add both, ordered ------
-    handle.send(Command::CreatePlaylist {
-        name: "Chill".into(),
-        scene: Some("Scene A".into()),
-    });
-    let snap = wait_snap(&handle, "playlist created", STEP, |s| {
-        s.playlists.len() == 1
-    });
-    let playlist = &snap.playlists[0];
-    assert_eq!(playlist.name, "Chill");
-    assert_eq!(playlist.scene.as_deref(), Some("Scene A"));
-    assert_eq!(playlist.on_enter, OnEnter::Fresh);
-    let pid = playlist.id;
+    // ---- 3. Use Scene A's auto-created playlist: add both, ordered -----------
+    // No CreatePlaylist: every scene already owns its playlist. Just add the tracks
+    // to Scene A's playlist and switch it to Ordered for deterministic progression.
+    let snap = handle.snapshot();
+    let pid = playlist_for_scene(&snap, "Scene A")
+        .expect("Scene A's auto-created playlist")
+        .id;
+    assert_ne!(pid, playlist_for_scene(&snap, "Scene B").unwrap().id);
 
     handle.send(Command::AddToPlaylist {
         playlist_id: pid,
@@ -826,10 +859,12 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     });
     let snap = wait_snap(&handle, "both tracks added to the playlist", STEP, |s| {
         s.playlists
-            .first()
-            .is_some_and(|p| p.items == vec![id_short, id_long])
+            .iter()
+            .any(|p| p.id == pid && p.items == vec![id_short, id_long])
     });
-    assert_eq!(snap.playlists[0].items, vec![id_short, id_long]);
+    let scene_a = snap.playlists.iter().find(|p| p.id == pid).unwrap();
+    assert_eq!(scene_a.scene.as_deref(), Some("Scene A"));
+    assert_eq!(scene_a.items, vec![id_short, id_long]);
 
     // Ordered mode makes the natural progression deterministic: short → long.
     handle.send(Command::SetPlaylistMode {
@@ -838,8 +873,8 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     });
     wait_snap(&handle, "playlist mode set to Ordered", STEP, |s| {
         s.playlists
-            .first()
-            .is_some_and(|p| p.mode == PlaybackMode::Ordered)
+            .iter()
+            .any(|p| p.id == pid && p.mode == PlaybackMode::Ordered)
     });
 
     // ---- 4. OBS switches program scene to Scene A → playback starts ----------
@@ -891,14 +926,23 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         started.elapsed()
     );
 
-    // ---- 5. Scene switch to B (no playlist) → silent; back to A → plays ------
+    // ---- 5. Scene switch to B (empty auto playlist) → silent; back to A plays --
     mock.set_scene("Scene B");
-    let snap = wait_snap(&handle, "Scene B (no playlist) stops playback", STEP, |s| {
-        s.obs.current_scene.as_deref() == Some("Scene B") && s.playback.state == PlayState::Stopped
-    });
-    assert_eq!(snap.playback.playlist_id, None);
+    let snap = wait_snap(
+        &handle,
+        "Scene B (empty auto playlist) stops playback",
+        STEP,
+        |s| {
+            s.obs.current_scene.as_deref() == Some("Scene B")
+                && s.playback.state == PlayState::Stopped
+        },
+    );
+    assert_eq!(snap.playback.playlist_id, Some(pid_b));
     assert_eq!(snap.playback.scene.as_deref(), Some("Scene B"));
     assert!(snap.playback.track_id.is_none());
+    let scene_b = snap.playlists.iter().find(|p| p.id == pid_b).unwrap();
+    assert_eq!(scene_b.scene.as_deref(), Some("Scene B"));
+    assert!(scene_b.items.is_empty());
 
     mock.set_scene("Scene A");
     let snap = wait_snap(&handle, "Scene A starts a fresh track again", STEP, |s| {
@@ -937,7 +981,7 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     mock.set_scene("Scene B");
     wait_snap(&handle, "Scene B stops the paused voice", STEP, |s| {
         s.obs.current_scene.as_deref() == Some("Scene B")
-            && s.playback.playlist_id.is_none()
+            && s.playback.playlist_id == Some(pid_b)
             && s.playback.state == PlayState::Stopped
     });
     mock.set_scene("Scene A");
@@ -1016,8 +1060,8 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     });
     wait_snap(&handle, "on_enter set to Resume", STEP, |s| {
         s.playlists
-            .first()
-            .is_some_and(|p| p.on_enter == OnEnter::Resume)
+            .iter()
+            .any(|p| p.id == pid && p.on_enter == OnEnter::Resume)
     });
     handle.send(Command::Seek { position_ms: 600 });
     let before = wait_snap(&handle, "Seek to 600 ms on the long track", STEP, |s| {
@@ -1058,8 +1102,8 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     });
     wait_snap(&handle, "on_enter set to Restart", STEP, |s| {
         s.playlists
-            .first()
-            .is_some_and(|p| p.on_enter == OnEnter::Restart)
+            .iter()
+            .any(|p| p.id == pid && p.on_enter == OnEnter::Restart)
     });
     mock.set_scene("Scene B");
     wait_snap(&handle, "Scene B stops before Restart", STEP, |s| {
@@ -1096,8 +1140,8 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     });
     wait_snap(&handle, "on_enter restored to Fresh", STEP, |s| {
         s.playlists
-            .first()
-            .is_some_and(|p| p.on_enter == OnEnter::Fresh)
+            .iter()
+            .any(|p| p.id == pid && p.on_enter == OnEnter::Fresh)
     });
 
     // ---- 9. Set up the OBS audio source --------------------------------------
@@ -1220,23 +1264,36 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
             return None;
         }
         let entries = playlists["playlists"].as_array()?;
-        let chill = entries.iter().find(|p| p["name"] == "Chill")?;
-        if chill["scene"] != "Scene A" || chill["mode"] != "ordered" {
+        if entries.len() != 3 {
             return None;
         }
-        if chill["on_enter"] != "fresh" || chill["paused"] != Value::Bool(false) {
+        let scene_a = entries.iter().find(|p| p["scene"] == "Scene A")?;
+        if scene_a["name"] != "Scene A" || scene_a["mode"] != "ordered" {
             return None;
         }
-        let items = chill["items"].as_array()?;
+        if scene_a["on_enter"] != "fresh" || scene_a["paused"] != Value::Bool(false) {
+            return None;
+        }
+        let items = scene_a["items"].as_array()?;
         if items.len() != 2 {
+            return None;
+        }
+        let scene_b = entries.iter().find(|p| p["scene"] == "Scene B")?;
+        if !scene_b["items"].as_array()?.is_empty() {
             return None;
         }
         Some((library, playlists))
     });
-    assert_eq!(saved.0["version"], 1);
-    assert_eq!(saved.1["version"], 1);
+    assert_eq!(saved.0["version"], 2);
+    assert_eq!(saved.1["version"], 2);
+    let saved_scene_a = saved.1["playlists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["scene"] == "Scene A")
+        .expect("Scene A playlist persisted");
     assert_eq!(
-        saved.1["playlists"][0]["items"],
+        saved_scene_a["items"],
         json!([id_short, id_long]),
         "persisted playlist items match"
     );
@@ -1245,7 +1302,7 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .expect("settings.json must exist on disk");
-    assert_eq!(saved_settings["version"], 1);
+    assert_eq!(saved_settings["version"], 2);
     assert_eq!(
         saved_settings["settings"]["obs_port"],
         json!(mock.port),
@@ -1331,14 +1388,10 @@ fn youtube_url_plays_through_core() {
         started.elapsed()
     );
 
-    handle.send(Command::CreatePlaylist {
-        name: "YT".into(),
-        scene: Some("Scene A".into()),
-    });
-    let snap = wait_snap(&handle, "playlist created", Duration::from_secs(5), |s| {
-        s.playlists.len() == 1
-    });
-    let pid = snap.playlists[0].id;
+    // Scene A's auto-created playlist gets the resolved track.
+    let pid = playlist_for_scene(&snap, "Scene A")
+        .expect("Scene A auto-created playlist")
+        .id;
     handle.send(Command::AddToPlaylist {
         playlist_id: pid,
         track_ids: vec![track.id],
@@ -1349,8 +1402,8 @@ fn youtube_url_plays_through_core() {
         Duration::from_secs(5),
         |s| {
             s.playlists
-                .first()
-                .is_some_and(|p| p.items.contains(&track.id))
+                .iter()
+                .any(|p| p.id == pid && p.items.contains(&track.id))
         },
     );
 

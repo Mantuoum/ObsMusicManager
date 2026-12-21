@@ -5,7 +5,7 @@
 //! Nothing in here blocks the UI thread: the UI only sends `Command`s and reads the
 //! shared snapshot slot.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::api::{
-    AudioView, Command, JobView, Library, LogLine, ObsState, PlayState, PlaybackMode, PlaybackView,
-    Playlist, PlaylistId, Settings, Snapshot, TrackId, TrackSource,
+    AudioView, Command, CoverImage, JobView, Library, LogLine, ObsState, PlayState, PlaybackMode,
+    PlaybackView, Playlist, PlaylistId, SceneTransition, Settings, Snapshot, TrackId, TrackSource,
+    YtdlpInstallState, YtdlpInstallView,
 };
 use crate::audio::{self, AudioCommand, AudioEvent, AudioHandle};
 use crate::obs::{self, ObsCommand, ObsConfig, ObsEvent, ObsHandle};
@@ -34,6 +35,10 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MAX_LOGS: usize = 200;
 /// At most this many entries are taken from an expanded YouTube playlist.
 const YT_PLAYLIST_CAP: usize = 300;
+/// Cover size (square, pixels) requested from the cover loader.
+const COVER_SIZE: u32 = 96;
+/// Covers kept in memory; the oldest inserted entry is evicted first.
+const COVER_CACHE_CAP: usize = 64;
 
 pub(crate) type SnapSlot = Arc<Mutex<Arc<Snapshot>>>;
 
@@ -49,6 +54,13 @@ pub(crate) enum InternalEvent {
     YoutubeResolved {
         url: String,
         result: Result<YoutubeInfo, String>,
+    },
+    YtdlpInstalled {
+        result: Result<PathBuf, String>,
+    },
+    CoverLoaded {
+        track_id: TrackId,
+        cover: Option<Arc<CoverImage>>,
     },
 }
 
@@ -90,8 +102,18 @@ pub(crate) struct Engine {
     audio: AudioView,
     jobs: Vec<JobView>,
     logs: Vec<LogLine>,
+    covers: BTreeMap<TrackId, Arc<CoverImage>>,
+    ytdlp_install: Option<YtdlpInstallView>,
 
     // ----- runtime state -----
+    /// Tracks with a cover load in flight (worker thread running).
+    cover_inflight: HashSet<TrackId>,
+    /// Tracks whose cover load found nothing; never retried.
+    cover_missing: HashSet<TrackId>,
+    /// Insertion order of `covers` for oldest-first eviction.
+    cover_order: VecDeque<TrackId>,
+    /// Job id of the running yt-dlp install (if any).
+    ytdlp_job: Option<u64>,
     runtimes: HashMap<PlaylistId, PlaylistRuntime>,
     /// OBS program scene that currently drives playback (None until OBS tells us).
     live_scene: Option<String>,
@@ -155,6 +177,11 @@ impl Engine {
         for p in playlists.iter_mut() {
             pl_logic::prune_items(p, &library);
         }
+        // Every playlist belongs to one OBS scene; storage normalization already
+        // drops unbound/duplicate-scene entries, this is the defensive pass.
+        let loaded_playlists = playlists.len();
+        pl_logic::normalize_playlists(&mut playlists);
+        let dropped_playlists = loaded_playlists.saturating_sub(playlists.len());
         settings.normalize();
 
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<InternalEvent>();
@@ -258,6 +285,12 @@ impl Engine {
             audio: audio_view,
             jobs: Vec::new(),
             logs: Vec::new(),
+            covers: BTreeMap::new(),
+            ytdlp_install: None,
+            cover_inflight: HashSet::new(),
+            cover_missing: HashSet::new(),
+            cover_order: VecDeque::new(),
+            ytdlp_job: None,
             runtimes: HashMap::new(),
             live_scene: None,
             current: None,
@@ -286,6 +319,12 @@ impl Engine {
             engine.dir.display()
         );
         engine.log("info", loaded);
+        if dropped_playlists > 0 {
+            engine.log(
+                "info",
+                format!("Dropped {dropped_playlists} playlist(s) without a scene binding"),
+            );
+        }
         engine
     }
 
@@ -346,6 +385,8 @@ impl Engine {
             audio: self.audio.clone(),
             jobs: self.jobs.clone(),
             logs: self.logs.clone(),
+            covers: self.covers.clone(),
+            ytdlp_install: self.ytdlp_install.clone(),
         }
     }
 
@@ -471,9 +512,30 @@ impl Engine {
     /// silently (a `Stop` immediately followed by `Play` would be replaced before
     /// its fade completes and could leave an unpredictable late `TrackEnded`).
     fn stop_voice(&mut self) {
+        self.silence_voice(None);
+    }
+
+    /// Go silent for a scene switch: with a crossfade (`Some(ms)`, ms > 0) the
+    /// active voice fades out over `ms` instead of the quick stop fade.
+    fn silence_voice(&mut self, crossfade_ms: Option<u32>) {
         if self.current.take().is_some() {
             self.pending_source_error = None;
-            let _ = self.audio_cmd.send(AudioCommand::Stop);
+            let cmd = match crossfade_ms {
+                Some(ms) if ms > 0 => AudioCommand::FadeOut { duration_ms: ms },
+                _ => AudioCommand::Stop,
+            };
+            let _ = self.audio_cmd.send(cmd);
+        }
+    }
+
+    /// Crossfade length for an OBS scene switch: `Some(ms)` only when the
+    /// setting is Crossfade with a non-zero duration; `None` means cut.
+    fn scene_crossfade_ms(&self) -> Option<u32> {
+        match self.settings.scene_transition {
+            SceneTransition::Crossfade if self.settings.scene_transition_ms > 0 => {
+                Some(self.settings.scene_transition_ms)
+            }
+            _ => None,
         }
     }
 
@@ -540,7 +602,9 @@ impl Engine {
     }
 
     /// Apply the playlist's `on_enter` option and start playback (or stay silent).
-    fn start_for_on_enter(&mut self, pid: PlaylistId) {
+    /// `crossfade_ms` is `Some(ms)` only when this happens as part of an OBS scene
+    /// switch with the crossfade transition enabled.
+    fn start_for_on_enter(&mut self, pid: PlaylistId, crossfade_ms: Option<u32>) {
         let Some(idx) = self.playlist_index(pid) else {
             return;
         };
@@ -556,18 +620,20 @@ impl Engine {
                 track_id,
                 position_ms,
             } => {
-                self.start_track(pid, track_id, position_ms, false);
+                self.start_track(pid, track_id, position_ms, false, crossfade_ms);
             }
             player::StartPlan::Silent => {
-                self.stop_voice();
+                self.silence_voice(crossfade_ms);
                 self.set_silent(pid);
-                self.log(
-                    "warn",
-                    format!(
-                        "Playlist \"{}\" has nothing playable",
-                        self.playlist_name(pid)
-                    ),
-                );
+                if self.playlist(pid).is_some_and(|p| !p.items.is_empty()) {
+                    self.log(
+                        "warn",
+                        format!(
+                            "Playlist \"{}\" has nothing playable",
+                            self.playlist_name(pid)
+                        ),
+                    );
+                }
             }
         }
     }
@@ -576,7 +642,7 @@ impl Engine {
     /// active voice and go silent.
     fn advance_in(&mut self, pid: PlaylistId) {
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false),
+            Some(tid) => self.start_track(pid, tid, 0, false, None),
             None => {
                 self.stop_voice();
                 self.set_silent(pid);
@@ -599,7 +665,19 @@ impl Engine {
     /// to account for. The pause gate is kept across `Play`, so it is set explicitly
     /// first: paused starts send `SetPaused(true)` before `Play` so the new voice
     /// never sounds for even a moment; normal starts clear it with `SetPaused(false)`.
-    fn start_track(&mut self, pid: PlaylistId, track_id: TrackId, start_ms: u64, paused: bool) {
+    ///
+    /// `crossfade_ms` is `Some(ms)` only for an OBS scene switch with the crossfade
+    /// transition enabled: the new voice replaces the old one with a crossfade
+    /// (`Transition`) instead of an immediate `Play`. Every other caller (natural
+    /// track changes, Next/Prev, Seek, device switch, unpause, ...) passes `None`.
+    fn start_track(
+        &mut self,
+        pid: PlaylistId,
+        track_id: TrackId,
+        start_ms: u64,
+        paused: bool,
+        crossfade_ms: Option<u32>,
+    ) {
         let Some(track) = self.library.track(track_id).cloned() else {
             return;
         };
@@ -645,7 +723,18 @@ impl Engine {
             // Clear the gate (Stop / a finished voice / a device loss / SetDevice may
             // have left it set) before handing the mixer the new voice.
             let _ = self.audio_cmd.send(AudioCommand::SetPaused(false));
-            let _ = self.audio_cmd.send(AudioCommand::Play { rx });
+            match crossfade_ms {
+                Some(ms) if ms > 0 => {
+                    let _ = self.audio_cmd.send(AudioCommand::Transition {
+                        rx,
+                        fade_out_ms: ms,
+                        fade_in_ms: ms,
+                    });
+                }
+                _ => {
+                    let _ = self.audio_cmd.send(AudioCommand::Play { rx });
+                }
+            }
         }
 
         self.current = Some(Current {
@@ -675,39 +764,62 @@ impl Engine {
 
     // ------------------------------------------------------------------ scene activation
 
+    /// Ensure the single playlist that owns `scene` exists (creating an empty one
+    /// named after the scene when needed) and return its id. Blank scene names have
+    /// no playlist.
+    fn ensure_scene_playlist(&mut self, scene: &str) -> Option<PlaylistId> {
+        let default_on_enter = self.settings.default_on_enter;
+        let (id, created) =
+            pl_logic::ensure_scene_playlist(&mut self.playlists, scene, None, default_on_enter)?;
+        if created {
+            self.dirty.playlists = true;
+            let name = self.playlist_name(id);
+            self.log(
+                "info",
+                format!("Created playlist \"{name}\" for scene \"{}\"", scene.trim()),
+            );
+        }
+        Some(id)
+    }
+
     /// The OBS program scene changed to `scene`. Leaving the old playlist saves its
-    /// position; the new scene's bound playlist is started per its `on_enter` rule
-    /// (or stays silent when paused / unbound / empty).
+    /// position; the new scene's own playlist is started per its `on_enter` rule
+    /// (or stays silent when paused / empty / nothing playable).
     fn activate_scene(&mut self, scene: String) {
         if self.live_scene.as_deref() == Some(scene.as_str()) {
             return; // repeated report of the same program scene: ignore
         }
+        let bound = self.ensure_scene_playlist(&scene);
+        let crossfade = self.scene_crossfade_ms();
+
         // 1. Remember where the old playlist was.
         self.save_current_to_runtime();
         self.consecutive_failures = 0;
         self.manual_stopped = false;
         self.playback.last_error = None;
 
-        // 2. Resolve the new scene. If a track starts below, its `Play` replaces the
-        //    old voice silently; otherwise (unbound / paused / nothing playable)
-        //    `stop_voice` fades it out.
+        // 2. Resolve the new scene. If a track starts below, its Play/Transition
+        //    replaces the old voice silently; otherwise (paused / empty / nothing
+        //    playable) the old voice fades or stops out.
         self.clear_playback_track();
         self.live_scene = Some(scene.clone());
         self.playback.scene = Some(scene.clone());
-        let bound = self.live_playlist_id();
         self.set_active_runtime(bound);
         self.playback.playlist_id = bound;
 
         match bound {
             None => {
-                self.stop_voice();
-                self.log("info", format!("OBS scene: \"{scene}\" (no playlist)"));
+                self.silence_voice(crossfade);
+                self.log(
+                    "info",
+                    format!("OBS scene: \"{scene}\" (blank scene name, staying silent)"),
+                );
             }
             Some(pid) => {
                 let name = self.playlist_name(pid);
                 let paused = self.playlist(pid).is_some_and(|p| p.paused);
                 if paused {
-                    self.stop_voice();
+                    self.silence_voice(crossfade);
                     self.log(
                         "info",
                         format!(
@@ -719,47 +831,7 @@ impl Engine {
                         "info",
                         format!("OBS scene: \"{scene}\" → playlist \"{name}\""),
                     );
-                    self.start_for_on_enter(pid);
-                }
-            }
-        }
-    }
-
-    /// A playlist binding change may have changed which playlist owns the live scene
-    /// (assigning a playlist to the current scene, clearing it, moving a scene).
-    fn sync_live_binding(&mut self) {
-        if self.live_scene.is_none() {
-            return;
-        }
-        let new_bound = self.live_playlist_id();
-        if new_bound == self.playback.playlist_id {
-            return;
-        }
-        self.save_current_to_runtime();
-        self.consecutive_failures = 0;
-        self.manual_stopped = false;
-        self.playback.last_error = None;
-        self.clear_playback_track();
-        self.set_active_runtime(new_bound);
-        self.playback.playlist_id = new_bound;
-        self.playback.scene = self.live_scene.clone();
-        match new_bound {
-            None => {
-                // Live scene lost its playlist → silence.
-                self.stop_voice();
-            }
-            Some(pid) => {
-                let name = self.playlist_name(pid);
-                let paused = self.playlist(pid).is_some_and(|p| p.paused);
-                if paused {
-                    self.stop_voice();
-                    self.log(
-                        "info",
-                        format!("Playlist \"{name}\" is paused (staying silent)"),
-                    );
-                } else {
-                    self.log("info", format!("Playing playlist \"{name}\""));
-                    self.start_for_on_enter(pid);
+                    self.start_for_on_enter(pid, crossfade);
                 }
             }
         }
@@ -869,6 +941,88 @@ impl Engine {
                 let _ = self.obs_cmd.send(ObsCommand::Connect(cfg));
                 self.log("info", "Reconnecting to OBS…");
             }
+
+            // ----- Extras -----
+            Command::InstallYtdlp => self.cmd_install_ytdlp(),
+            Command::RequestCover(id) => self.cmd_request_cover(id),
+        }
+    }
+
+    /// Download/install yt-dlp beside the app on a worker thread (blocking work
+    /// never runs on the engine thread). Ignored while an install is already running.
+    fn cmd_install_ytdlp(&mut self) {
+        if self
+            .ytdlp_install
+            .as_ref()
+            .is_some_and(|v| v.state == YtdlpInstallState::Downloading)
+        {
+            return;
+        }
+        let message = "Downloading yt-dlp…".to_string();
+        self.ytdlp_install = Some(YtdlpInstallView {
+            state: YtdlpInstallState::Downloading,
+            message: message.clone(),
+        });
+        let job_id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        self.jobs.push(JobView {
+            id: job_id,
+            label: "Downloading yt-dlp…".into(),
+        });
+        self.ytdlp_job = Some(job_id);
+        self.log("info", "Downloading yt-dlp…");
+
+        let dest = self.dir.join("tools");
+        let tx = self.ev_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("omm-ytdlp-install".into())
+            .spawn(move || {
+                let result = crate::source::install_ytdlp(&dest);
+                let _ = tx.send(InternalEvent::YtdlpInstalled { result });
+            });
+        if spawned.is_err() {
+            self.jobs.retain(|j| j.id != job_id);
+            self.ytdlp_job = None;
+            let message = "Could not start the yt-dlp installer thread".to_string();
+            self.ytdlp_install = Some(YtdlpInstallView {
+                state: YtdlpInstallState::Failed,
+                message: message.clone(),
+            });
+            self.log("error", message);
+        }
+    }
+
+    /// Load (and cache) a track's cover on a worker thread. Tracks already loaded,
+    /// known missing, or with a load in flight are skipped, as are unknown track ids.
+    fn cmd_request_cover(&mut self, id: TrackId) {
+        if self.covers.contains_key(&id)
+            || self.cover_missing.contains(&id)
+            || self.cover_inflight.contains(&id)
+        {
+            return;
+        }
+        let Some(track) = self.library.track(id).cloned() else {
+            return;
+        };
+        self.cover_inflight.insert(id);
+        let cache_dir = self.dir.join("covers");
+        let tx = self.ev_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("omm-cover".into())
+            .spawn(move || {
+                let cover = crate::covers::load_cover(&track, &cache_dir, COVER_SIZE).map(Arc::new);
+                let _ = tx.send(InternalEvent::CoverLoaded {
+                    track_id: id,
+                    cover,
+                });
+            });
+        if spawned.is_err() {
+            self.cover_inflight.remove(&id);
+            self.cover_missing.insert(id);
+            self.log(
+                "warn",
+                format!("Could not start the cover loader for track #{id}"),
+            );
         }
     }
 
@@ -1044,6 +1198,12 @@ impl Engine {
             return;
         };
         self.dirty.library = true;
+        // Forget cached cover state for the removed track (a re-added file gets a
+        // fresh id and therefore a fresh cover request).
+        self.covers.remove(&id);
+        self.cover_order.retain(|&t| t != id);
+        self.cover_inflight.remove(&id);
+        self.cover_missing.remove(&id);
 
         // Remove from every playlist (adjusting each runtime) and forget any
         // leftover bag/history/saved references.
@@ -1119,68 +1279,55 @@ impl Engine {
 
     // ----- Playlist commands -----
 
+    /// Legacy command: playlists are created automatically, one per OBS scene.
+    /// `scene: Some(s)` creates the scene's playlist with `name` only when the
+    /// scene has none yet; `scene: None` and scenes that already have a playlist
+    /// are ignored (never create unbound or duplicate playlists).
     fn cmd_create_playlist(&mut self, name: String, scene: Option<String>) {
-        let id = pl_logic::create_playlist(
+        let Some(scene) = pl_logic::normalize_scene(scene) else {
+            self.log(
+                "info",
+                "Ignored CreatePlaylist without a scene (playlists are per OBS scene)",
+            );
+            return;
+        };
+        let (id, created) = match pl_logic::ensure_scene_playlist(
             &mut self.playlists,
-            &name,
-            scene,
+            &scene,
+            Some(name.as_str()),
             self.settings.default_on_enter,
+        ) {
+            Some(v) => v,
+            None => return,
+        };
+        if !created {
+            return; // the scene already has its playlist: no duplicates
+        }
+        self.dirty.playlists = true;
+        let pname = self.playlist_name(id);
+        self.log(
+            "info",
+            format!("Created playlist \"{pname}\" for scene \"{scene}\""),
         );
-        self.dirty.playlists = true;
-        if let Some(p) = self.playlist(id) {
-            let (name, scene) = (p.name.clone(), p.scene.clone());
-            match scene {
-                Some(s) => self.log(
-                    "info",
-                    format!("Created playlist \"{name}\" for scene \"{s}\""),
-                ),
-                None => self.log("info", format!("Created playlist \"{name}\"")),
-            }
-        }
-        // Binding a playlist to the scene that is live right now takes effect at once.
-        self.sync_live_binding();
     }
 
+    /// Legacy command: scene playlists cannot be deleted (one playlist per scene).
     fn cmd_delete_playlist(&mut self, id: PlaylistId) {
-        if self.playlist_index(id).is_none() {
-            return;
-        }
-        let name = self.playlist_name(id);
-        let was_live = self.live_playlist_id() == Some(id) || self.playback.playlist_id == Some(id);
-        if self.current.as_ref().is_some_and(|c| c.playlist_id == id) {
-            self.stop_voice();
-            self.clear_playback_track();
-        }
-        pl_logic::delete_playlist(&mut self.playlists, id);
-        self.runtimes.remove(&id);
-        self.dirty.playlists = true;
-        self.log("info", format!("Deleted playlist \"{name}\""));
-        if was_live && self.live_scene.is_some() {
-            // Deleting the live scene's playlist leaves that scene without music.
-            self.stop_voice();
-            self.clear_playback_track();
-            self.consecutive_failures = 0;
-            self.manual_stopped = false;
-            let bound = self.live_playlist_id();
-            self.set_active_runtime(bound);
-            self.playback.playlist_id = bound;
-            self.playback.scene = self.live_scene.clone();
-            if let Some(pid) = bound {
-                // Only possible when another playlist was somehow bound too.
-                if !self.playlist(pid).is_some_and(|p| p.paused) {
-                    self.start_for_on_enter(pid);
-                }
-            }
+        if self.playlist_index(id).is_some() {
+            self.log(
+                "info",
+                "Ignored DeletePlaylist (each OBS scene keeps its playlist)",
+            );
         }
     }
 
-    fn cmd_set_playlist_scene(&mut self, id: PlaylistId, scene: Option<String>) {
-        if self.playlist_index(id).is_none() {
-            return;
-        }
-        if pl_logic::assign_scene(&mut self.playlists, id, scene) {
-            self.dirty.playlists = true;
-            self.sync_live_binding();
+    /// Legacy command: scene bindings are fixed (one playlist per scene).
+    fn cmd_set_playlist_scene(&mut self, id: PlaylistId, _scene: Option<String>) {
+        if self.playlist_index(id).is_some() {
+            self.log(
+                "info",
+                "Ignored SetPlaylistScene (each OBS scene has its own playlist)",
+            );
         }
     }
 
@@ -1250,7 +1397,7 @@ impl Engine {
                 } else {
                     // Live playlist was silent: start / resume per its on_enter rule.
                     self.begin_user_playback();
-                    self.start_for_on_enter(id);
+                    self.start_for_on_enter(id, None);
                 }
             }
         }
@@ -1353,7 +1500,7 @@ impl Engine {
         self.playback.playlist_id = Some(pid);
         self.playback.scene = self.live_scene.clone();
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false),
+            Some(tid) => self.start_track(pid, tid, 0, false, None),
             None => {
                 self.stop_voice();
                 self.set_silent(pid);
@@ -1386,22 +1533,22 @@ impl Engine {
         // Past 3 s in the current track: restart it from 0.
         if let Some(cur) = self.current.clone().filter(|c| c.playlist_id == pid) {
             if self.current_position_ms() > player::PREV_RESTART_MS {
-                self.start_track(pid, cur.track_id, 0, false);
+                self.start_track(pid, cur.track_id, 0, false, None);
                 return;
             }
         }
         // Go back: ordered previous index (wrapping) / shuffle history.
         if let Some(tid) = self.pick_prev_in(pid) {
-            self.start_track(pid, tid, 0, false);
+            self.start_track(pid, tid, 0, false, None);
             return;
         }
         // Else restart the current track; with no current track, pick like Next.
         if let Some(cur) = self.current.clone().filter(|c| c.playlist_id == pid) {
-            self.start_track(pid, cur.track_id, 0, false);
+            self.start_track(pid, cur.track_id, 0, false, None);
             return;
         }
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false),
+            Some(tid) => self.start_track(pid, tid, 0, false, None),
             None => {
                 self.set_silent(pid);
                 self.log(
@@ -1468,7 +1615,7 @@ impl Engine {
         self.begin_user_playback();
         self.playback.playlist_id = Some(pid);
         self.playback.scene = self.live_scene.clone();
-        self.start_for_on_enter(pid);
+        self.start_for_on_enter(pid, None);
     }
 
     fn cmd_seek(&mut self, position_ms: u64) {
@@ -1489,7 +1636,7 @@ impl Engine {
         let paused = self.playback.state == PlayState::Paused;
         self.consecutive_failures = 0;
         self.playback.last_error = None;
-        self.start_track(pid, cur.track_id, target, paused);
+        self.start_track(pid, cur.track_id, target, paused, None);
     }
 
     // ----- Settings & OBS commands -----
@@ -1572,7 +1719,7 @@ impl Engine {
                     if self.playlists.iter().any(|p| p.id == pid)
                         && self.library.track(track_id).is_some() =>
                 {
-                    self.start_track(pid, track_id, position_ms, paused);
+                    self.start_track(pid, track_id, position_ms, paused, None);
                 }
                 Some(_) => {
                     self.clear_playback_track();
@@ -1600,6 +1747,68 @@ impl Engine {
             InternalEvent::Obs(e) => self.handle_obs_event(e),
             InternalEvent::YoutubeResolved { url, result } => {
                 self.handle_youtube_resolved(url, result)
+            }
+            InternalEvent::YtdlpInstalled { result } => self.handle_ytdlp_installed(result),
+            InternalEvent::CoverLoaded { track_id, cover } => {
+                self.handle_cover_loaded(track_id, cover)
+            }
+        }
+    }
+
+    fn handle_ytdlp_installed(&mut self, result: Result<PathBuf, String>) {
+        // The install job ends in every case.
+        if let Some(id) = self.ytdlp_job.take() {
+            self.jobs.retain(|j| j.id != id);
+        }
+        match result {
+            Ok(path) => {
+                let shown = path.display().to_string();
+                if self.settings.ytdlp_path != shown {
+                    self.settings.ytdlp_path = shown;
+                    self.dirty.settings = true;
+                }
+                let message = format!("yt-dlp installed at {}", path.display());
+                self.ytdlp_install = Some(YtdlpInstallView {
+                    state: YtdlpInstallState::Done,
+                    message: message.clone(),
+                });
+                self.log("info", message);
+            }
+            Err(message) => {
+                self.ytdlp_install = Some(YtdlpInstallView {
+                    state: YtdlpInstallState::Failed,
+                    message: message.clone(),
+                });
+                self.log("warn", format!("yt-dlp install failed: {message}"));
+            }
+        }
+    }
+
+    fn handle_cover_loaded(&mut self, track_id: TrackId, cover: Option<Arc<CoverImage>>) {
+        self.cover_inflight.remove(&track_id);
+        if self.library.track(track_id).is_none() {
+            return; // track was removed while its cover was loading
+        }
+        match cover {
+            Some(cover) => {
+                self.cover_missing.remove(&track_id);
+                if let Some(slot) = self.covers.get_mut(&track_id) {
+                    *slot = cover;
+                    return;
+                }
+                // Simple oldest-inserted-first cap: never holds more than
+                // COVER_CACHE_CAP covers in memory.
+                while self.covers.len() >= COVER_CACHE_CAP {
+                    let Some(oldest) = self.cover_order.pop_front() else {
+                        break;
+                    };
+                    self.covers.remove(&oldest);
+                }
+                self.covers.insert(track_id, cover);
+                self.cover_order.push_back(track_id);
+            }
+            None => {
+                self.cover_missing.insert(track_id);
             }
         }
     }
@@ -1715,7 +1924,7 @@ impl Engine {
         }
         // Try the next track (missing local files are skipped at pick time).
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false),
+            Some(tid) => self.start_track(pid, tid, 0, false, None),
             None => {
                 self.set_silent(pid);
                 self.log(
@@ -1753,6 +1962,17 @@ impl Engine {
                 }
             }
             ObsEvent::Scenes { scenes, current } => {
+                // Every OBS scene gets its own playlist as soon as it is learned
+                // (and the current scene too when it is not in the list yet).
+                let mut names = scenes.clone();
+                if let Some(scene) = &current {
+                    if !names.iter().any(|s| s == scene) {
+                        names.push(scene.clone());
+                    }
+                }
+                for scene in &names {
+                    self.ensure_scene_playlist(scene);
+                }
                 self.obs.scenes = scenes;
                 self.obs.current_scene = current.clone();
                 if self.obs.connected {
@@ -1764,6 +1984,8 @@ impl Engine {
                 }
             }
             ObsEvent::CurrentScene { scene } => {
+                // A scene can be reported before any scene list contains it.
+                self.ensure_scene_playlist(&scene);
                 self.obs.current_scene = Some(scene.clone());
                 if self.live_scene.as_deref() != Some(scene.as_str()) {
                     self.activate_scene(scene);
@@ -1885,6 +2107,12 @@ pub(crate) mod test_support {
                 audio: AudioView::default(),
                 jobs: Vec::new(),
                 logs: Vec::new(),
+                covers: BTreeMap::new(),
+                ytdlp_install: None,
+                cover_inflight: HashSet::new(),
+                cover_missing: HashSet::new(),
+                cover_order: VecDeque::new(),
+                ytdlp_job: None,
                 runtimes: HashMap::new(),
                 live_scene: None,
                 current: None,
@@ -1999,6 +2227,8 @@ mod tests {
                 AudioCommand::SetPaused(false) => "resume",
                 AudioCommand::SetVolume(_) => "volume",
                 AudioCommand::SetDevice(_) => "device",
+                AudioCommand::FadeOut { .. } => "fade_out",
+                AudioCommand::Transition { .. } => "transition",
                 AudioCommand::Shutdown => "shutdown",
             })
             .collect()
@@ -2065,7 +2295,7 @@ mod tests {
             &e,
             "OBS scene: \"Scene 1\" → playlist \"Play\""
         ));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
         assert!(e.runtimes.get(&1).unwrap().active);
         assert!(!e.runtimes.get(&2).map(|r| r.active).unwrap_or(false));
 
@@ -2078,7 +2308,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_without_playlist_is_silent() {
+    fn scene_without_tracks_is_silent_with_auto_created_playlist() {
         let dir = TestDir::new("no-playlist");
         let lib = fixture(dir.path(), 2);
         let pls = vec![playlist(
@@ -2091,12 +2321,57 @@ mod tests {
         )];
         let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
         obs_scene(&mut e, "Nothing Here");
+
+        let pid = e.live_playlist_id().expect("scene playlist auto-created");
+        assert_ne!(pid, 1);
+        let created = e.playlist(pid).unwrap().clone();
+        assert_eq!(created.name, "Nothing Here");
+        assert_eq!(created.scene.as_deref(), Some("Nothing Here"));
+        assert_eq!(created.mode, PlaybackMode::Shuffle);
+        assert_eq!(created.on_enter, OnEnter::Fresh);
+        assert!(created.items.is_empty());
+        assert!(!created.paused);
+        assert!(e.dirty.playlists);
+
+        // Every scene OBS reported has its own playlist (Scenes = [scene, "Other"]).
+        assert!(e
+            .playlists
+            .iter()
+            .any(|p| p.scene.as_deref() == Some("Other")));
+
         assert_eq!(e.playback.state, PlayState::Stopped);
-        assert_eq!(e.playback.playlist_id, None);
+        assert_eq!(e.playback.playlist_id, Some(pid));
         assert_eq!(e.playback.scene.as_deref(), Some("Nothing Here"));
         assert_eq!(e.playback.track_id, None);
-        assert!(audio_kinds(&w).is_empty());
-        assert!(logs_contain(&e, "no playlist"));
+        assert!(audio_kinds(&w).is_empty(), "no voice to fade or stop");
+        assert!(logs_contain(
+            &e,
+            "Created playlist \"Nothing Here\" for scene \"Nothing Here\""
+        ));
+        assert!(logs_contain(
+            &e,
+            "OBS scene: \"Nothing Here\" → playlist \"Nothing Here\""
+        ));
+        assert!(!logs_contain(&e, "no playlist"));
+
+        // The same scene reported again never creates a second playlist or logs again.
+        let count = e.playlists.len();
+        let created_logs = e
+            .logs
+            .iter()
+            .filter(|l| l.text.starts_with("Created playlist"))
+            .count();
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Nothing Here".into(),
+        }));
+        assert_eq!(e.playlists.len(), count);
+        assert_eq!(
+            e.logs
+                .iter()
+                .filter(|l| l.text.starts_with("Created playlist"))
+                .count(),
+            created_logs
+        );
     }
 
     #[test]
@@ -2148,8 +2423,9 @@ mod tests {
         assert_eq!(e.playback.state, PlayState::Playing);
         assert_eq!(e.playback.playlist_id, Some(2));
         assert_eq!(e.playback.track_id, Some(102));
-        // The new track's Play replaces the old voice silently: no Stop is sent.
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        // The new track's Transition (crossfade 500 ms) replaces the old voice
+        // without a Stop.
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
         assert_eq!(e.stale_ends, 0);
 
         // Replacing a voice emits no TrackEnded in the mixer, so the very next
@@ -2181,7 +2457,7 @@ mod tests {
             None,
             "resume point consumed"
         );
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // Position continues from the offset: +5 s of audio → 25 s.
         set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5);
@@ -2209,14 +2485,6 @@ mod tests {
                 PlaybackMode::Ordered,
                 OnEnter::Restart,
                 &[101, 102, 103],
-            ),
-            playlist(
-                3,
-                "Unbound",
-                None,
-                PlaybackMode::Ordered,
-                OnEnter::Fresh,
-                &[],
             ),
         ];
         pls[1].paused = false;
@@ -2300,7 +2568,7 @@ mod tests {
             track_id: 999,
             position_ms: 5000,
         });
-        e.start_for_on_enter(1);
+        e.start_for_on_enter(1, None);
         assert_eq!(
             e.playback.track_id,
             Some(101),
@@ -2319,7 +2587,7 @@ mod tests {
         });
         rt.cursor = None;
         rt.last_played = None;
-        e.start_for_on_enter(1);
+        e.start_for_on_enter(1, None);
         assert_eq!(
             e.playback.track_id,
             Some(102),
@@ -2365,16 +2633,17 @@ mod tests {
         assert_eq!(audio_kinds(&w), vec!["pause"]);
 
         // Switching away (to a playing playlist) replaces the paused voice with the
-        // new track's Play: no Stop, and the new track starts unpaused.
+        // new track's Transition (scene crossfade): no Stop, and the new track starts
+        // unpaused.
         e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
             scene: "Scene 2".into(),
         }));
         assert_eq!(e.playback.state, PlayState::Playing);
         assert_eq!(e.playback.playlist_id, Some(2));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // Returning to Scene 1 while paused: silent, bound, playlist_id kept, and the
-        // paused voice is stopped.
+        // paused voice is faded out (scene crossfade instead of a stop).
         e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
             scene: "Scene 1".into(),
         }));
@@ -2382,7 +2651,7 @@ mod tests {
         assert_eq!(e.playback.playlist_id, Some(1));
         assert_eq!(e.playback.scene.as_deref(), Some("Scene 1"));
         assert_eq!(e.playback.track_id, None);
-        assert_eq!(audio_kinds(&w), vec!["stop"]);
+        assert_eq!(audio_kinds(&w), vec!["fade_out"]);
 
         // Unpausing while its scene is live starts playback (on_enter Fresh → next bag/cursor).
         e.handle_command(Command::SetPlaylistPaused {
@@ -2549,7 +2818,12 @@ mod tests {
         }));
         assert_eq!(e.playback.state, PlayState::Stopped);
         assert_eq!(e.playback.playlist_id, Some(2));
-        assert!(!audio_kinds(&w).contains(&"play"));
+        assert_eq!(e.playback.track_id, None);
+        assert_eq!(
+            audio_kinds(&w),
+            vec!["fade_out"],
+            "going silent on a scene switch uses a fade-out under crossfade"
+        );
     }
 
     // ------------------------------------------------------------------ transport commands
@@ -2760,7 +3034,7 @@ mod tests {
             Some(101),
             "Restart restarts from the top"
         );
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
     }
 
     #[test]
@@ -3419,7 +3693,7 @@ mod tests {
             playlist(
                 2,
                 "Q",
-                None,
+                Some("S2"),
                 PlaybackMode::Shuffle,
                 OnEnter::Fresh,
                 &[102, 103],
@@ -3494,7 +3768,7 @@ mod tests {
     }
 
     #[test]
-    fn playlist_create_rename_scene_and_delete_rules() {
+    fn legacy_playlist_create_delete_and_scene_commands_are_safe() {
         let dir = TestDir::new("playlist-cmds");
         let lib = fixture(dir.path(), 2);
         let pls = vec![playlist(
@@ -3512,97 +3786,239 @@ mod tests {
         let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
         obs_scene(&mut e, "S1");
         assert_eq!(e.playback.playlist_id, Some(1));
+        // obs_scene reported [S1, Other]: "Other" got its own auto-created playlist.
+        let other = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("Other"))
+            .cloned()
+            .expect("Other playlist auto-created");
+        assert_eq!(other.name, "Other");
+        assert_eq!(other.mode, PlaybackMode::Shuffle);
+        assert_eq!(other.on_enter, OnEnter::Resume);
         let _ = audio_kinds(&w);
+        e.dirty.playlists = false;
 
-        // Create with an empty name: fallback "Playlist", unique id, default on_enter.
+        // Create with no scene is ignored: never an unbound playlist.
         e.handle_command(Command::CreatePlaylist {
-            name: "   ".into(),
+            name: "Loose".into(),
             scene: None,
         });
-        let created = e.playlist(2).cloned().unwrap();
-        assert_eq!(created.name, "Playlist");
+        assert!(!e.dirty.playlists);
+        assert_eq!(e.playlists.len(), 2);
+        assert!(logs_contain(&e, "Ignored CreatePlaylist without a scene"));
+        assert!(audio_kinds(&w).is_empty());
+
+        // Create for a scene that already has a playlist (even the live one) is a
+        // no-op: no duplicate, playback untouched.
+        e.handle_command(Command::CreatePlaylist {
+            name: "Duplicate".into(),
+            scene: Some("S1".into()),
+        });
+        assert!(!e.dirty.playlists);
+        assert_eq!(e.playlists.len(), 2);
+        assert_eq!(e.playlist(1).unwrap().name, "Existing");
+        assert!(audio_kinds(&w).is_empty());
+
+        // Create for a scene without a playlist: that scene's one playlist, with the
+        // given name and the default on_enter.
+        e.handle_command(Command::CreatePlaylist {
+            name: "Second".into(),
+            scene: Some(" S2 ".into()),
+        });
+        let created = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("S2"))
+            .cloned()
+            .expect("S2 playlist created");
+        assert_eq!(created.name, "Second");
         assert_eq!(created.mode, PlaybackMode::Shuffle);
         assert_eq!(created.on_enter, OnEnter::Resume);
         assert!(!created.paused);
-        assert_eq!(created.scene, None);
+        assert!(created.items.is_empty());
         assert!(e.dirty.playlists);
-        assert!(
-            audio_kinds(&w).is_empty(),
-            "unbound create doesn't touch playback"
-        );
+        assert_eq!(e.playback.playlist_id, Some(1), "new scene is not live");
+        assert!(audio_kinds(&w).is_empty());
 
+        // A second create for the same scene does nothing.
+        e.dirty.playlists = false;
         e.handle_command(Command::CreatePlaylist {
-            name: "Second".into(),
+            name: "Again".into(),
             scene: Some("S2".into()),
         });
-        e.handle_command(Command::CreatePlaylist {
-            name: "second".into(),
-            scene: None,
-        });
-        assert_eq!(
-            e.playlist(4).unwrap().name,
-            "second 2",
-            "names unique case-insensitively"
-        );
-        e.handle_command(Command::CreatePlaylist {
-            name: "SECOND".into(),
-            scene: None,
-        });
-        assert_eq!(e.playlist(5).unwrap().name, "SECOND 3");
-        e.handle_command(Command::AddToPlaylist {
-            playlist_id: 2,
-            track_ids: vec![101, 102],
-        });
-        let _ = audio_kinds(&w);
+        assert!(!e.dirty.playlists);
+        assert_eq!(e.playlist(created.id).unwrap().name, "Second");
 
-        // Assign the live scene "S1" to playlist 2: takes effect immediately and clears
-        // the old owner's binding.
-        e.handle_command(Command::SetPlaylistScene {
-            id: 2,
-            scene: Some("S1".into()),
+        // A blank name falls back to "Playlist"; names stay unique case-insensitively.
+        e.handle_command(Command::CreatePlaylist {
+            name: "   ".into(),
+            scene: Some("S3".into()),
         });
-        assert_eq!(e.playlist(1).unwrap().scene, None);
-        assert_eq!(e.playlist(2).unwrap().scene.as_deref(), Some("S1"));
-        assert_eq!(e.playback.playlist_id, Some(2));
-        assert_eq!(e.playback.state, PlayState::Playing);
-        let kinds = audio_kinds(&w);
-        assert!(
-            kinds.contains(&"play"),
-            "new live playlist starts: {kinds:?}"
-        );
+        let blank = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("S3"))
+            .cloned()
+            .unwrap();
+        assert_eq!(blank.name, "Playlist");
+        e.handle_command(Command::CreatePlaylist {
+            name: "playlist".into(),
+            scene: Some("S4".into()),
+        });
+        let dup = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("S4"))
+            .cloned()
+            .unwrap();
+        assert_eq!(dup.name, "playlist 2");
 
-        // Rename.
+        // Rename keeps working and does not change the scene binding.
         e.handle_command(Command::RenamePlaylist {
-            id: 2,
+            id: 1,
             name: "  Renamed ".into(),
         });
-        assert_eq!(e.playlist(2).unwrap().name, "Renamed");
+        assert_eq!(e.playlist(1).unwrap().name, "Renamed");
+        assert_eq!(e.playlist(1).unwrap().scene.as_deref(), Some("S1"));
+        assert_eq!(e.live_playlist_id(), Some(1));
 
-        // Delete the live playlist → stop + silent, live scene keeps existing with no playlist.
+        // Delete is ignored: the live playlist keeps playing.
         let _ = audio_kinds(&w);
-        e.handle_command(Command::DeletePlaylist(2));
-        assert!(e.playlist(2).is_none());
-        assert!(!e.runtimes.contains_key(&2));
-        assert_eq!(e.playback.state, PlayState::Stopped);
-        assert_eq!(e.playback.playlist_id, None);
-        assert_eq!(e.playback.track_id, None);
-        assert_eq!(e.playback.scene.as_deref(), Some("S1"));
-        assert!(audio_kinds(&w).contains(&"stop"));
+        e.dirty.playlists = false;
+        e.handle_command(Command::DeletePlaylist(1));
+        assert!(e.playlist(1).is_some());
+        assert_eq!(e.playlist(1).unwrap().scene.as_deref(), Some("S1"));
+        assert_eq!(e.playback.state, PlayState::Playing);
+        assert_eq!(e.playback.playlist_id, Some(1));
+        assert!(!e.dirty.playlists);
+        assert!(audio_kinds(&w).is_empty());
 
-        // Deleting the playing playlist while another owns the live scene switches cleanly.
+        // SetPlaylistScene is ignored: bindings are fixed to scenes.
+        e.handle_command(Command::SetPlaylistScene {
+            id: 1,
+            scene: Some("Other".into()),
+        });
+        assert_eq!(e.playlist(1).unwrap().scene.as_deref(), Some("S1"));
+        assert_eq!(
+            e.playlist(other.id).unwrap().scene.as_deref(),
+            Some("Other")
+        );
+        assert!(!e.dirty.playlists);
+        assert!(audio_kinds(&w).is_empty());
+    }
+
+    #[test]
+    fn scenes_events_create_one_playlist_per_scene_and_keep_missing_ones() {
+        let dir = TestDir::new("scene-playlists");
+        let lib = fixture(dir.path(), 2);
+        let settings = Settings {
+            default_on_enter: OnEnter::Restart,
+            ..Settings::default()
+        };
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
+        e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
+            version: "5.5.0".into(),
+        }));
+        e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
+            scenes: vec!["A".into(), "B".into()],
+            current: Some("B".into()),
+        }));
+        assert_eq!(e.playlists.len(), 2, "one playlist per scene");
+        let a = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("A"))
+            .cloned()
+            .unwrap();
+        let b = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("B"))
+            .cloned()
+            .unwrap();
+        assert_eq!(a.name, "A");
+        assert_eq!(a.mode, PlaybackMode::Shuffle);
+        assert_eq!(a.on_enter, OnEnter::Restart);
+        assert!(a.items.is_empty());
+        assert!(!a.paused);
+        assert_eq!(b.scene.as_deref(), Some("B"));
+        assert!(e.dirty.playlists);
+        // B is the program scene: live but empty → silent with its playlist id.
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        assert_eq!(e.playback.playlist_id, Some(b.id));
+        assert_eq!(e.playback.scene.as_deref(), Some("B"));
+        assert!(audio_kinds(&w).is_empty());
+
+        // Put an item in B, then OBS drops B from its scene list: B keeps its
+        // playlist and items (never unassigned or deleted), C gets a new one.
         e.handle_command(Command::AddToPlaylist {
-            playlist_id: 3,
+            playlist_id: b.id,
             track_ids: vec![101],
         });
-        e.handle_command(Command::SetPlaylistScene {
-            id: 3,
-            scene: Some("S1".into()),
-        });
-        assert_eq!(e.playback.playlist_id, Some(3));
-        assert_eq!(e.playback.state, PlayState::Playing);
-        e.handle_command(Command::DeletePlaylist(3));
+        e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
+            scenes: vec!["A".into(), "C".into()],
+            current: Some("A".into()),
+        }));
+        assert!(
+            e.playlist(b.id).is_some(),
+            "missing scene keeps its playlist"
+        );
+        assert_eq!(e.playlist(b.id).unwrap().items, vec![101]);
+        assert_eq!(e.playlists.len(), 3, "C added, A/B kept");
+        let c = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("C"))
+            .cloned()
+            .unwrap();
+        assert_eq!(c.name, "C");
+        assert_eq!(e.obs.current_scene.as_deref(), Some("A"));
+        assert_eq!(e.playback.playlist_id, Some(a.id));
         assert_eq!(e.playback.state, PlayState::Stopped);
-        assert_eq!(e.playback.playlist_id, None);
+
+        // A current scene not in the reported list also gets its playlist.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
+            scenes: vec!["A".into(), "C".into()],
+            current: Some("Hidden".into()),
+        }));
+        let hidden = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("Hidden"))
+            .cloned()
+            .expect("current scene outside the list gets a playlist");
+        assert_eq!(hidden.name, "Hidden");
+        assert_eq!(e.playback.playlist_id, Some(hidden.id));
+        assert_eq!(e.obs.scenes, vec!["A".to_string(), "C".to_string()]);
+
+        // A scene first seen only through CurrentScene gets its playlist too.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Z".into(),
+        }));
+        let z = e
+            .playlists
+            .iter()
+            .find(|p| p.scene.as_deref() == Some("Z"))
+            .cloned()
+            .expect("CurrentScene creates the scene playlist");
+        assert_eq!(z.name, "Z");
+        assert_eq!(e.playback.playlist_id, Some(z.id));
+        assert_eq!(e.playback.scene.as_deref(), Some("Z"));
+        assert_eq!(e.playlists.len(), 5);
+
+        // Re-reporting the same scenes creates nothing new.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
+            scenes: vec![
+                "A".into(),
+                "C".into(),
+                "Z".into(),
+                "Hidden".into(),
+                "B".into(),
+            ],
+            current: Some("Z".into()),
+        }));
+        assert_eq!(e.playlists.len(), 5);
     }
 
     #[test]
@@ -4124,7 +4540,7 @@ mod tests {
         }));
         assert_eq!(e.playback.track_id, Some(102));
         assert_eq!(e.obs.current_scene.as_deref(), Some("Scene 2"));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // SetupResult and Log.
         e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
@@ -4489,10 +4905,6 @@ mod tests {
             &[101],
         )];
         let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
-        e.handle_command(Command::CreatePlaylist {
-            name: "X".into(),
-            scene: None,
-        });
         e.publish();
         let snap1 = e.snap_slot.lock().unwrap().clone();
 
@@ -4538,9 +4950,19 @@ mod tests {
         e.publish();
         let snap = e.snap_slot.lock().unwrap().clone();
         assert_eq!(snap.library.tracks.len(), 3);
-        assert_eq!(snap.playlists.len(), 1);
+        assert_eq!(
+            snap.playlists.len(),
+            2,
+            "S plus the auto-created playlist for the other reported scene"
+        );
+        assert!(snap
+            .playlists
+            .iter()
+            .any(|p| p.scene.as_deref() == Some("Other")));
         assert_eq!(snap.playback.track_id, Some(101));
         assert_eq!(snap.obs.scenes, vec!["S".to_string(), "Other".to_string()]);
+        assert!(snap.covers.is_empty());
+        assert_eq!(snap.ytdlp_install, None);
         assert!(!snap.logs.is_empty());
         assert!(snap.logs.len() <= MAX_LOGS);
     }
@@ -4583,11 +5005,21 @@ mod tests {
     fn spawn_core_in_end_to_end_import_playlist_and_persist() {
         // Drives the real `spawn_core_in`: bootstrap (storage load, audio/OBS worker
         // spawn, device selection), the select! loop, snapshot publishing, debounced
-        // saves and shutdown. Nothing is ever bound to a real OBS scene name, so no
-        // playback is started even if OBS happens to be running on this machine.
+        // saves and shutdown. Settings point the OBS worker at a closed local port so
+        // no real OBS instance (even one running on this machine) is ever contacted
+        // and no auto-created scene playlists appear.
         let dir = TestDir::new("e2e");
         let cfg = dir.path().join("config");
         let audio_file = touch(dir.path(), "Hello E2E.flac");
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let settings = Settings {
+            obs_port: closed_port,
+            ..Settings::default()
+        };
+        storage::save_settings(&cfg, &settings).expect("write test settings");
         let handle = crate::core::spawn_core_in(cfg.clone());
 
         let wait_for = |pred: &dyn Fn(&Snapshot) -> bool| -> Option<Arc<Snapshot>> {
@@ -4701,7 +5133,7 @@ mod tests {
         let pls = vec![playlist(
             1,
             "P",
-            None,
+            Some("S"),
             PlaybackMode::Ordered,
             OnEnter::Fresh,
             &[101],
@@ -4714,5 +5146,499 @@ mod tests {
         assert_eq!(e.playback.state, PlayState::Stopped);
         assert!(audio_kinds(&w).is_empty());
         assert!(logs_contain(&e, "Next: no live scene playlist"));
+    }
+
+    // ------------------------------------------------------------------ scene transitions
+
+    #[test]
+    fn scene_switch_with_cut_or_zero_ms_uses_immediate_play_and_stop() {
+        for (tag, settings) in [
+            (
+                "cut",
+                Settings {
+                    scene_transition: SceneTransition::Cut,
+                    ..Settings::default()
+                },
+            ),
+            (
+                "zero",
+                Settings {
+                    scene_transition: SceneTransition::Crossfade,
+                    scene_transition_ms: 0,
+                    ..Settings::default()
+                },
+            ),
+        ] {
+            let dir = TestDir::new(tag);
+            let lib = fixture(dir.path(), 2);
+            let pls = vec![
+                playlist(
+                    1,
+                    "One",
+                    Some("Scene 1"),
+                    PlaybackMode::Ordered,
+                    OnEnter::Fresh,
+                    &[101],
+                ),
+                playlist(
+                    2,
+                    "Two",
+                    Some("Scene 2"),
+                    PlaybackMode::Ordered,
+                    OnEnter::Fresh,
+                    &[102],
+                ),
+                playlist(
+                    3,
+                    "Empty",
+                    Some("Scene 3"),
+                    PlaybackMode::Ordered,
+                    OnEnter::Fresh,
+                    &[],
+                ),
+            ];
+            let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+            obs_scene(&mut e, "Scene 1");
+            assert_eq!(e.playback.track_id, Some(101));
+            assert_eq!(audio_kinds(&w), vec!["resume", "play"], "{tag}");
+
+            // Scene switch to a playing scene: immediate Play, no Transition.
+            e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+                scene: "Scene 2".into(),
+            }));
+            assert_eq!(e.playback.track_id, Some(102));
+            assert_eq!(audio_kinds(&w), vec!["resume", "play"], "{tag}");
+
+            // Scene switch to an empty scene: Stop, not FadeOut.
+            e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+                scene: "Scene 3".into(),
+            }));
+            assert_eq!(e.playback.state, PlayState::Stopped);
+            assert_eq!(audio_kinds(&w), vec!["stop"], "{tag}");
+
+            // From silence into a playing scene: plain Play.
+            e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+                scene: "Scene 1".into(),
+            }));
+            assert_eq!(e.playback.track_id, Some(101));
+            assert_eq!(audio_kinds(&w), vec!["resume", "play"], "{tag}");
+        }
+    }
+
+    #[test]
+    fn scene_switch_crossfade_uses_transition_and_fade_out() {
+        let dir = TestDir::new("transition-cross");
+        let lib = fixture(dir.path(), 2);
+        let mut pls = vec![
+            playlist(
+                1,
+                "One",
+                Some("Scene 1"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101],
+            ),
+            playlist(
+                2,
+                "Two",
+                Some("Scene 2"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[102],
+            ),
+            playlist(
+                3,
+                "Empty",
+                Some("Scene 3"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[],
+            ),
+            playlist(
+                4,
+                "Paused",
+                Some("Scene 4"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101],
+            ),
+        ];
+        pls[3].paused = true;
+        let settings = Settings::default();
+        assert_eq!(settings.scene_transition, SceneTransition::Crossfade);
+        assert_eq!(settings.scene_transition_ms, 500);
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+
+        // Initial scene activation also crossfades in.
+        obs_scene(&mut e, "Scene 1");
+        assert_eq!(e.playback.track_id, Some(101));
+        let cmds = w.audio_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], AudioCommand::SetPaused(false)));
+        match &cmds[1] {
+            AudioCommand::Transition {
+                fade_out_ms,
+                fade_in_ms,
+                ..
+            } => {
+                assert_eq!((*fade_out_ms, *fade_in_ms), (500, 500));
+            }
+            other => panic!("expected Transition, got {other:?}"),
+        }
+
+        // Next inside the same scene is not a scene switch: plain Play.
+        e.handle_command(Command::Next);
+        assert_eq!(e.playback.track_id, Some(101));
+        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        // Natural track end is not a scene switch either.
+        e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+
+        // Switch to another playing scene: Transition replaces the old voice.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 2".into(),
+        }));
+        assert_eq!(e.playback.track_id, Some(102));
+        let cmds = w.audio_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], AudioCommand::SetPaused(false)));
+        match &cmds[1] {
+            AudioCommand::Transition {
+                fade_out_ms,
+                fade_in_ms,
+                ..
+            } => assert_eq!((*fade_out_ms, *fade_in_ms), (500, 500)),
+            other => panic!("expected Transition, got {other:?}"),
+        }
+
+        // Switch to an empty scene: FadeOut of the active voice (no Stop).
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 3".into(),
+        }));
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        let cmds = w.audio_cmds();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            cmds[0],
+            AudioCommand::FadeOut { duration_ms: 500 }
+        ));
+        // Its TrackEnded arrives while no voice is loaded → ignored.
+        e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        assert_eq!(e.playback.track_id, None);
+
+        // From silence straight into a playing scene: Transition (fade-in only).
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 1".into(),
+        }));
+        assert_eq!(e.playback.track_id, Some(101));
+        let cmds = w.audio_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(
+            cmds[1],
+            AudioCommand::Transition {
+                fade_out_ms: 500,
+                fade_in_ms: 500,
+                ..
+            }
+        ));
+
+        // Into a paused playlist from a playing scene: FadeOut, never Transition.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 4".into(),
+        }));
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        assert_eq!(e.playback.playlist_id, Some(4));
+        let cmds = w.audio_cmds();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            cmds[0],
+            AudioCommand::FadeOut { duration_ms: 500 }
+        ));
+
+        // Between silent scenes (empty → paused) there is no voice to fade.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 3".into(),
+        }));
+        assert!(w.audio_cmds().is_empty());
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 4".into(),
+        }));
+        assert!(w.audio_cmds().is_empty());
+    }
+
+    #[test]
+    fn scene_transition_setting_changes_apply_to_next_scene_switch() {
+        let dir = TestDir::new("transition-settings");
+        let lib = fixture(dir.path(), 2);
+        let pls = vec![
+            playlist(
+                1,
+                "One",
+                Some("Scene 1"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101],
+            ),
+            playlist(
+                2,
+                "Two",
+                Some("Scene 2"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[102],
+            ),
+        ];
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+        obs_scene(&mut e, "Scene 1");
+        let _ = audio_kinds(&w);
+
+        // Change the crossfade duration via UpdateSettings.
+        let mut s = e.settings.clone();
+        s.scene_transition_ms = 250;
+        e.handle_command(Command::UpdateSettings(Box::new(s)));
+        assert!(w.audio_cmds().is_empty(), "settings-only change");
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 2".into(),
+        }));
+        let cmds = w.audio_cmds();
+        assert!(matches!(
+            cmds.last(),
+            Some(AudioCommand::Transition {
+                fade_out_ms: 250,
+                fade_in_ms: 250,
+                ..
+            })
+        ));
+
+        // Switch to Cut: immediate Play on the next scene switch.
+        let mut s = e.settings.clone();
+        s.scene_transition = SceneTransition::Cut;
+        e.handle_command(Command::UpdateSettings(Box::new(s)));
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 1".into(),
+        }));
+        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+    }
+
+    // ------------------------------------------------------------------ yt-dlp install / covers
+
+    #[test]
+    fn ytdlp_installed_updates_state_settings_and_snapshot() {
+        let dir = TestDir::new("ytdlp-install");
+        let lib = fixture(dir.path(), 1);
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        // Simulate the Running state + job created by Command::InstallYtdlp.
+        e.ytdlp_install = Some(YtdlpInstallView {
+            state: YtdlpInstallState::Downloading,
+            message: "Downloading yt-dlp…".into(),
+        });
+        e.jobs.push(JobView {
+            id: 7,
+            label: "Downloading yt-dlp…".into(),
+        });
+        e.ytdlp_job = Some(7);
+        e.dirty.settings = false;
+
+        let installed = dir.path().join("tools").join("yt-dlp.exe");
+        e.handle_internal(InternalEvent::YtdlpInstalled {
+            result: Ok(installed.clone()),
+        });
+        assert!(e.jobs.is_empty(), "install job removed");
+        assert_eq!(e.settings.ytdlp_path, installed.display().to_string());
+        assert!(e.dirty.settings, "new yt-dlp path persists");
+        let view = e.ytdlp_install.clone().expect("install view");
+        assert_eq!(view.state, YtdlpInstallState::Done);
+        assert!(view.message.contains("yt-dlp installed at"));
+        assert!(view.message.contains("yt-dlp.exe"));
+        assert!(logs_contain(&e, "yt-dlp installed at"));
+        let snap = e.snapshot();
+        assert_eq!(snap.ytdlp_install, Some(view));
+
+        // Same path reported again does not dirty settings.
+        e.dirty.settings = false;
+        e.handle_internal(InternalEvent::YtdlpInstalled {
+            result: Ok(installed.clone()),
+        });
+        assert!(!e.dirty.settings);
+        assert_eq!(
+            e.ytdlp_install.as_ref().unwrap().state,
+            YtdlpInstallState::Done
+        );
+
+        // Failure: Failed state with the message, job removed, settings unchanged.
+        e.jobs.push(JobView {
+            id: 8,
+            label: "Downloading yt-dlp…".into(),
+        });
+        e.ytdlp_job = Some(8);
+        e.handle_internal(InternalEvent::YtdlpInstalled {
+            result: Err("network down".into()),
+        });
+        assert!(e.jobs.is_empty());
+        let view = e.ytdlp_install.clone().unwrap();
+        assert_eq!(view.state, YtdlpInstallState::Failed);
+        assert_eq!(view.message, "network down");
+        assert_eq!(
+            e.settings.ytdlp_path,
+            installed.display().to_string(),
+            "a failed install leaves settings unchanged"
+        );
+        assert!(!e.dirty.settings);
+        assert!(logs_contain(&e, "yt-dlp install failed: network down"));
+    }
+
+    #[test]
+    fn install_ytdlp_is_ignored_while_already_downloading() {
+        let dir = TestDir::new("ytdlp-busy");
+        let lib = fixture(dir.path(), 1);
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        let busy = YtdlpInstallView {
+            state: YtdlpInstallState::Downloading,
+            message: "Downloading yt-dlp…".into(),
+        };
+        e.ytdlp_install = Some(busy.clone());
+        e.handle_command(Command::InstallYtdlp);
+        assert!(e.jobs.is_empty(), "no second job");
+        assert!(e.ytdlp_job.is_none());
+        assert_eq!(e.ytdlp_install, Some(busy));
+    }
+
+    fn rgba_cover(r: u8) -> Arc<CoverImage> {
+        Arc::new(CoverImage {
+            width: 1,
+            height: 1,
+            rgba: Arc::from(vec![r, 0, 0, 255].into_boxed_slice()),
+        })
+    }
+
+    #[test]
+    fn cover_loaded_is_cached_published_and_missing_blocks_retry() {
+        let dir = TestDir::new("covers");
+        let lib = fixture(dir.path(), 2);
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 101,
+            cover: Some(rgba_cover(10)),
+        });
+        assert!(e.covers.contains_key(&101));
+        assert!(e.cover_inflight.is_empty());
+        e.publish();
+        let snap = e.snap_slot.lock().unwrap().clone();
+        let c = snap.covers.get(&101).expect("cover in published snapshot");
+        assert_eq!(c.width, 1);
+        assert_eq!(c.rgba.as_ref(), &[10, 0, 0, 255]);
+
+        // Requesting a cached track or an unknown track spawns no loader.
+        e.handle_command(Command::RequestCover(101));
+        e.handle_command(Command::RequestCover(999));
+        assert!(e.cover_inflight.is_empty());
+
+        // A load in flight is not requested twice.
+        e.cover_inflight.insert(102);
+        e.handle_command(Command::RequestCover(102));
+        assert_eq!(e.cover_inflight.len(), 1, "duplicate request ignored");
+        e.cover_inflight.remove(&102);
+
+        // A missing cover is remembered; later requests never retry it.
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 102,
+            cover: None,
+        });
+        assert!(e.cover_missing.contains(&102));
+        assert!(!e.covers.contains_key(&102));
+        e.handle_command(Command::RequestCover(102));
+        assert!(
+            e.cover_inflight.is_empty(),
+            "missing covers are never retried"
+        );
+        assert!(!e.covers.contains_key(&102));
+
+        // A cover arriving for a track no longer in the library is dropped.
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 999,
+            cover: Some(rgba_cover(1)),
+        });
+        assert!(!e.covers.contains_key(&999));
+        assert!(e.cover_missing.is_empty() || !e.cover_missing.contains(&999));
+    }
+
+    #[test]
+    fn cover_cache_is_capped_and_ejects_oldest() {
+        let dir = TestDir::new("covers-cap");
+        let lib = fixture(dir.path(), 70); // local ids 101..=170
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        for id in 101..=170u64 {
+            e.handle_internal(InternalEvent::CoverLoaded {
+                track_id: id,
+                cover: Some(rgba_cover((id % 251) as u8)),
+            });
+        }
+        assert_eq!(e.covers.len(), COVER_CACHE_CAP);
+        assert_eq!(e.cover_order.len(), COVER_CACHE_CAP);
+        for id in 101..=106u64 {
+            assert!(!e.covers.contains_key(&id), "track {id} evicted");
+        }
+        assert!(e.covers.contains_key(&170));
+        assert_eq!(e.cover_order.front().copied(), Some(107));
+        assert_eq!(e.cover_order.back().copied(), Some(170));
+    }
+
+    #[test]
+    fn remove_track_clears_cover_caches() {
+        let dir = TestDir::new("covers-remove");
+        let lib = fixture(dir.path(), 2);
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 101,
+            cover: Some(rgba_cover(5)),
+        });
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 102,
+            cover: None,
+        });
+        e.cover_inflight.insert(101);
+        assert!(e.covers.contains_key(&101));
+        assert!(e.cover_missing.contains(&102));
+
+        e.handle_command(Command::RemoveTrack(101));
+        assert!(!e.covers.contains_key(&101));
+        assert!(!e.cover_order.contains(&101));
+        assert!(!e.cover_inflight.contains(&101));
+        e.handle_command(Command::RemoveTrack(102));
+        assert!(!e.cover_missing.contains(&102));
+
+        // A late CoverLoaded for a removed track never re-populates the cache.
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 101,
+            cover: Some(rgba_cover(9)),
+        });
+        assert!(!e.covers.contains_key(&101));
     }
 }

@@ -3,14 +3,16 @@
 
 use rune::{col, el, icon, row, text, Align, Color, Cursor, El, ScrollSpec, TextStyle, Tx};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance, SelectOption, Slider,
-    Spinner, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Select, SelectAppearance,
+    SelectOption, Slider, Spinner, Switch, TextInput,
 };
 
-use super::theme::{self, Pal, THEMES};
+use super::theme::{self, Heights, Pal, Radius, Space, THEMES};
 use super::widgets::{self, *};
 use super::{spawn_devices, toast, toggle_select, AppState, DeviceList, Screen, SettingsTab};
-use crate::api::{Command, OnEnter, Settings};
+use crate::api::{
+    Command, ItemView, OnEnter, SceneTransition, YtdlpInstallState, SCENE_TRANSITION_MAX_MS,
+};
 use rune_kit::ScrollBar as _;
 
 fn heading_style(k: &Kit) -> TextStyle {
@@ -25,7 +27,7 @@ fn heading_style(k: &Kit) -> TextStyle {
 fn section_title(k: &Kit, p: &Pal, title: &str, desc: &str) -> El {
     col()
         .w_full()
-        .gap(2.0)
+        .gap(Space::XXS)
         .child(text(title.to_string()).font(k.ty.ui_medium).color(p.text))
         .child(
             text(desc.to_string())
@@ -39,16 +41,16 @@ fn card(p: &Pal) -> rune::El {
     col()
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
-        .padding(14.0)
-        .radius(10.0)
+        .gap(Space::LG)
+        .padding(Space::XL)
+        .radius(Radius::XL)
         .fill(p.panel)
         .border(1.0, p.border_soft)
 }
 
 fn field_block(k: &Kit, p: &Pal, label: &str, hint: Option<&str>, input: El) -> El {
     let mut c = col()
-        .gap(4.0)
+        .gap(Space::XS)
         .grow(1.0)
         .min_w(0.0)
         .child(
@@ -66,9 +68,9 @@ fn field_block(k: &Kit, p: &Pal, label: &str, hint: Option<&str>, input: El) -> 
 fn note_card(k: &Kit, p: &Pal, title: &str, body: &str) -> El {
     col()
         .w_full()
-        .gap(4.0)
-        .padding(12.0)
-        .radius(8.0)
+        .gap(Space::XS)
+        .padding(Space::LG)
+        .radius(Radius::LG)
         .fill(p.card)
         .border(1.0, p.border_soft)
         .child(
@@ -88,12 +90,62 @@ fn info_card(k: &Kit, p: &Pal, body: &str) -> El {
     col()
         .w_full()
         .min_w(0.0)
-        .padding(12.0)
-        .radius(8.0)
+        .padding(Space::LG)
+        .radius(Radius::LG)
         .fill(p.accent.alpha(0.12))
         .border(1.0, p.accent.alpha(0.45))
         .child(text(body.to_string()).font(k.ty.small).color(p.text).wrap())
         .key("info-card")
+}
+
+fn divider(p: &Pal) -> El {
+    el().w_full().h(1.0).fill(p.border_soft)
+}
+
+fn credit_group(k: &Kit, p: &Pal, title: &str, subtitle: &str, items: &[(&str, &str, &str)]) -> El {
+    let mut c = col().w_full().min_w(0.0).gap(Space::SM).child(
+        col()
+            .w_full()
+            .gap(Space::XXS)
+            .child(text(title.to_string()).font(k.ty.ui_medium).color(p.text))
+            .child(
+                text(subtitle.to_string())
+                    .font(k.ty.small)
+                    .color(p.faint)
+                    .wrap(),
+            ),
+    );
+    for (name, license, purpose) in items {
+        c = c.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::MD)
+                .items_start()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(Space::XXS)
+                        .child(
+                            text((*name).to_string())
+                                .font(k.ty.small_medium)
+                                .color(p.text),
+                        )
+                        .child(
+                            text((*purpose).to_string())
+                                .font(k.ty.small)
+                                .color(p.muted)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().mt(Space::XXS)
+                        .child(pill(*license, p.card, p.muted, k.ty.small)),
+                ),
+        );
+    }
+    c
 }
 
 fn save_obs(s: &mut AppState, tx: &mut Tx) -> bool {
@@ -166,15 +218,15 @@ pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         .shrink_by(0.0)
         .fill(p.panel)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.border_soft)
-        .px(8.0)
-        .py(12.0)
-        .gap(2.0)
+        .px(Space::MD)
+        .py(Space::LG)
+        .gap(Space::XXS)
         .child(
             text("Settings")
                 .font(k.ty.small_medium)
                 .color(p.faint)
-                .px(8.0)
-                .pb(6.0),
+                .px(Space::MD)
+                .pb(Space::SM),
         );
     for (tab, label, glyph) in tabs {
         let active = s.settings_tab == tab;
@@ -186,11 +238,11 @@ pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
-                .h(32.0)
-                .px(8.0)
-                .gap(8.0)
+                .h(Heights::ROW)
+                .px(Space::MD)
+                .gap(Space::MD)
                 .center_y()
-                .radius(6.0)
+                .radius(Radius::MD)
                 .fill(if active {
                     p.selected_fill()
                 } else {
@@ -241,8 +293,8 @@ pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                         .key("settings-content")
                         .w_full()
                         .max_w(760.0)
-                        .padding(24.0)
-                        .gap(16.0)
+                        .padding(Space::XXL)
+                        .gap(Space::XL)
                         .child(content),
                 ),
         )
@@ -278,7 +330,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let mut status = card(p).key("obs-status-card").child(
         row()
             .w_full()
-            .gap(8.0)
+            .gap(Space::MD)
             .center_y()
             .child(dot(if obs.connected { p.accent } else { p.red }, 10.0))
             .child(
@@ -332,7 +384,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
             row()
                 .key("obs-host-port-row")
                 .w_full()
-                .gap(12.0)
+                .gap(Space::LG)
                 .items_start()
                 .child(field_block(
                     k,
@@ -350,7 +402,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 ))
                 .child(
                     col()
-                        .gap(4.0)
+                        .gap(Space::XS)
                         .w(120.0)
                         .shrink_by(0.0)
                         .child(text("Port").font(k.ty.small_medium).color(p.muted))
@@ -399,7 +451,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
             row()
                 .key("obs-actions")
                 .w_full()
-                .gap(8.0)
+                .gap(Space::MD)
                 .center_y()
                 .child(
                     Button::new("Save OBS settings")
@@ -427,7 +479,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 ),
         );
 
-    let mut out = col().key("settings-obs").w_full().gap(14.0).child(
+    let mut out = col().key("settings-obs").w_full().gap(Space::XL).child(
         row()
             .w_full()
             .center_y()
@@ -456,12 +508,12 @@ fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
     let audio = &s.snap().audio;
 
     // Output device picker
-    let mut device_body = col().key("audio-device-body").w_full().gap(8.0);
+    let mut device_body = col().key("audio-device-body").w_full().gap(Space::MD);
     match &s.devices {
         DeviceList::Unloaded | DeviceList::Loading => {
             device_body = device_body.child(
                 row()
-                    .gap(8.0)
+                    .gap(Space::MD)
                     .center_y()
                     .child(Spinner::new().size(14.0).color(p.accent).build(k))
                     .child(
@@ -476,9 +528,9 @@ fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                 row()
                     .w_full()
                     .min_w(0.0)
-                    .gap(8.0)
+                    .gap(Space::MD)
                     .items_start()
-                    .child(el().mt(2.0).child(icon(&widgets::WARNING, 14.0).color(p.amber)))
+                    .child(el().mt(Space::XXS).child(icon(&widgets::WARNING, 14.0).color(p.amber)))
                     .child(
                         text(format!(
                             "Device list unavailable: {err}. The app keeps using the Windows default output (or the cable endpoint the audio engine selects) until the device picker is available."
@@ -541,18 +593,23 @@ fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                 })
                 .build(k, layer);
             device_body = device_body.child(
-                row().w_full().gap(10.0).center_y().child(select).child(
-                    text(if st.output_device_name.is_empty() {
-                        "Using the Windows default endpoint".to_string()
-                    } else {
-                        format!("Current: {}", st.output_device_name)
-                    })
-                    .font(k.ty.small)
-                    .color(p.muted)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
+                row()
+                    .w_full()
+                    .gap(Space::MD)
+                    .center_y()
+                    .child(select)
+                    .child(
+                        text(if st.output_device_name.is_empty() {
+                            "Using the Windows default endpoint".to_string()
+                        } else {
+                            format!("Current: {}", st.output_device_name)
+                        })
+                        .font(k.ty.small)
+                        .color(p.muted)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    ),
             );
             if list.is_empty() {
                 device_body = device_body.child(
@@ -576,7 +633,7 @@ fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         row()
             .w_full()
             .min_w(0.0)
-            .gap(6.0)
+            .gap(Space::SM)
             .center_y()
             .child(dot(if audio.device_ok { p.accent } else { p.amber }, 7.0))
             .child(text(live_line).font(k.ty.small).color(p.muted).truncate())
@@ -622,7 +679,7 @@ fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         .child(
             row()
                 .w_full()
-                .gap(10.0)
+                .gap(Space::MD)
                 .center_y()
                 .child(icon(&widgets::VOLUME, 14.0).color(p.muted))
                 .child(
@@ -651,7 +708,7 @@ fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
     col()
         .key("settings-audio")
         .w_full()
-        .gap(14.0)
+        .gap(Space::XL)
         .child(text("Audio").font(heading_style(k)).color(p.text))
         .child(device_card)
         .child(volume_card)
@@ -702,18 +759,19 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         row()
             .w_full()
             .min_w(0.0)
-            .gap(8.0)
+            .gap(Space::MD)
             .items_start()
-            .child(el().mt(4.0).size(8.0, 8.0).radius(4.0).fill(if active {
-                p.accent
-            } else {
-                p.border
-            }))
+            .child(
+                el().mt(Space::XS)
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(if active { p.accent } else { p.border }),
+            )
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(1.0)
+                    .gap(Space::XXS)
                     .child(text(name.to_string()).font(k.ty.ui_medium).color(p.text))
                     .child(
                         text(desc.to_string())
@@ -724,10 +782,111 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
             )
     };
 
+    let transition_idx = if st.scene_transition == SceneTransition::Crossfade {
+        1
+    } else {
+        0
+    };
+    let transition_seg = SegmentedControl::new(&["Cut", "Crossfade"], Some(transition_idx))
+        .label("Scene switch transition")
+        .fit()
+        .on_pick(|s: &mut AppState, i, _| {
+            let tr = if i == 1 {
+                SceneTransition::Crossfade
+            } else {
+                SceneTransition::Cut
+            };
+            s.update_settings(move |st| st.scene_transition = tr);
+        })
+        .build(k)
+        .key("settings-transition-mode");
+
+    let ms = s
+        .transition_ms_drag
+        .unwrap_or(st.scene_transition_ms)
+        .min(SCENE_TRANSITION_MAX_MS);
+    let transition_slider = Slider::new("set-transition-ms", ms as f32)
+        .range(0.0..=SCENE_TRANSITION_MAX_MS as f32)
+        .step(1.0)
+        .label("Transition duration (ms)")
+        .hide_label()
+        .width(260.0)
+        .value_text(format!("{ms} ms"))
+        .on_change(|s: &mut AppState, v, _done| {
+            let ms = (v.round() as u32).min(SCENE_TRANSITION_MAX_MS);
+            s.transition_ms_drag = Some(ms);
+            s.update_settings(move |st| st.scene_transition_ms = ms);
+        })
+        .build(k)
+        .key("settings-transition-slider");
+
+    let transition_card = card(p)
+        .key("playback-transition-card")
+        .child(section_title(
+            k,
+            p,
+            "Scene switch transition",
+            "Applies when OBS switches the program scene. Cut replaces immediately; Crossfade fades the old track out, then fades the new track in over the duration (sequential; a target scene that is empty or paused fades out to silence). Only scene switches \u{2014} not natural track changes, Next/Previous, Seek or device changes. 0 ms behaves like Cut.",
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(Space::MD)
+                .center_y()
+                .child(transition_seg),
+        )
+        .child(option_row(
+            "Cut",
+            "Replaces the current audio immediately when OBS switches scenes.",
+            st.scene_transition == SceneTransition::Cut,
+        ))
+        .child(option_row(
+            "Crossfade",
+            "Fades the old track out, then fades the new track in over the duration below. An empty or paused target scene fades out to silence.",
+            st.scene_transition == SceneTransition::Crossfade,
+        ))
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::XS)
+                .child(
+                    text("Transition duration (ms)")
+                        .font(k.ty.small_medium)
+                        .color(p.muted),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(Space::MD)
+                        .center_y()
+                        .child(transition_slider)
+                        .child(
+                            text(format!("{ms} ms"))
+                                .key("settings-transition-value")
+                                .font(k.ty.ui_medium)
+                                .color(p.text),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
+                            text("0 ms \u{2014} 2000 ms")
+                                .font(k.ty.small)
+                                .color(p.faint),
+                        ),
+                )
+                .child(
+                    text("The duration applies to Crossfade only; 0 ms behaves like Cut.")
+                        .font(k.ty.small)
+                        .color(p.faint)
+                        .wrap(),
+                ),
+        );
+
     col()
         .key("settings-playback")
         .w_full()
-        .gap(14.0)
+        .gap(Space::XL)
         .child(text("Playback").font(heading_style(k)).color(p.text))
         .child(
             card(p)
@@ -738,7 +897,7 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                     "When a scene becomes active",
                     "Default behaviour for a playlist when OBS switches to its scene. Each playlist can override it in the Scene Playlist panel.",
                 ))
-                .child(row().w_full().gap(10.0).center_y().child(select)),
+                .child(row().w_full().gap(Space::MD).center_y().child(select)),
         )
         .child(
             card(p)
@@ -759,6 +918,7 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                     st.default_on_enter == OnEnter::Restart,
                 )),
         )
+        .child(transition_card)
         .child(note_card(
             k,
             p,
@@ -773,10 +933,135 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
 
 fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
     let _ = layer;
+    let st = &s.snap().settings;
+    let install = s.snap().ytdlp_install.clone();
+    let saved_path = st.ytdlp_path.clone();
+
+    let downloading = matches!(
+        install.as_ref().map(|v| v.state),
+        Some(YtdlpInstallState::Downloading)
+    );
+    let done = matches!(
+        install.as_ref().map(|v| v.state),
+        Some(YtdlpInstallState::Done)
+    );
+
+    let mut status = col()
+        .key("ytdlp-install-status")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(Space::XS);
+    match &install {
+        None => {
+            status = status.child(
+                text("Not installed by the app yet")
+                    .font(k.ty.small_medium)
+                    .color(p.muted),
+            );
+            let line = if saved_path.is_empty() {
+                "No path set \u{2014} will use yt-dlp.exe beside the app or on PATH if present."
+                    .to_string()
+            } else {
+                format!("Using: {saved_path}")
+            };
+            status = status.child(text(line).font(k.ty.small).color(p.faint).wrap());
+        }
+        Some(v) => match v.state {
+            YtdlpInstallState::Downloading => {
+                status = status.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(Space::MD)
+                        .center_y()
+                        .child(Spinner::new().size(14.0).color(p.accent).build(k))
+                        .child(
+                            text(v.message.clone())
+                                .font(k.ty.small)
+                                .color(p.muted)
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            }
+            YtdlpInstallState::Done => {
+                let mut body = col().grow(1.0).min_w(0.0).gap(Space::XXS).child(
+                    text(v.message.clone())
+                        .font(k.ty.small)
+                        .color(p.text)
+                        .wrap(),
+                );
+                if !saved_path.is_empty() {
+                    body = body.child(
+                        text(format!("Saved path: {saved_path}"))
+                            .font(k.ty.small)
+                            .color(p.faint)
+                            .wrap(),
+                    );
+                }
+                status = status.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(Space::MD)
+                        .items_start()
+                        .child(
+                            el().mt(Space::XXS)
+                                .child(icon(&widgets::CHECK, 14.0).color(p.accent)),
+                        )
+                        .child(body),
+                );
+            }
+            YtdlpInstallState::Failed => {
+                status = status.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(Space::MD)
+                        .items_start()
+                        .child(
+                            el().mt(Space::XXS)
+                                .child(icon(&widgets::WARNING, 14.0).color(p.amber)),
+                        )
+                        .child(
+                            text(v.message.clone())
+                                .font(k.ty.small)
+                                .color(p.amber_text())
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            }
+        },
+    }
+
+    let (install_label, install_glyph): (&str, &'static rune::Icon) = if done {
+        ("Reinstall yt-dlp", &widgets::REFRESH)
+    } else {
+        ("Install yt-dlp", &widgets::IMPORT)
+    };
+    let install_btn = Button::new(install_label)
+        .variant(if done {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Submit
+        })
+        .control_size(ControlSize::Small)
+        .icon(install_glyph)
+        .disabled(downloading)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.send(Command::InstallYtdlp);
+            toast(s, tx, "Downloading yt-dlp\u{2026}");
+        })
+        .build(k)
+        .key("ytdlp-install");
+
     col()
         .key("settings-youtube")
         .w_full()
-        .gap(14.0)
+        .gap(Space::XL)
         .child(text("YouTube (yt-dlp)").font(heading_style(k)).color(p.text))
         .child(
             card(p)
@@ -785,12 +1070,12 @@ fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                     k,
                     p,
                     "yt-dlp executable",
-                    "Leave empty to look for yt-dlp.exe beside the app first and then on PATH; or enter an explicit path.",
+                    "Leave empty to look for yt-dlp.exe beside the app first and then on PATH; automatic install below fills this field for you. Or enter an explicit path.",
                 ))
                 .child(
                     row()
                         .w_full()
-                        .gap(8.0)
+                        .gap(Space::MD)
                         .center_y()
                         .child(
                             el().grow(1.0).min_w(0.0).child(
@@ -815,6 +1100,25 @@ fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                         ),
                 ),
         )
+        .child(
+            card(p)
+                .key("youtube-install-card")
+                .child(section_title(
+                    k,
+                    p,
+                    "Automatic install",
+                    "Downloads the official Windows yt-dlp.exe from the latest GitHub release (https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) into config/tools/yt-dlp.exe, verifies that it runs (--version) and links its path in Settings automatically. yt-dlp is public-domain software (Unlicense); the app downloads it only at your request and never bundles it in the repo. An internet connection is required.",
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(Space::LG)
+                        .items_start()
+                        .child(status)
+                        .child(install_btn),
+                ),
+        )
         .child(note_card(
             k,
             p,
@@ -832,7 +1136,7 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let mut swatches = row()
         .key("theme-swatches")
         .w_full()
-        .gap(10.0)
+        .gap(Space::LG)
         .flex_wrap()
         .items_start();
     for (id, label) in THEMES {
@@ -840,21 +1144,21 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         let active = s.theme_name == id;
         let preview = row()
             .w_full()
-            .h(40.0)
-            .px(6.0)
-            .gap(4.0)
+            .h(Heights::ROW)
+            .px(Space::SM)
+            .gap(Space::XS)
             .center_y()
-            .radius(6.0)
+            .radius(Radius::MD)
             .fill(tp.bg)
             .border(1.0, tp.border_soft)
             .child(
                 el().w(22.0)
                     .h(16.0)
-                    .radius(3.0)
+                    .radius(Radius::SM)
                     .fill(tp.panel)
                     .border(1.0, tp.border_soft),
             )
-            .child(el().w(22.0).h(16.0).radius(3.0).fill(tp.card))
+            .child(el().w(22.0).h(16.0).radius(Radius::SM).fill(tp.card))
             .child(el().grow(1.0))
             .child(dot(tp.accent, 9.0))
             .child(dot(tp.purple, 9.0))
@@ -870,9 +1174,9 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w(152.0)
-                .gap(6.0)
-                .padding(8.0)
-                .radius(9.0)
+                .gap(Space::SM)
+                .padding(Space::MD)
+                .radius(Radius::XL)
                 .fill(if active { tp.bg } else { p.card })
                 .border(
                     if active { 2.0 } else { 1.0 },
@@ -885,7 +1189,7 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(4.0)
+                        .gap(Space::XS)
                         .center_y()
                         .child(
                             text(label.to_string())
@@ -903,13 +1207,51 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         );
     }
 
+    let lib_idx = if st.library_view == ItemView::Box {
+        1
+    } else {
+        0
+    };
+    let lib_seg = SegmentedControl::new(&["List", "Box"], Some(lib_idx))
+        .label("Library view")
+        .fit()
+        .on_pick(|s: &mut AppState, i, _| {
+            let v = if i == 1 {
+                ItemView::Box
+            } else {
+                ItemView::List
+            };
+            s.update_settings(move |st| st.library_view = v);
+        })
+        .build(k)
+        .key("settings-library-view");
+
+    let pl_idx = if st.playlist_view == ItemView::Box {
+        1
+    } else {
+        0
+    };
+    let pl_seg = SegmentedControl::new(&["List", "Box"], Some(pl_idx))
+        .label("Scene Playlist view")
+        .fit()
+        .on_pick(|s: &mut AppState, i, _| {
+            let v = if i == 1 {
+                ItemView::Box
+            } else {
+                ItemView::List
+            };
+            s.update_settings(move |st| st.playlist_view = v);
+        })
+        .build(k)
+        .key("settings-playlist-view");
+
     let minimize_to_tray = st.minimize_to_tray;
     let start_minimized = st.start_minimized;
 
     col()
         .key("settings-appearance")
         .w_full()
-        .gap(14.0)
+        .gap(Space::XL)
         .child(text("Appearance").font(heading_style(k)).color(p.text))
         .child(
             card(p)
@@ -918,9 +1260,63 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     k,
                     p,
                     "Theme",
-                    "Five SoundDeck palettes. The choice is saved in settings and applies to every screen immediately.",
+                    "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte). The choice is saved in settings and applies to every screen immediately.",
                 ))
                 .child(swatches),
+        )
+        .child(
+            card(p)
+                .key("appearance-views-card")
+                .child(section_title(
+                    k,
+                    p,
+                    "Panel views",
+                    "How tracks are laid out in the Library and Scene Playlist panels. Changes apply immediately and are saved in settings.",
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(Space::MD)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(Space::XXS)
+                                .child(text("Library view").font(k.ty.ui_medium).color(p.text))
+                                .child(
+                                    text("List: compact rows with a small cover thumbnail. Box: cover-card grid.")
+                                        .font(k.ty.small)
+                                        .color(p.muted)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(lib_seg),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(Space::MD)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(Space::XXS)
+                                .child(
+                                    text("Scene Playlist view")
+                                        .font(k.ty.ui_medium)
+                                        .color(p.text),
+                                )
+                                .child(
+                                    text("List: compact rows with a small cover thumbnail. Box: cover-card grid.")
+                                        .font(k.ty.small)
+                                        .color(p.muted)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(pl_seg),
+                ),
         )
         .child(
             card(p)
@@ -934,12 +1330,13 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(10.0)
+                        .gap(Space::MD)
                         .center_y()
                         .child(
                             col()
                                 .grow(1.0)
-                                .gap(1.0)
+                                .min_w(0.0)
+                                .gap(Space::XXS)
                                 .child(
                                     text("Minimize to tray when closing")
                                         .font(k.ty.ui_medium)
@@ -967,12 +1364,13 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(10.0)
+                        .gap(Space::MD)
                         .center_y()
                         .child(
                             col()
                                 .grow(1.0)
-                                .gap(1.0)
+                                .min_w(0.0)
+                                .gap(Space::XXS)
                                 .child(text("Start minimized").font(k.ty.ui_medium).color(p.text))
                                 .child(
                                     text("Launch hidden in the tray (start with Windows is configured on the shortcut or startup folder).")
@@ -1008,7 +1406,7 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let link_row = row()
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(Space::MD)
         .center_y()
         .child(
             text(repo.to_string())
@@ -1032,10 +1430,112 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .key("about-open-repo"),
         );
 
+    let credits = card(p)
+        .key("about-credits-card")
+        .child(section_title(
+            k,
+            p,
+            "Credits & open-source components",
+            "Obs Music Manager is MIT-licensed. It builds on these projects:",
+        ))
+        .child(credit_group(
+            k,
+            p,
+            "User interface",
+            "Window, widgets, dock workspace and dialogs.",
+            &[
+                ("Rune", "MIT", "UI framework"),
+                ("rune-kit", "MIT", "Widgets, dock workspace and dialogs"),
+            ],
+        ))
+        .child(divider(p))
+        .child(credit_group(
+            k,
+            p,
+            "Audio",
+            "Streaming decode and Windows audio output.",
+            &[
+                ("Symphonia", "MPL-2.0", "Streaming audio decoding"),
+                ("windows-rs", "MIT OR Apache-2.0", "WASAPI and Windows APIs"),
+            ],
+        ))
+        .child(divider(p))
+        .child(credit_group(
+            k,
+            p,
+            "Networking & data",
+            "OBS control, HTTP streaming, storage and media metadata.",
+            &[
+                ("ureq", "MIT OR Apache-2.0", "HTTP and Range streaming"),
+                (
+                    "tungstenite",
+                    "MIT OR Apache-2.0",
+                    "obs-websocket WebSocket client",
+                ),
+                (
+                    "serde / serde_json",
+                    "MIT OR Apache-2.0",
+                    "Config, library and playlist storage",
+                ),
+                (
+                    "crossbeam-channel",
+                    "MIT OR Apache-2.0",
+                    "Worker channels",
+                ),
+                (
+                    "sha1 / sha2",
+                    "MIT OR Apache-2.0",
+                    "WebSocket auth hashing",
+                ),
+                (
+                    "base64",
+                    "MIT OR Apache-2.0",
+                    "WebSocket auth encoding",
+                ),
+                ("image", "MIT OR Apache-2.0", "Cover decoding and cropping"),
+                (
+                    "lofty",
+                    "MIT OR Apache-2.0",
+                    "Embedded audio metadata and cover art",
+                ),
+            ],
+        ))
+        .child(divider(p))
+        .child(credit_group(
+            k,
+            p,
+            "External tools (not bundled)",
+            "Downloaded or installed separately by you.",
+            &[
+                (
+                    "yt-dlp",
+                    "Unlicense",
+                    "YouTube metadata and stream resolution; auto-installed from the official release",
+                ),
+                (
+                    "VB-Audio Virtual Cable",
+                    "Donationware",
+                    "Virtual audio routing to OBS",
+                ),
+                (
+                    "OBS Studio",
+                    "GPL-2.0",
+                    "Scene source and obs-websocket host",
+                ),
+            ],
+        ))
+        .child(divider(p))
+        .child(
+            text("Full license texts and transitive dependency notices ship in THIRD_PARTY_NOTICES.md.")
+                .font(k.ty.small)
+                .color(p.faint)
+                .wrap(),
+        );
+
     col()
         .key("settings-about")
         .w_full()
-        .gap(14.0)
+        .gap(Space::XL)
         .child(text("About").font(heading_style(k)).color(p.text))
         .child(
             card(p)
@@ -1043,15 +1543,15 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .child(
                     row()
                         .w_full()
-                        .gap(10.0)
+                        .gap(Space::LG)
                         .center_y()
                         .child(icon(&widgets::MUSIC, 22.0).color(p.accent))
                         .child(
                             col()
-                                .gap(1.0)
+                                .gap(Space::XXS)
                                 .child(text("Obs Music Manager").font(k.ty.ui_medium).color(p.text))
                                 .child(
-                                    text(format!("Version {version} \u{00b7} inspired by SoundDeck"))
+                                    text(format!("Version {version}"))
                                         .font(k.ty.small)
                                         .color(p.muted),
                                 ),
@@ -1065,32 +1565,11 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 )
                 .child(link_row),
         )
-        .child(
-            card(p)
-                .key("about-credits-card")
-                .child(section_title(
-                    k,
-                    p,
-                    "Credits & open-source components",
-                    "Obs Music Manager is MIT-licensed. It builds on these projects:",
-                ))
-                .child(
-                    text("Rune + rune-kit (MIT) \u{00b7} Symphonia (MPL-2.0) \u{00b7} windows-rs (MIT/Apache-2.0) \u{00b7} tungstenite (MIT/Apache-2.0) \u{00b7} ureq (MIT/Apache-2.0) \u{00b7} serde / serde_json (MIT/Apache-2.0) \u{00b7} crossbeam-channel (MIT/Apache-2.0) \u{00b7} sha1 (MIT/Apache-2.0) \u{00b7} sha2 (MIT/Apache-2.0) \u{00b7} base64 (MIT/Apache-2.0).")
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .wrap(),
-                )
-                .child(
-                    text("External tools: yt-dlp (Unlicense), VB-Audio Virtual Cable (donationware), OBS Studio (GPL-2.0). Full notices ship in THIRD_PARTY_NOTICES.md.")
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .wrap(),
-                ),
-        )
+        .child(credits)
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(Space::MD)
                 .center_y()
                 .child(
                     Button::new("Open Help & Guide")
@@ -1104,24 +1583,21 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 )
                 .child(
                     Button::new("Open OBS settings")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut AppState| {
-                        s.settings_tab = SettingsTab::Obs;
-                        super::sync_drafts(s);
-                    })
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.settings_tab = SettingsTab::Obs;
+                            super::sync_drafts(s);
+                        })
                         .build(k)
                         .key("about-open-obs"),
                 ),
         )
         .child(
-            text("Settings are stored in config/settings.json beside the executable. Palette tokens follow SoundDeck\u{2019}s themes (graphite, macchiato, mocha, frappe, latte).")
+            text("Settings are stored in config/settings.json beside the executable. Built-in palettes: graphite, macchiato, mocha, frappe, latte.")
                 .font(k.ty.small)
                 .color(p.faint)
                 .wrap()
                 .align(Align::Start),
         )
 }
-
-#[allow(dead_code)]
-fn unused_settings(_: &Settings) {}

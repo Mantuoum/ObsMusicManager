@@ -1,21 +1,20 @@
-//! Scenes panel: live OBS scene list with the playlist bound to each scene, active-scene
-//! highlight, click to select for editing, and per-scene assign / create / unassign actions.
+//! Scenes panel: live OBS scene list with the playlist of each scene, active-scene highlight,
+//! click to select for editing (playlist editing happens in the Scene Playlist panel).
 
 use std::cell::RefCell;
 
 use rune::{col, el, icon, row, text, Align, Cursor, El, ScrollSpec};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-use super::theme::Pal;
+use super::theme::{Heights, Pal, Radius, Space};
 use super::widgets::{self, *};
 use super::{
-    panel_header, playlist_for_scene, sync_drafts, toggle_menu, AppState, PanelId, Screen,
+    mark_pane, panel_header, playlist_for_scene, sync_drafts, AppState, PanelId, Screen,
     SettingsTab,
 };
-use crate::api::Command;
 use rune_kit::ScrollBar as _;
 
-pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
+pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
     let snap = s.snap();
     let obs = &snap.obs;
 
@@ -40,9 +39,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         row()
             .key("scenes-search-row")
             .w_full()
-            .px(8.0)
-            .pt(8.0)
-            .gap(6.0)
+            .px(Space::MD)
+            .pt(Space::MD)
+            .gap(Space::SM)
             .center_y()
             .child(
                 el().key("scene-search-wrap").grow(1.0).min_w(0.0).child(
@@ -72,10 +71,10 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let mut conn = row()
         .key("scenes-status")
         .w_full()
-        .px(10.0)
-        .pt(8.0)
-        .pb(4.0)
-        .gap(6.0)
+        .px(Space::LG)
+        .pt(Space::MD)
+        .pb(Space::XS)
+        .gap(Space::SM)
         .center_y()
         .child(dot(if obs.connected { p.accent } else { p.red }, 8.0))
         .child(
@@ -109,7 +108,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             "OBS is offline"
         };
         let body = if obs.connected {
-            "Create scenes in OBS; they appear here automatically with the playlist bound to each one."
+            "Create scenes in OBS; they appear here automatically with their own playlist."
         } else {
             "Start OBS and enable its WebSocket server (Tools \u{2192} WebSocket Server Settings, port 4455), then connect in Settings \u{2192} OBS."
         };
@@ -120,8 +119,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .center()
-                .gap(8.0)
-                .px(22.0)
+                .gap(Space::MD)
+                .px(Space::XXL)
                 .child(icon(&widgets::MUSIC, 26.0).color(p.faint))
                 .child(text(title).font(k.ty.ui_medium).color(p.text))
                 .child(
@@ -145,7 +144,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                         .key("scenes-open-settings"),
                 ),
         );
-        return root;
+        return mark_pane(root, PanelId::Scenes);
     }
 
     let q = s.scene_search.text.trim().to_lowercase();
@@ -155,14 +154,14 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         .filter(|sc| q.is_empty() || sc.to_lowercase().contains(&q))
         .collect();
 
-    let mut rows = col().key("scene-rows").w_full().min_w(0.0).gap(4.0);
+    let mut rows = col().key("scene-rows").w_full().min_w(0.0).gap(Space::XS);
 
     if matching.is_empty() {
         rows = rows.child(
             row()
                 .key("scenes-no-match")
                 .w_full()
-                .h(48.0)
+                .py(Space::XXL)
                 .center()
                 .child(
                     text(format!(
@@ -185,6 +184,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             let name = scene_name.clone();
             move |s: &mut AppState| {
                 s.selected_scene = Some(name.clone());
+                s.selected_pane = PanelId::Scenes;
             }
         };
 
@@ -192,7 +192,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .key("scene-title-row")
             .w_full()
             .min_w(0.0)
-            .gap(6.0)
+            .gap(Space::SM)
             .center_y()
             .child(
                 text(scene_name.clone())
@@ -208,30 +208,62 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             title_row = title_row.child(live_pill(k, p));
         }
 
-        let playlist_line = match bound {
-            Some(pl) => text(format!("\u{266a} {}", pl.name))
-                .key("scene-playlist")
-                .font(k.ty.small)
-                .color(p.accent_text())
-                .truncate()
-                .help(format!("Bound playlist: {}", pl.name)),
-            None => text("No music")
-                .key("scene-playlist")
-                .font(k.ty.small)
-                .color(p.faint)
-                .nowrap(),
+        let (playlist_line, playlist_help) = match bound {
+            Some(pl) => {
+                let count_text = if pl.items.is_empty() {
+                    "Empty".to_string()
+                } else {
+                    format!(
+                        "{} track{}",
+                        pl.items.len(),
+                        if pl.items.len() == 1 { "" } else { "s" }
+                    )
+                };
+                let line = format!("\u{266a} {} \u{00b7} {}", pl.name, count_text);
+                let help = format!(
+                    "Playlist: {}\n{}",
+                    pl.name,
+                    if pl.items.is_empty() {
+                        "No tracks yet \u{2014} drag tracks from the Library or use \u{201c}Add selected\u{201d} in Scene Playlist.".to_string()
+                    } else {
+                        format!("{count_text} in this playlist")
+                    }
+                );
+                (
+                    text(line)
+                        .key("scene-playlist")
+                        .font(k.ty.small)
+                        .color(p.accent_text())
+                        .truncate()
+                        .help(help.clone()),
+                    help,
+                )
+            }
+            None => {
+                let help = "Each scene gets one playlist automatically once OBS reports the scene."
+                    .to_string();
+                (
+                    text("Playlist pending\u{2026}")
+                        .key("scene-playlist")
+                        .font(k.ty.small)
+                        .color(p.faint)
+                        .truncate()
+                        .help(help.clone()),
+                    help,
+                )
+            }
         };
 
         let card = row()
             .key(format!("scene-card-{i}"))
             .grow(1.0)
             .min_w(0.0)
-            .min_h(42.0)
-            .px(8.0)
-            .py(5.0)
-            .gap(8.0)
+            .min_h(Heights::ROW + Space::MD)
+            .px(Space::MD)
+            .py(Space::SM)
+            .gap(Space::MD)
             .center_y()
-            .radius(7.0)
+            .radius(Radius::LG)
             .fill(if live {
                 p.accent.alpha(if p.light { 0.12 } else { 0.14 })
             } else {
@@ -257,6 +289,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 if live { " (live)" } else { "" }
             ))
             .a11y_selected(selected)
+            .help(format!("Scene: {scene_name}\n{playlist_help}"))
             .on_press(select_scene)
             .child(dot(if live { p.accent } else { p.faint }, 8.0))
             .child(
@@ -264,92 +297,17 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     .key("scene-text")
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(1.0)
+                    .gap(Space::XXS)
                     .child(title_row)
                     .child(playlist_line),
             );
-
-        // Per-scene actions menu
-        let menu_key = format!("scene-menu-{i}");
-        let open = s.is_menu_open(&menu_key);
-        let toggle_key = menu_key.clone();
-        let trigger = icon_btn(&widgets::DOTS, "Scene actions")
-            .expanded(open)
-            .on_press(move |s: &mut AppState| toggle_menu(s, &toggle_key))
-            .build(k);
-        let close_key = menu_key.clone();
-        let mut menu =
-            Menu::new(menu_key)
-                .trigger(trigger)
-                .open(open)
-                .on_close(move |s: &mut AppState| {
-                    if s.open_menu.as_deref() == Some(close_key.as_str()) {
-                        s.open_menu = None;
-                    }
-                });
-        if snap.playlists.is_empty() {
-            menu = menu.item(MenuItem::new("No playlists yet").disabled(true));
-        } else {
-            for pl in &snap.playlists {
-                let pid = pl.id;
-                let target = scene_name.clone();
-                let is_bound = pl.scene.as_deref() == Some(scene_name.as_str());
-                let label = if is_bound {
-                    format!("Assigned: {}", pl.name)
-                } else {
-                    format!("Assign \u{201c}{}\u{201d}", pl.name)
-                };
-                menu = menu.item(MenuItem::new(label).checked(is_bound).on_select(
-                    move |s: &mut AppState| {
-                        s.open_menu = None;
-                        s.send(Command::SetPlaylistScene {
-                            id: pid,
-                            scene: Some(target.clone()),
-                        });
-                    },
-                ));
-            }
-        }
-        menu = menu.separator();
-        {
-            let target = scene_name.clone();
-            menu = menu.item(MenuItem::new("New playlist for this scene").on_select(
-                move |s: &mut AppState| {
-                    s.open_menu = None;
-                    s.selected_scene = Some(target.clone());
-                    s.send(Command::CreatePlaylist {
-                        name: target.clone(),
-                        scene: Some(target.clone()),
-                    });
-                },
-            ));
-        }
-        if let Some(bound_pl) = bound {
-            let pid = bound_pl.id;
-            menu = menu.item(
-                MenuItem::new("Unassign playlist")
-                    .danger(true)
-                    .disabled(bound_pl.scene.is_none())
-                    .on_select(move |s: &mut AppState| {
-                        s.open_menu = None;
-                        s.send(Command::SetPlaylistScene {
-                            id: pid,
-                            scene: None,
-                        });
-                    }),
-            );
-        }
-        let menu_el = menu.build(k, &mut layer.borrow_mut());
 
         rows = rows.child(
             row()
                 .key(format!("scene-row-{i}"))
                 .w_full()
                 .min_w(0.0)
-                .gap(2.0)
-                .center_y()
-                .child(card)
-                .child(menu_el),
+                .child(card),
         );
     }
 
@@ -359,8 +317,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .px(8.0)
-            .py(6.0)
+            .px(Space::MD)
+            .py(Space::SM)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -368,7 +326,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .scroll_bar(k),
     );
 
-    // Bindings whose scene no longer exists in OBS are kept by the core; surface them.
+    // Playlists for scenes no longer reported by OBS are kept by the core; surface them.
     let missing: Vec<String> = snap
         .playlists
         .iter()
@@ -381,13 +339,13 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             col()
                 .key("scenes-missing")
                 .w_full()
-                .px(10.0)
-                .py(6.0)
-                .gap(2.0)
+                .px(Space::LG)
+                .py(Space::SM)
+                .gap(Space::XXS)
                 .fill(p.panel_deep)
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
                 .child(
-                    text("Playlists bound to missing scenes")
+                    text("Saved playlists for scenes not in OBS")
                         .font(k.ty.small_medium)
                         .color(p.amber_text()),
                 )
@@ -399,5 +357,5 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 ),
         );
     }
-    root
+    mark_pane(root, PanelId::Scenes)
 }

@@ -7,8 +7,9 @@
 //!   The mixer consumes chunks at device pace, pushes 48 kHz stereo f32 to the WASAPI
 //!   render thread through a ~0.15 s ring, and reports `AudioEvent::TrackEnded` once the
 //!   stream ends and its buffered audio has been played (or `Stop` was issued).
-//! - `frames_played` counts frames consumed from the current voice since `Play`
-//!   (reset on Play); `AudioHandle::position_ms()` converts it to milliseconds.
+//! - `frames_played` counts frames consumed from the current voice since it
+//!   became active (reset on `Play` and when a `Transition`'s new voice starts);
+//!   `AudioHandle::position_ms()` converts it to milliseconds.
 //! - Nothing is ever buffered beyond the bounded decoder channel + ring.
 //!
 //! Threading:
@@ -42,6 +43,39 @@
 //!   Send `SetPaused(false)` to resume.
 //! - `SetVolume` is clamped to 0..=1 (non-finite values are ignored) and ramps
 //!   over one 5 ms chunk.
+//! - `FadeOut { duration_ms }` is a customizable `Stop` (`Stop` stays a 10 ms
+//!   fade). It fades the active voice out linearly to zero over `duration_ms`
+//!   (frames = `duration_ms * SAMPLE_RATE / 1000`; `0` = finish immediately),
+//!   then emits `TrackEnded` once and goes idle. While paused the voice is
+//!   dropped and `TrackEnded` is emitted immediately (same as `Stop` while
+//!   paused). With no active voice it does nothing, emits nothing and clears
+//!   the pause gate (same as `Stop` idle). A starved or already-ended stream
+//!   finishes promptly instead of hanging the fade. Calling `FadeOut` again
+//!   restarts the fade with the new duration from the current fade level.
+//! - `Transition { rx, fade_out_ms, fade_in_ms }` replaces the active voice
+//!   with `rx` and NEVER emits `TrackEnded` for the old or pending voice. With
+//!   an active voice and `fade_out_ms > 0`, the old voice keeps consuming audio
+//!   while fading linearly to zero over `fade_out_ms`; when that fade finishes
+//!   (or the old stream ends/drops or starves first) the new voice starts
+//!   immediately and fades in linearly over `fade_in_ms` (`0` = full level),
+//!   then plays normally (natural EOF/Stop rules as usual). With no active
+//!   voice or `fade_out_ms == 0`, the old voice (if any) is dropped silently
+//!   and the new voice starts at once with its fade-in. `frames_played` keeps
+//!   reporting the old voice while it fades, then resets to 0 when the new
+//!   voice becomes active. Interactions:
+//!   * A second `Transition` while the old voice is fading replaces the
+//!     pending stream; the old voice keeps fading (restarted from the current
+//!     level with the new `fade_out_ms`) and still never emits `TrackEnded`.
+//!   * `Play` cancels the transition: old and pending voices are dropped
+//!     silently and the new voice starts with the normal 6 ms fade-in.
+//!   * `Stop` / `FadeOut` cancels the pending stream; the audible voice (old
+//!     fading, or the new one once started) is stopped/faded normally and
+//!     emits `TrackEnded` once.
+//!   * `SetPaused(true)` gates output to silence without consuming voices; a
+//!     pending transition waits until `SetPaused(false)`.
+//!   * `SetDevice` drops old and pending voices silently (no `TrackEnded`);
+//!     a device failure (`DeviceError`) ends the audible voice with one
+//!     `TrackEnded` and drops the pending stream.
 
 mod format;
 mod mixer;
@@ -89,6 +123,19 @@ pub enum AudioCommand {
     /// Open the given render endpoint id (None = Windows default). Applies to
     /// subsequent playback; may be called while idle.
     SetDevice(Option<String>),
+    /// Fade the active voice out over `duration_ms` (0 = immediate), then emit
+    /// `AudioEvent::TrackEnded` once.
+    FadeOut {
+        duration_ms: u32,
+    },
+    /// Replace the current voice with `rx`, fading the old voice out over
+    /// `fade_out_ms` (0 = immediate replace), then fading the new voice in over
+    /// `fade_in_ms`. Never emits `TrackEnded` for the replaced voice.
+    Transition {
+        rx: Receiver<StreamMsg>,
+        fade_out_ms: u32,
+        fade_in_ms: u32,
+    },
     Shutdown,
 }
 

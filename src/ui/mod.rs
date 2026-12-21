@@ -18,15 +18,15 @@ mod theme;
 mod widgets;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
     col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Cursor, Cx, DragPayload, El,
-    Key, KeyEvent, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
-    WindowOptions,
+    Key, KeyEvent, MediaKey, Pixels, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, WindowOptions,
 };
 use rune_kit::shell::{
     Dock, DockDropTarget, DockEdge, DockLayout, DockOutcome, WindowTitlebar,
@@ -34,15 +34,18 @@ use rune_kit::shell::{
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem};
 
-use crate::api::{Command, GroupId, Playlist, PlaylistId, Settings, Snapshot, TrackId};
+use crate::api::{
+    Command, CoverImage, GroupId, ItemView, Playlist, PlaylistId, Settings, Snapshot, TrackId,
+    YtdlpInstallState, YtdlpInstallView,
+};
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
 
-use theme::Pal;
+use theme::{Heights, Pal, Radius, Space};
 use widgets::*;
 
 /// Height of the in-app title bar (matches `App::titlebar(Titlebar::new(...))`).
-pub const TOP_BAR_H: f32 = 40.0;
+pub const TOP_BAR_H: f32 = Heights::TOP_BAR;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +70,7 @@ pub enum Screen {
     Main,
     Settings,
     Help,
+    Shortcuts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,7 +125,6 @@ pub enum DeviceList {
 pub enum Confirm {
     RemoveTracks(Vec<TrackId>),
     DeleteGroup(GroupId),
-    DeletePlaylist(PlaylistId),
 }
 
 pub struct AppState {
@@ -167,6 +170,14 @@ pub struct AppState {
     pub scrubbing_ms: Option<u64>,
     /// Volume slider position while the user is dragging it.
     pub volume_drag: Option<f32>,
+    /// Scene-transition slider value while the user is dragging it in Settings → Playback.
+    pub transition_ms_drag: Option<u32>,
+    /// The pane selected for `~` maximize/restore (accent outline + header highlight).
+    pub selected_pane: PanelId,
+    /// Decoded cover images converted to GPU-ready pixels, keyed by track id (bounded cache).
+    pub cover_pixels: HashMap<TrackId, Pixels>,
+    /// Tracks whose cover has already been requested from the core (bounded; no re-requests).
+    pub cover_requested: BTreeSet<TrackId>,
     /// Headless snapshot fixture (`--scene demo*`): keeps the demo `Snapshot` instead of
     /// following `CoreHandle::snapshot()`. Always `false` in normal runs.
     pub demo_frozen: bool,
@@ -217,6 +228,10 @@ impl AppState {
             ytdlp: TextEdit::new(""),
             scrubbing_ms: None,
             volume_drag: None,
+            transition_ms_drag: None,
+            selected_pane: PanelId::Playlist,
+            cover_pixels: HashMap::new(),
+            cover_requested: BTreeSet::new(),
             demo_frozen: false,
             tray,
         };
@@ -265,6 +280,11 @@ impl AppState {
 
     pub fn is_select_open(&self, key: &str) -> bool {
         self.open_select.as_deref() == Some(key)
+    }
+
+    /// Decoded cover pixels for `id`, if already received from the core and converted.
+    pub(super) fn cover_for(&self, id: TrackId) -> Option<&Pixels> {
+        self.cover_pixels.get(&id)
     }
 }
 
@@ -426,8 +446,48 @@ fn toggle_pane_maximize(s: &mut AppState, id: PanelId) {
     s.save_layout();
 }
 
-/// Shared pane header: drag handle (redock by dragging), title, count pill and maximize /
-/// restore button.
+/// Selects the pane used by `~` (maximize/restore) and the header highlight.
+pub(super) fn select_pane(s: &mut AppState, id: PanelId) {
+    if s.selected_pane != id {
+        s.selected_pane = id;
+    }
+}
+
+/// Wraps a panel root so clicking anywhere inside it (or moving keyboard focus into it)
+/// selects the pane. Uses `on_background_press`, which coexists with inner interactive
+/// controls; the pane under the pointer is the innermost accepting element.
+pub(super) fn mark_pane(el: El, id: PanelId) -> El {
+    el.on_background_press(move |s: &mut AppState, _tx: &mut Tx| select_pane(s, id))
+        .on_focus_within_change(move |s: &mut AppState, within, _tx| {
+            if within {
+                select_pane(s, id);
+            }
+        })
+}
+
+/// True while any inline text edit has focus (or an inline rename is open), so single-key
+/// shortcuts such as Space and `~` do not fire while the user is typing.
+pub(super) fn text_editing(s: &AppState) -> bool {
+    s.library_search.focused
+        || s.scene_search.focused
+        || (s.url_input_open && s.url_input.focused)
+        || (s.group_create_open && s.group_input.focused)
+        || s.rename_group.is_some()
+        || s.rename_playlist.is_some()
+        || s.obs_host.focused
+        || s.obs_port.focused
+        || s.obs_password.focused
+        || s.obs_source.focused
+        || s.ytdlp.focused
+}
+
+/// True while a menu, dropdown, confirmation dialog or the log dialog covers the main screen.
+fn overlays_open(s: &AppState) -> bool {
+    s.open_menu.is_some() || s.open_select.is_some() || s.confirm.is_some() || s.log_open
+}
+
+/// Shared pane header: drag handle (redock by dragging), title and count pill. Pressing it
+/// selects the pane; the selected pane shows an accent grip/title and a 2px accent bottom edge.
 pub(super) fn panel_header(
     s: &AppState,
     id: PanelId,
@@ -436,55 +496,42 @@ pub(super) fn panel_header(
     k: &Kit,
     p: &Pal,
 ) -> El {
-    let maxed = s.dock.is_maximized(&id);
+    let selected = s.selected_pane == id;
     let slug = id.slug();
     let mut drag_area = row()
         .key(format!("pane-drag-{slug}"))
-        .gap(5.0)
+        .gap(Space::SM)
         .center_y()
         .grow(1.0)
         .min_w(0.0)
         .cursor(Cursor::Pointer)
-        .help("Drag to redock this pane")
+        .help("Click to select, drag to redock this pane")
+        .on_press(move |s: &mut AppState| select_pane(s, id))
         .on_drag_payload(move |_: &AppState| Some(DragPayload::new(id)))
-        .child(icon(&widgets::GRIP, 12.0).color(p.faint))
+        .child(icon(&widgets::GRIP, 12.0).color(if selected { p.accent } else { p.faint }))
         .child(
             text(title.to_string())
                 .key(format!("pane-title-{slug}"))
                 .font(k.ty.small_medium)
-                .color(p.muted)
+                .color(if selected { p.accent_text() } else { p.muted })
                 .nowrap(),
         );
     if let Some(c) = count {
         drag_area = drag_area.child(pill(c, p.card, p.muted, k.ty.small));
     }
-    let max_label = if maxed {
-        "Restore pane"
-    } else {
-        "Maximize pane"
-    };
-    let max_btn = icon_btn(
-        if maxed {
-            &widgets::RESTORE
-        } else {
-            &widgets::MAXIMIZE
-        },
-        max_label,
-    )
-    .on_press(move |s: &mut AppState| toggle_pane_maximize(s, id))
-    .build(k)
-    .key(format!("pane-max-{slug}"));
     row()
         .key(format!("header-{slug}"))
         .w_full()
-        .h(34.0)
-        .px(8.0)
-        .gap(4.0)
+        .h(Heights::PANEL_HEADER)
+        .px(Space::MD)
+        .gap(Space::XS)
         .center_y()
-        .fill(p.panel_deep)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .fill(if selected { p.panel } else { p.panel_deep })
+        .border_sides(
+            [0.0, 0.0, if selected { 2.0 } else { 1.0 }, 0.0],
+            if selected { p.accent } else { p.border_soft },
+        )
         .child(drag_area)
-        .child(max_btn)
 }
 
 pub(super) fn apply_theme(s: &mut AppState, name: &str) {
@@ -590,10 +637,84 @@ fn load_demo(s: &mut AppState) {
     apply_theme(s, &theme);
     fix_selected_scene(s);
     sync_drafts(s);
+    sync_covers(s);
 }
 
 fn scene_demo(s: &mut AppState) {
     load_demo(s);
+}
+
+/// Synthetic 96×96 RGBA cover for demo snapshots: a two-colour diagonal gradient with a
+/// contrasting diagonal band, distinct per track id (so headless Box/List views can prove
+/// real decoded `Pixels` render).
+fn demo_cover(id: TrackId) -> Arc<CoverImage> {
+    const SIZE: u32 = 96;
+    const HUES: [([u8; 3], [u8; 3]); 8] = [
+        ([31, 90, 200], [160, 140, 255]),
+        ([0, 140, 160], [120, 240, 170]),
+        ([210, 70, 90], [250, 190, 90]),
+        ([70, 100, 220], [130, 220, 245]),
+        ([150, 80, 200], [240, 150, 200]),
+        ([190, 130, 40], [245, 220, 120]),
+        ([40, 120, 80], [170, 220, 110]),
+        ([95, 100, 135], [220, 210, 240]),
+    ];
+    let (a, b) = HUES[(id as usize).wrapping_sub(1) % HUES.len()];
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let t = (x + y) as f32 / (2.0 * (SIZE - 1) as f32);
+            let stripe = if (x as i32 - y as i32).abs() < 6 {
+                0.7
+            } else {
+                0.0
+            };
+            let mix = (t * (1.0 - stripe) + stripe).clamp(0.0, 1.0);
+            let ch = |i: usize| -> u8 {
+                (a[i] as f32 + (b[i] as f32 - a[i] as f32) * mix).round() as u8
+            };
+            let idx = ((y * SIZE + x) * 4) as usize;
+            rgba[idx] = ch(0);
+            rgba[idx + 1] = ch(1);
+            rgba[idx + 2] = ch(2);
+            rgba[idx + 3] = 255;
+        }
+    }
+    Arc::new(CoverImage {
+        width: SIZE,
+        height: SIZE,
+        rgba: rgba.into(),
+    })
+}
+
+/// `demo` with Box views for both panels and synthetic covers for every demo library track.
+fn scene_demo_box(s: &mut AppState) {
+    scene_demo(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.library_view = ItemView::Box;
+    snap.settings.playlist_view = ItemView::Box;
+    for t in &snap.library.tracks {
+        snap.covers.insert(t.id, demo_cover(t.id));
+    }
+    s.last_snapshot = Arc::new(snap);
+    sync_covers(s);
+}
+
+/// `demo` on Settings → YouTube with a synthetic yt-dlp auto-install state.
+fn scene_ytdlp(s: &mut AppState, state: YtdlpInstallState, message: &str) {
+    scene_demo(s);
+    s.screen = Screen::Settings;
+    s.settings_tab = SettingsTab::Youtube;
+    let mut snap = (*s.last_snapshot).clone();
+    if state == YtdlpInstallState::Done {
+        snap.settings.ytdlp_path = "config/tools/yt-dlp.exe".into();
+    }
+    snap.ytdlp_install = Some(YtdlpInstallView {
+        state,
+        message: message.to_string(),
+    });
+    s.last_snapshot = Arc::new(snap);
+    sync_drafts(s);
 }
 
 type SceneFn = fn(&mut AppState);
@@ -699,6 +820,10 @@ const SCENES: &[SceneEntry] = &[
         scene_demo(s);
         s.screen = Screen::Help;
     }),
+    ("demo-shortcuts", |s| {
+        scene_demo(s);
+        s.screen = Screen::Shortcuts;
+    }),
     ("demo-theme-macchiato", |s| {
         scene_demo(s);
         apply_theme(s, "macchiato");
@@ -714,6 +839,28 @@ const SCENES: &[SceneEntry] = &[
     ("demo-theme-latte", |s| {
         scene_demo(s);
         apply_theme(s, "latte");
+    }),
+    ("demo-box", scene_demo_box),
+    ("demo-box-latte", |s| {
+        scene_demo_box(s);
+        apply_theme(s, "latte");
+    }),
+    ("demo-ytdlp-downloading", |s| {
+        scene_ytdlp(
+            s,
+            YtdlpInstallState::Downloading,
+            "Downloading yt-dlp from the official GitHub release\u{2026}",
+        );
+    }),
+    ("demo-ytdlp-done", |s| {
+        scene_ytdlp(s, YtdlpInstallState::Done, "yt-dlp installed and verified");
+    }),
+    ("demo-ytdlp-failed", |s| {
+        scene_ytdlp(
+            s,
+            YtdlpInstallState::Failed,
+            "Download failed: connection timed out",
+        );
     }),
     ("settings", |s| {
         s.screen = Screen::Settings;
@@ -741,6 +888,9 @@ const SCENES: &[SceneEntry] = &[
     }),
     ("help", |s| {
         s.screen = Screen::Help;
+    }),
+    ("shortcuts", |s| {
+        s.screen = Screen::Shortcuts;
     }),
     ("theme-macchiato", |s| apply_theme(s, "macchiato")),
     ("theme-mocha", |s| apply_theme(s, "mocha")),
@@ -866,45 +1016,12 @@ fn tray_menu(visible: bool) -> Vec<TrayItem> {
     ]
 }
 
-/// 32×32 RGBA music-note glyph used as the tray icon (monochrome template so Windows tints it
-/// dark on light taskbars and white on dark ones).
+/// 32×32 RGBA tray icon: the bundled colored app icon (dark tile, blue border, beamed
+/// note) downscaled with alpha, matching the window/taskbar artwork. Colored rather
+/// than a monochrome template, like the other apps in the family.
 fn tray_icon() -> TrayIcon {
-    const SIZE: u32 = 32;
-    fn ellipse_sdf(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
-        let dx = (px - cx) / rx;
-        let dy = (py - cy) / ry;
-        let v = (dx * dx + dy * dy).sqrt();
-        (v - 1.0) * rx.min(ry)
-    }
-    fn box_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
-        let dx = (px - (x + w * 0.5)).abs() - w * 0.5;
-        let dy = (py - (y + h * 0.5)).abs() - h * 0.5;
-        let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-        outside + dx.max(dy).min(0.0)
-    }
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            // Two note heads, their stems and a slanted beam joining the stem tops.
-            let head_l = ellipse_sdf(px, py, 10.2, 23.8, 4.5, 3.4);
-            let head_r = ellipse_sdf(px, py, 20.6, 21.4, 4.5, 3.4);
-            let stem_l = box_sdf(px, py, 12.8, 7.0, 2.7, 17.0);
-            let stem_r = box_sdf(px, py, 23.2, 5.0, 2.7, 16.6);
-            // Beam between (12.8, 7.0) and (25.9, 4.9), 4.4 units thick.
-            let beam_top = 7.0 - 2.1 * (px - 12.8) / 13.1;
-            let beam_in_x = (px - 19.35).abs() - 6.55;
-            let beam_in_y = (py - (beam_top + 2.2)).abs() - 2.2;
-            let beam = beam_in_x.max(beam_in_y);
-            let d = head_l.min(head_r).min(stem_l).min(stem_r).min(beam);
-            let coverage = (0.5 - d).clamp(0.0, 1.0);
-            let alpha = (coverage * 255.0).round() as u8;
-            let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, alpha]);
-        }
-    }
-    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+    let size = crate::icon::TRAY_SIZE;
+    TrayIcon::rgba(size, size, crate::icon::tray_pixels())
 }
 
 /// Installs the tray icon if it is not already present and wires its menu. Called on the UI
@@ -990,6 +1107,11 @@ pub fn run(handle: CoreHandle) {
     if !headless && !rune::single_instance(APP_ID) {
         return;
     }
+    // Window + taskbar icon from the embedded colored PNG (headless snapshots need no
+    // window icon). Must run before the window is created inside `app.run()`.
+    if !headless {
+        crate::icon::apply_window_icon();
+    }
 
     // Headless snapshots always render with the window shown and never wait for engine startup.
     let start_settings = if headless {
@@ -1013,6 +1135,12 @@ pub fn run(handle: CoreHandle) {
     // ~18 MB private working set on the CPU painter vs ~54 MB on the GPU path.
     if !headless && std::env::var_os("RUNE_CPU_FIRST").is_none() {
         app = app.cpu_first(rune::CpuFirst::Only);
+    }
+    // Global Play/Pause hotkey and hardware media keys (headless runs register no OS hooks).
+    if !headless {
+        app = app
+            .media_keys()
+            .global_shortcut("ctrl+alt+p", global_play_pause);
     }
 
     let tray_state = Arc::new(TrayShared {
@@ -1177,6 +1305,23 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // Finish a scene-transition slider drag once the saved setting matches the dragged value
+    // (or the user released it back on the current value).
+    if let Some(ms) = s.transition_ms_drag {
+        if ms == s.last_snapshot.settings.scene_transition_ms {
+            s.transition_ms_drag = None;
+            changed = true;
+        }
+    }
+
+    // Cover cache: convert newly received covers, prune removed tracks and request the next
+    // batch of wanted covers (bounded so memory and in-flight requests stay small).
+    let covers_changed = sync_covers(s);
+    request_missing_covers(s);
+    if covers_changed {
+        changed = true;
+    }
+
     if matches!(s.devices, DeviceList::Unloaded) {
         spawn_devices(s);
         changed = true;
@@ -1194,6 +1339,79 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Maximum number of cover images kept in memory and requested from the core.
+const COVER_LIMIT: usize = 64;
+
+/// Converts covers delivered in the snapshot into GPU-ready `Pixels` and drops cached entries
+/// for tracks that left the library. Does not send commands (safe for frozen demo snapshots).
+/// Returns true when `cover_pixels` changed.
+fn sync_covers(s: &mut AppState) -> bool {
+    let mut changed = false;
+
+    // Convert covers the core has delivered since the last poll (bounded).
+    for (id, cover) in &s.last_snapshot.covers {
+        if s.cover_pixels.contains_key(id) {
+            continue;
+        }
+        if s.cover_pixels.len() >= COVER_LIMIT {
+            continue;
+        }
+        let (w, h) = (cover.width, cover.height);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if cover.rgba.len() != (w as usize) * (h as usize) * 4 {
+            continue;
+        }
+        s.cover_pixels
+            .insert(*id, Pixels::from_rgba(w, h, cover.rgba.to_vec()));
+        changed = true;
+    }
+
+    // Drop cached/requested entries for tracks that left the library.
+    let lib_ids: BTreeSet<TrackId> = s
+        .last_snapshot
+        .library
+        .tracks
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    let before = s.cover_pixels.len();
+    s.cover_pixels.retain(|id, _| lib_ids.contains(id));
+    if s.cover_pixels.len() != before {
+        changed = true;
+    }
+    s.cover_requested.retain(|id| lib_ids.contains(id));
+
+    changed
+}
+
+/// Sends at most `COVER_LIMIT` `RequestCover` commands for tracks without a cover yet,
+/// prioritising the selected scene's playlist before the visible library.
+fn request_missing_covers(s: &mut AppState) {
+    let mut wanted: Vec<TrackId> = Vec::new();
+    if let Some(pl) = playlist_for_scene(&s.last_snapshot, s.selected_scene.as_deref()) {
+        wanted.extend(pl.items.iter().copied());
+    }
+    wanted.extend(s.visible_track_ids());
+    for id in wanted {
+        if s.cover_requested.len() >= COVER_LIMIT {
+            break;
+        }
+        if s.cover_pixels.contains_key(&id) || s.cover_requested.contains(&id) {
+            continue;
+        }
+        s.cover_requested.insert(id);
+        s.send(Command::RequestCover(id));
+    }
+}
+
+/// Global Play/Pause shortcut (`Ctrl+Alt+P`) and media Play/Pause handler.
+fn global_play_pause(s: &mut AppState, _tx: &mut Tx) {
+    s.app.wake();
+    s.send(Command::TogglePause);
+}
+
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Command('q') {
         // Ctrl+Q on Windows/Linux (Cmd+Q on macOS): quit for real, even when close hides to tray.
@@ -1201,13 +1419,41 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.quit();
         return true;
     }
+    // Hardware media transport keys (text fields ignore them, so they reach here while typing).
+    if ev.key == Key::Media(MediaKey::PlayPause) {
+        s.app.wake();
+        s.send(Command::TogglePause);
+        return true;
+    }
+    if ev.key == Key::Media(MediaKey::Next) {
+        s.app.wake();
+        s.send(Command::Next);
+        return true;
+    }
+    if ev.key == Key::Media(MediaKey::Previous) {
+        s.app.wake();
+        s.send(Command::Prev);
+        return true;
+    }
+    // Ctrl+, opens Settings from anywhere; F1 opens Help & Guide.
+    if ev.is_command(',') {
+        close_overlays(s);
+        sync_drafts(s);
+        s.settings_tab = SettingsTab::Obs;
+        s.screen = Screen::Settings;
+        return true;
+    }
+    if ev.key == Key::Function(1) {
+        close_overlays(s);
+        s.screen = Screen::Help;
+        return true;
+    }
     if ev.key == Key::Escape {
         if s.open_menu.is_some() || s.open_select.is_some() {
             close_overlays(s);
             return true;
         }
-        if let Some(c) = s.confirm.take() {
-            let _ = c;
+        if s.confirm.take().is_some() {
             return true;
         }
         if s.log_open {
@@ -1216,6 +1462,22 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.screen != Screen::Main {
             s.screen = Screen::Main;
+            return true;
+        }
+        return false;
+    }
+    // Single-key shortcuts only on the main screen, with no overlay/dialog and not typing.
+    let no_chord_mods = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo;
+    if s.screen == Screen::Main && !overlays_open(s) && !text_editing(s) && no_chord_mods {
+        if matches!(&ev.key, Key::Text(t) if t == " ") && !ev.mods.shift {
+            s.app.wake();
+            s.send(Command::TogglePause);
+            return true;
+        }
+        // `~` arrives with Shift held on most layouts, so Shift is allowed here.
+        if matches!(&ev.key, Key::Text(t) if t == "~") {
+            let id = s.selected_pane;
+            toggle_pane_maximize(s, id);
             return true;
         }
     }
@@ -1235,6 +1497,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Screen::Main => main_screen(s, k, p, cx, &mut layer),
         Screen::Settings => settings::view(s, k, p, &mut layer),
         Screen::Help => help::view(s, k, p),
+        Screen::Shortcuts => help::shortcuts_view(s, k, p),
     };
     let top = top_bar(s, k, p, cx, &mut layer);
 
@@ -1253,21 +1516,21 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Toast (transient confirmation) floats at the top-right.
     if let Some((msg, _)) = &s.toast {
         let (ww, _) = cx.window_size();
-        let x = (ww - 336.0).max(12.0);
+        let x = (ww - 336.0).max(Space::LG);
         root = root.child(
             row()
                 .key("toast")
                 .role("status")
                 .label(msg.clone())
-                .absolute(x, TOP_BAR_H + 10.0)
+                .absolute(x, TOP_BAR_H + Space::MD)
                 .w(324.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(8.0)
+                .px(Space::LG)
+                .py(Space::MD)
+                .radius(Radius::LG)
                 .fill(p.card)
                 .border(1.0, p.accent)
                 .center_y()
-                .gap(8.0)
+                .gap(Space::MD)
                 .child(icon(&widgets::CHECK, 14.0).color(p.accent))
                 .child(text(msg.clone()).font(k.ty.ui).color(p.text).wrap()),
         );
@@ -1289,9 +1552,9 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
         .key("titlebar")
         .height(TOP_BAR_H)
         .fill(p.panel_deep)
-        .leading_padding(12.0)
-        .trailing_padding(6.0)
-        .gap(4.0);
+        .leading_padding(Space::LG)
+        .trailing_padding(Space::SM)
+        .gap(Space::XS);
 
     if s.screen == Screen::Main {
         let file = top_menu(
@@ -1314,6 +1577,10 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
                         s.open_menu = None;
                         s.screen = Screen::Help;
                     }),
+                MenuItem::new("Keyboard shortcuts").on_select(|s: &mut AppState| {
+                    s.open_menu = None;
+                    s.screen = Screen::Shortcuts;
+                }),
                 MenuItem::new("Exit").on_select_tx(|s: &mut AppState, tx: &mut Tx| {
                     s.open_menu = None;
                     tx.quit();
@@ -1331,6 +1598,13 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
                     s.open_menu = None;
                     reset_docks(s);
                 }),
+                MenuItem::new("Fullscreen selected pane")
+                    .shortcut("~")
+                    .on_select(|s: &mut AppState| {
+                        s.open_menu = None;
+                        let id = s.selected_pane;
+                        toggle_pane_maximize(s, id);
+                    }),
                 MenuItem::new("Guide").on_select(|s: &mut AppState| {
                     s.open_menu = None;
                     s.screen = Screen::Help;
@@ -1341,7 +1615,7 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
         bar = bar.leading(
             row()
                 .key("menus")
-                .gap(2.0)
+                .gap(Space::XXS)
                 .center_y()
                 .child(file)
                 .child(docks),
@@ -1350,7 +1624,7 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
             row()
                 .key("app-title")
                 .center_y()
-                .gap(7.0)
+                .gap(Space::SM)
                 .child(icon(&widgets::MUSIC, 14.0).color(p.accent))
                 .child(
                     text("Obs Music Manager")
@@ -1368,6 +1642,7 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
         let title = match s.screen {
             Screen::Settings => "Settings",
             Screen::Help => "Help & Guide",
+            Screen::Shortcuts => "Keyboard shortcuts",
             Screen::Main => "Obs Music Manager",
         };
         bar = bar.leading(
@@ -1452,9 +1727,9 @@ fn caption_button(
         .role("button")
         .label(label)
         .focusable(true)
-        .size(40.0, 30.0)
+        .size(40.0, Heights::BUTTON_MD)
         .center()
-        .radius(5.0)
+        .radius(Radius::SM)
         .hover(p.hover())
         .press(p.press())
         .cursor(Cursor::Pointer)
@@ -1473,7 +1748,7 @@ fn main_screen(s: &AppState, k: &Kit, p: &Pal, _cx: &mut Cx<AppState>, layer: &m
         })
         .key("dock")
         .pane_key(|id| format!("pane-{}", id.slug()))
-        .min_pane_size(140.0)
+        .min_pane_size(Heights::MIN_PANE)
         .divider_width(3.0)
         .divider_color(p.border_soft)
         .active_divider_color(p.accent)
@@ -1560,26 +1835,13 @@ fn confirm_dialog(snap: &Snapshot, confirm: Confirm, k: &Kit, p: &Pal, layer: &m
                 "Delete group",
             )
         }
-        Confirm::DeletePlaylist(pid) => {
-            let name = playlist_by_id(snap, *pid)
-                .map(|pl| pl.name.clone())
-                .unwrap_or_else(|| format!("#{pid}"));
-            (
-                "confirm-delete-playlist",
-                "Delete playlist?".to_string(),
-                format!(
-                    "Delete the playlist \"{name}\"? Music files and library tracks are not affected. The scene becomes silent until another playlist is assigned."
-                ),
-                "Delete playlist",
-            )
-        }
     };
     let (key, title, desc, ok_label) = tracked;
     let action = confirm.clone();
     let buttons = row()
         .w_full()
-        .padding(14.0)
-        .gap(8.0)
+        .padding(Space::LG)
+        .gap(Space::MD)
         .justify_end()
         .child(
             Button::new("Cancel")
@@ -1598,7 +1860,6 @@ fn confirm_dialog(snap: &Snapshot, confirm: Confirm, k: &Kit, p: &Pal, layer: &m
                             }
                         }
                         Confirm::DeleteGroup(gid) => s.send(Command::DeleteGroup(*gid)),
-                        Confirm::DeletePlaylist(pid) => s.send(Command::DeletePlaylist(*pid)),
                     }
                     s.confirm = None;
                 })

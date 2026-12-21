@@ -3,14 +3,17 @@
 //!
 //! All functions here are blocking and must be called from worker threads.
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use ureq::http::header::{HeaderName, HeaderValue};
+use ureq::Agent;
 
 use super::{exe_dir, YoutubeEntry, YoutubeInfo};
 
@@ -23,6 +26,19 @@ pub const MAX_PLAYLIST_ENTRIES: usize = 300;
 
 /// Longest error line surfaced to the UI.
 const MAX_ERROR_CHARS: usize = 300;
+
+/// Official Windows x64 yt-dlp release (yt-dlp is public domain / Unlicense).
+/// Downloaded at runtime; the app never bundles the binary.
+const YTDLP_RELEASE_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_GLOBAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// `yt-dlp --version` prints one line and exits; never let verification hang.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A directly streamable audio URL plus the request headers yt-dlp recommends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +87,210 @@ pub fn find_ytdlp(configured: &str) -> Option<PathBuf> {
         Ok(status) if status.success() => Some(PathBuf::from("yt-dlp")),
         _ => None,
     }
+}
+
+/// Downloads the official Windows yt-dlp.exe release into `dest_dir` (blocking; worker thread only)
+/// and verifies it with `--version`. Returns the full path to the installed exe.
+pub fn install_ytdlp(dest_dir: &Path) -> Result<PathBuf, String> {
+    let agent = download_agent(true);
+    install_ytdlp_with(&agent, YTDLP_RELEASE_URL, dest_dir, &verify_ytdlp_exe)
+}
+
+fn ytdlp_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
+}
+
+fn ytdlp_dest_path(dest_dir: &Path) -> PathBuf {
+    dest_dir.join(ytdlp_exe_name())
+}
+
+fn ytdlp_tmp_path(dest_dir: &Path) -> PathBuf {
+    dest_dir.join(format!("{}.tmp", ytdlp_exe_name()))
+}
+
+fn download_agent(use_env_proxy: bool) -> Agent {
+    let mut config = Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(DOWNLOAD_GLOBAL_TIMEOUT))
+        .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(DOWNLOAD_RESPONSE_TIMEOUT))
+        .timeout_per_read(Some(DOWNLOAD_READ_STALL_TIMEOUT))
+        .user_agent(format!("obs-music-manager/{}", env!("CARGO_PKG_VERSION")));
+    if !use_env_proxy {
+        config = config.proxy(None);
+    }
+    config.build().into()
+}
+
+fn short_display(err: impl std::fmt::Display) -> String {
+    truncate_chars(&err.to_string(), MAX_ERROR_CHARS)
+}
+
+/// Streams `url` into `dest` in small chunks (never holding the file in memory).
+fn download_to_file(agent: &Agent, url: &str, dest: &Path) -> Result<u64, String> {
+    let response = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|err| {
+            format!(
+                "Network error while downloading yt-dlp: {}",
+                short_display(err)
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let reason = status.canonical_reason().unwrap_or("error");
+        return Err(format!(
+            "Downloading yt-dlp failed: HTTP {} {reason}",
+            status.as_u16()
+        ));
+    }
+    let mut reader = response.into_body().into_reader();
+    let mut file = fs::File::create(dest)
+        .map_err(|err| format!("Could not create {}: {err}", dest.display()))?;
+    let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut buf).map_err(|err| {
+            format!(
+                "Network error while downloading yt-dlp: {}",
+                short_display(err)
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buf[..read])
+            .map_err(|err| format!("Could not write {}: {err}", dest.display()))?;
+        total += read as u64;
+    }
+    if total == 0 {
+        return Err("Downloading yt-dlp failed: the server returned an empty file".into());
+    }
+    let _ = file.flush();
+    // Best effort: the rename is atomic, the data being durable is a bonus.
+    let _ = file.sync_all();
+    drop(file);
+    Ok(total)
+}
+
+/// Runs `path --version` and returns the trimmed version string.
+fn ytdlp_version(path: &Path) -> Result<String, String> {
+    let child = base_command(path)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| spawn_failure(path, &err))?;
+    let output = wait_child_timeout(child, VERSION_TIMEOUT)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(match clean_ytdlp_error(&stderr) {
+            Some(line) => format!("yt-dlp --version failed: {line}"),
+            None => match output.status.code() {
+                Some(code) => format!("yt-dlp --version failed with exit code {code}"),
+                None => "yt-dlp --version was terminated".to_string(),
+            },
+        });
+    }
+    let version = trim_output(&output.stdout);
+    if version.is_empty() {
+        return Err("yt-dlp --version printed nothing".into());
+    }
+    Ok(version)
+}
+
+fn trim_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+fn verify_ytdlp_exe(path: &Path) -> Result<String, String> {
+    ytdlp_version(path)
+}
+
+/// Waits for `child` to exit, killing it after `timeout`, then returns its captured output.
+fn wait_child_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "yt-dlp did not respond within {} seconds",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Could not wait for yt-dlp: {err}"));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|err| format!("Could not read yt-dlp output: {err}"))
+}
+
+/// Download + verify + atomically install, with the verification hook injectable for tests.
+fn install_ytdlp_with(
+    agent: &Agent,
+    url: &str,
+    dest_dir: &Path,
+    verify: &dyn Fn(&Path) -> Result<String, String>,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("Could not create {}: {err}", dest_dir.display()))?;
+    let dest = ytdlp_dest_path(dest_dir);
+    let tmp = ytdlp_tmp_path(dest_dir);
+    // A leftover temp file from an interrupted install is never trustworthy.
+    let _ = fs::remove_file(&tmp);
+
+    let outcome = (|| -> Result<PathBuf, String> {
+        download_to_file(agent, url, &tmp)?;
+        verify(&tmp).map_err(|err| format!("The downloaded yt-dlp did not work: {err}"))?;
+        match fs::rename(&tmp, &dest) {
+            Ok(()) => Ok(dest.clone()),
+            Err(rename_err) => {
+                // The destination may be held open by a running yt-dlp. Try moving the
+                // old binary aside so the replacement is still atomic, and restore it
+                // if that fails too.
+                let old = dest_dir.join(format!("{}.old", ytdlp_exe_name()));
+                let _ = fs::remove_file(&old);
+                if dest.exists() && fs::rename(&dest, &old).is_ok() {
+                    match fs::rename(&tmp, &dest) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&old);
+                            return Ok(dest.clone());
+                        }
+                        Err(_) => {
+                            let _ = fs::rename(&old, &dest);
+                        }
+                    }
+                }
+                Err(format!(
+                    "Could not install {}: {}",
+                    dest.display(),
+                    short_display(rename_err)
+                ))
+            }
+        }
+    })();
+
+    if outcome.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    outcome
 }
 
 /// Strips ANSI escape sequences (CSI and OSC) from yt-dlp's coloured output.
@@ -655,5 +875,254 @@ mod tests {
     fn unplayable_input_is_an_error() {
         assert!(parse_info(&json!({ "title": "nothing here" }), "https://x").is_err());
         assert!(parse_info(&json!({ "_type": "url" }), "https://x").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // yt-dlp auto-install (local mock HTTP server; no GitHub access)
+    // -----------------------------------------------------------------------
+
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MockServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        log: Arc<Mutex<Vec<String>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(status: u16, body: Vec<u8>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().expect("local addr");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let stop = Arc::new(AtomicBool::new(false));
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let thread_stop = Arc::clone(&stop);
+            let thread_log = Arc::clone(&log);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let body = body.clone();
+                            let log = Arc::clone(&thread_log);
+                            std::thread::spawn(move || {
+                                let _ = answer(stream, status, body, log);
+                            });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            MockServer {
+                addr,
+                stop,
+                log,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{}", self.addr, path)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.log
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn answer(
+        mut stream: TcpStream,
+        status: u16,
+        body: Vec<u8>,
+        log: Arc<Mutex<Vec<String>>>,
+    ) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+            if buf.len() > 32 * 1024 {
+                return Ok(());
+            }
+        }
+        let head = String::from_utf8_lossy(&buf);
+        let request_line = head.lines().next().unwrap_or("").to_string();
+        if let Ok(mut guard) = log.lock() {
+            guard.push(request_line);
+        }
+        let reason = match status {
+            200 => "OK",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "Error",
+        };
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&body)?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    fn stub_payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn install_downloads_verifies_and_replaces_the_exe() {
+        let dir = crate::source::testutil::TempDir::new("ytdlp-install-ok");
+        let payload = stub_payload(70_000);
+        let server = MockServer::start(200, payload.clone());
+        let dest = ytdlp_dest_path(dir.path());
+        let tmp = ytdlp_tmp_path(dir.path());
+        // Pretend an older install was already present; it must be replaced.
+        fs::write(&dest, b"old version").unwrap();
+        fs::write(&tmp, b"stale temp").unwrap();
+
+        let agent = download_agent(false);
+        let verify = |path: &Path| -> Result<String, String> {
+            let bytes = fs::read(path).map_err(|err| err.to_string())?;
+            if bytes == payload {
+                Ok("2026.01.01".into())
+            } else {
+                Err("unexpected bytes".into())
+            }
+        };
+        let installed = install_ytdlp_with(
+            &agent,
+            &server.url("/release/yt-dlp.exe"),
+            dir.path(),
+            &verify,
+        )
+        .expect("install succeeds");
+
+        assert_eq!(installed, dest);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(!tmp.exists(), "temp file must be gone after install");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("GET /release/yt-dlp.exe HTTP/1.1"),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn install_reports_http_status_and_cleans_up() {
+        let dir = crate::source::testutil::TempDir::new("ytdlp-install-404");
+        let server = MockServer::start(404, b"not found".to_vec());
+        let agent = download_agent(false);
+        let verify = |_: &Path| -> Result<String, String> {
+            panic!("verification must not run when the download fails")
+        };
+        let err = install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
+            .expect_err("HTTP 404 must fail");
+        assert!(err.contains("404"), "{err}");
+        assert!(err.contains("HTTP"), "{err}");
+        assert!(!ytdlp_dest_path(dir.path()).exists());
+        assert!(!ytdlp_tmp_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn install_rejects_an_empty_download() {
+        let dir = crate::source::testutil::TempDir::new("ytdlp-install-empty");
+        let server = MockServer::start(200, Vec::new());
+        let agent = download_agent(false);
+        let verify =
+            |_: &Path| -> Result<String, String> { panic!("verification must not run on empty") };
+        let err = install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
+            .expect_err("empty body must fail");
+        assert!(err.contains("empty"), "{err}");
+        assert!(!ytdlp_dest_path(dir.path()).exists());
+        assert!(!ytdlp_tmp_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn failed_verification_leaves_no_temp_or_destination() {
+        let dir = crate::source::testutil::TempDir::new("ytdlp-install-verify");
+        let server = MockServer::start(200, stub_payload(1_000));
+        let agent = download_agent(false);
+        let verify =
+            |_: &Path| -> Result<String, String> { Err("yt-dlp --version failed: boom".into()) };
+        let err = install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
+            .expect_err("failed verification must fail the install");
+        assert!(err.contains("boom"), "{err}");
+        assert!(!ytdlp_dest_path(dir.path()).exists());
+        assert!(!ytdlp_tmp_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn version_check_reports_readable_errors() {
+        let missing =
+            ytdlp_version(Path::new(r"Z:\nope\yt-dlp-missing.exe")).expect_err("missing binary");
+        assert!(missing.contains("yt-dlp"), "{missing}");
+
+        let dir = crate::source::testutil::TempDir::new("ytdlp-verify");
+        let fake = dir
+            .path()
+            .join(if cfg!(windows) { "fake.exe" } else { "fake" });
+        fs::write(&fake, b"this is not an executable").unwrap();
+        let err = verify_ytdlp_exe(&fake).expect_err("a text file is not yt-dlp");
+        assert!(err.contains("yt-dlp"), "{err}");
+    }
+
+    #[test]
+    fn install_paths_live_in_the_target_directory() {
+        let dir = Path::new(r"C:\stub\yt-dlp-dir");
+        let dest = ytdlp_dest_path(dir);
+        let tmp = ytdlp_tmp_path(dir);
+        assert_eq!(dest.parent(), Some(dir));
+        assert_eq!(tmp.parent(), Some(dir));
+        assert_eq!(
+            dest.file_name().unwrap().to_string_lossy(),
+            ytdlp_exe_name()
+        );
+        assert_eq!(
+            tmp.file_name().unwrap().to_string_lossy(),
+            format!("{}.tmp", ytdlp_exe_name())
+        );
+        if cfg!(windows) {
+            assert_eq!(ytdlp_exe_name(), "yt-dlp.exe");
+        } else {
+            assert_eq!(ytdlp_exe_name(), "yt-dlp");
+        }
+    }
+
+    #[test]
+    #[ignore = "live network: downloads the real yt-dlp release from GitHub"]
+    fn live_install_ytdlp() {
+        let dir = crate::source::testutil::TempDir::new("ytdlp-live-install");
+        let path = install_ytdlp(dir.path()).expect("download and install yt-dlp");
+        let version = ytdlp_version(&path).expect("run installed yt-dlp --version");
+        println!("installed yt-dlp {version} at {}", path.display());
+        assert!(!version.is_empty());
+        assert!(path.is_file());
     }
 }

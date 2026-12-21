@@ -1,18 +1,24 @@
-//! SoundDeck palettes and how they are applied to the Rune UI.
+//! Design tokens, built-in palettes and how they are applied to the Rune UI.
 //!
-//! # How themes are applied
+//! # Design tokens
 //!
-//! The five SoundDeck palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) live in
-//! `Pal` below with the exact hex tokens from SoundDeck's `config/themes/*.json` (`bg`,
-//! `panel`, `panel_deep`, `card`, `card_hover`, `field`, `border`, `border_soft`, `text`,
-//! `muted`, `faint`, `accent`, `accent_soft`, `purple`, `amber`, `red`).
+//! [`Space`], [`Radius`] and [`Heights`] are the single source of truth for spacing, corner
+//! radii and control heights. Every UI spacing/padding/gap/radius/control height should use
+//! them instead of raw numbers.
+//!
+//! # Palettes and how they are applied
+//!
+//! The five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) live in
+//! `Pal` below with the exact hex tokens (`bg`, `panel`, `panel_deep`, `card`, `card_hover`,
+//! `field`, `border`, `border_soft`, `text`, `muted`, `faint`, `accent`, `accent_soft`, `purple`,
+//! `amber`, `red`).
 //!
 //! Two layers consume the palette:
 //! 1. **Rune-kit components** (`Button`, `TextInput`, `Switch`, `Slider`, `Select`, `Dialog`,
 //!    ...) read a `rune_kit::Kit`. `make_kit` starts from `Kit::from_palette(PaletteSeed { bg,
 //!    fg: text, accent })` so radii/typography/elevation stay sane, then overwrites the
-//!    semantic palette tokens (`Kit::c`) with the SoundDeck colours (panel/card/border/text/
-//!    accent/status colours, hover/press overlays) and uses SoundDeck-like small radii.
+//!    semantic palette tokens (`Kit::c`) with the palette colours (panel/card/border/text/
+//!    accent/status colours, hover/press overlays) and uses small radii.
 //! 2. **Custom chrome** (shell, panel bodies, rows, transport/status bars, settings cards) is
 //!    painted directly with `Pal` colours via `El::fill` / `El::border` / `El::color`.
 //!
@@ -22,9 +28,46 @@
 //! screen can be rendered in all five themes without a live core.
 
 use rune::{color::hex, Color};
-use rune_kit::{Kit, PaletteSeed, Radius, StateColors};
+use rune_kit::{Kit, PaletteSeed, Radius as KitRadius, StateColors};
 
-/// SoundDeck palette tokens for one theme (see the module docs for how they are applied).
+/// Spacing scale (padding, gaps, margins) in points. Single source of truth for all UI spacing.
+pub struct Space;
+impl Space {
+    pub const XXS: f32 = 2.0;
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 6.0;
+    pub const MD: f32 = 8.0;
+    pub const LG: f32 = 12.0;
+    pub const XL: f32 = 16.0;
+    pub const XXL: f32 = 24.0;
+}
+
+/// Corner radius scale in points. `PILL` makes fully rounded capsules.
+pub struct Radius;
+impl Radius {
+    pub const SM: f32 = 4.0;
+    pub const MD: f32 = 6.0;
+    pub const LG: f32 = 8.0;
+    pub const XL: f32 = 10.0;
+    pub const PILL: f32 = 999.0;
+}
+
+/// Fixed control and bar heights (also the dock pane minimum width) in points.
+pub struct Heights;
+impl Heights {
+    pub const TOP_BAR: f32 = 40.0;
+    pub const PANEL_HEADER: f32 = 34.0;
+    pub const ROW: f32 = 34.0;
+    pub const BUTTON_SM: f32 = 26.0;
+    pub const BUTTON_MD: f32 = 30.0;
+    pub const TRANSPORT: f32 = 78.0;
+    pub const STATUS: f32 = 28.0;
+    pub const COVER_LIST: f32 = 28.0;
+    pub const COVER_GRID: f32 = 104.0;
+    pub const MIN_PANE: f32 = 220.0;
+}
+
+/// Palette tokens for one built-in theme (see the module docs for how they are applied).
 #[derive(Clone, Copy, Debug)]
 pub struct Pal {
     pub light: bool,
@@ -169,8 +212,8 @@ impl Pal {
     }
 }
 
-/// Builds the `rune_kit::Kit` for `p`: semantic palette tokens from the SoundDeck JSON values,
-/// neutral radii/typography/elevation from `Kit::from_palette`.
+/// Builds the `rune_kit::Kit` for `p`: semantic palette tokens from `Pal` values, neutral
+/// radii/typography/elevation from `Kit::from_palette`.
 pub fn make_kit(p: &Pal) -> Kit {
     let mut k = Kit::from_palette(PaletteSeed {
         bg: p.bg,
@@ -178,11 +221,11 @@ pub fn make_kit(p: &Pal) -> Kit {
         accent: p.accent,
     });
     k.dark = !p.light;
-    k.radius = Radius {
-        xs: 4.0,
+    k.radius = KitRadius {
+        xs: Radius::SM,
         sm: 5.0,
         md: 7.0,
-        lg: 10.0,
+        lg: Radius::XL,
         xl: 14.0,
     };
 

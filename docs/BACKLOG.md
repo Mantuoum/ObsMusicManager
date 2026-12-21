@@ -1,11 +1,16 @@
 # Backlog & ext specs
 
-Post-MVP features, the Streamer.bot integration spec, and the playbook every new feature
-follows. The behaviour contract for what exists today is [`../SPEC.md`](../SPEC.md); the
-current work list is the local (gitignored) `plan.md`.
+Post-MVP features, the Streamer.bot integration spec, the playbook every new feature
+follows, and the spec for F-24 (per-track + per-scene volume). The behaviour contract for
+what exists today is [`../SPEC.md`](../SPEC.md); the current work list is the local
+(gitignored) `plan.md`.
 
-Items F-11 (library groups) and F-16 (YouTube playlist expansion) were promoted into the
-MVP on 2026-12-21 and are specified in `SPEC.md`.
+Items F-11 (library groups), F-16 (YouTube playlist expansion) and F-02 (scene-switch
+crossfade transition) were promoted into the MVP on 2026-12-21/22 and are specified in
+`SPEC.md`. F-03 (global hotkeys + media keys) was **partially delivered** in the MVP:
+global `Ctrl+Alt+P` play/pause while hidden to tray and the media Play/Pause/Next/Previous
+keys work; user-configurable bindings stay backlog. F-09 was expanded into **F-24**
+(per-track + per-scene volume; spec in §4 below) and is not implemented yet.
 
 ---
 
@@ -17,28 +22,29 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | ID | Feature | Value | Size | Notes / dependencies |
 | --- | --- | --- | --- | --- |
 | F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | `AudioSink` impl over localhost pipe; C/C++ `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
-| F-02 | Crossfade / gapless chaining | Smoother scene switches and track changes | M | Pre-open next source, bounded read-ahead only; never buffers a full track |
-| F-03 | Global hotkeys + media keys | Next/prev/pause without focusing the window | S | Rune `App::shortcuts` / media-key handling; configurable in Settings |
+| F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) | — | See `SPEC.md` §3, §5, §8, §10. Gapless pre-open chaining between tracks is still not implemented; pick it up as a new item if wanted |
+| F-03 | **Global hotkeys + media keys** (partially in MVP) | Next/prev/pause without focusing the window | S | **In MVP:** global `Ctrl+Alt+P` play/pause while hidden to tray + media Play/Pause/Next/Previous keys. **Backlog:** user-configurable global bindings (next/prev/stop/seek and custom combos) in Settings, all via Rune `App::shortcuts`; the Keyboard shortcuts screen already lists the fixed set |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
 | F-05 | Playlist import/export (M3U/M3U8 + JSON) | Move setups between PCs, import existing libraries | S | Map paths to library tracks; unresolved entries reported |
 | F-06 | Duplicate detection / relink | Adding an existing file or moved files | S | Normalized path; relink dialog per track |
 | F-07 | Track metadata editing | Fix titles for files/URLs | S | Title/artist override stored in library |
 | F-08 | Manual "Play next" queue | Request a track once, then return to playlist flow | M | Per-scene queue ahead of the bag |
-| F-09 | Per-playlist volume + replay-gain style trim | Balance loudness between scenes/tracks | S | One gain multiplier per track and playlist, clamped |
+| F-09 | ~~Per-playlist volume + replay-gain style trim~~ | Superseded by F-24 | — | Originally one per-playlist trim; now expanded into **F-24** (per-track + per-scene volume layers on master); see §4. Replay-gain analysis stays future |
 | F-10 | Now-playing text file for OBS Text Source | Show current track on stream | S | Write `config/now_playing.txt` on change; toggle in Settings |
 | F-11 | ~~Library groups / collections~~ | Promoted into the MVP (settled 2026-12-21) | — | See `SPEC.md` §4 and §8 (library groups) |
 | F-12 | **Streamer.bot integration** | React to streams, drive music from Streamer.bot | M | Spec in §2 |
 | F-13 | Local control API (HTTP/WS) | Base for Streamer.bot, Stream Deck, scripts, widgets | S | Spec in §2; F-12 builds on it |
-| F-14 | Themes: import SoundDeck JSON themes, light variants | Familiar look, user themes | S | Map palette tokens to Rune `Kit`/theme |
+| F-14 | Themes: import palette JSON themes, light variants | User themes | S | Map palette tokens to Rune `Kit`/theme; the five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) are the reference format |
 | F-15 | OBS source self-check | Warn when cable or `Scene Music` source is missing/detached | S | Re-check on OBS connect and scene collection change |
 | F-16 | ~~YouTube playlist URLs expand on add~~ | Promoted into the MVP (settled 2026-12-21) | — | See `SPEC.md` §6 (YouTube playlists) |
 | F-17 | Network/buffer tuning | YouTube start latency vs stability | S | Buffer size + yt-dlp args in Settings |
 | F-18 | Usage log / diagnostics export | Support and bug reports | S | In-memory ring log → file on demand; no telemetry |
-| F-19 | Portable backup/restore bundle | One JSON with settings, library, playlists | S | Like SoundDeck bundle; audio files stay in place |
+| F-19 | Portable backup/restore bundle | One JSON with settings, library, playlists | S | Portable bundle; audio files stay in place |
 | F-20 | Streamer.bot / OBS event-driven playlist switching | e.g. "sub → hype playlist" | M | On top of F-12 rules |
 | F-21 | Accessibility pass | Keyboard-only, screen reader labels | M | Rune a11y roles/labels; verified with `--tree` |
 | F-22 | Auto-update check | Notify of new versions | S | Optional, off by default; no background network otherwise |
-| F-23 | Licenses & open-source notices | Credit every OSS component with its license | S | `THIRD_PARTY_NOTICES.md` generated from `Cargo.lock` + in-app list (Rune, Symphonia, yt-dlp, etc.); kept current each release |
+| F-23 | Licenses & open-source notices | Credit every OSS component with its license | S | In MVP: `THIRD_PARTY_NOTICES.md` generated from `Cargo.lock`; About tab reorganized into grouped cards (UI, Audio, Networking/data, External tools; review round 2); kept current each release |
+| F-24 | **Per-track + per-scene volume** (layered on master volume) | Balance loudness per track and per scene without touching Windows or OBS faders | M | Expands F-09. Effective gain = master × scene × track (each 0..=1, default 1, clamped); spec in §4 below |
 
 ---
 
@@ -179,3 +185,85 @@ only when all nine steps hold.
   - [ ] budgets measured and unchanged
   - [ ] docs updated
 ```
+
+---
+
+## 4. Feature spec — per-track + per-scene volume (F-24)
+
+**Status:** planned, NOT implemented. Expands F-09 (which was a single per-playlist trim).
+
+**Goal.** Give every library track its own attenuation and every scene playlist an overall
+attenuation, both layered on top of the existing master volume, so loudness can be balanced
+per scene and per track without touching Windows or OBS faders.
+
+**Value.** Streams sound even when one scene's playlist is much louder than another or one
+YouTube upload is hotter than the rest; quiet tracks stay audible next to loud ones.
+
+### 4.1 Layers
+
+Three independent multiplicative gains, each in `0..=1`, default `1` for scene and track:
+
+| Layer | Scope | Stored in | Default | Control |
+| --- | --- | --- | --- | --- |
+| Master | whole app | `settings.volume` (existing) | 0.8 | Transport bar + Settings → Audio (existing) |
+| Scene | one scene's playlist | playlist `volume` (new field) | 1.0 | Scene Playlist header slider |
+| Track | one library track, everywhere it appears | library track `volume` (new field) | 1.0 | Item slider in Library and Scene Playlist |
+
+- **Effective gain = master × scene × track.** Each factor is linear attenuation in
+  `0..=1` (no boost), clamped on load and on input; non-finite values are ignored.
+- The mixer keeps master as its existing `SetVolume`. The core sends the per-voice gain
+  `scene × track` to the mixer (new `AudioCommand`, or carried with `Play`/`Transition`);
+  the mixer multiplies it by master and ramps over one 5 ms chunk like volume, so changing
+  a slider while the track plays does not restart the voice or emit `TrackEnded`.
+- `0` is valid: the track keeps advancing silently (the timeline does not stop or skip).
+- Gains do NOT apply to silence and do NOT introduce any buffering: stream-only and the
+  §1.1 memory/CPU budgets are unchanged.
+
+### 4.2 Data changes
+
+- `library.json`: `Track.volume: f32` (`#[serde(default = "default_one")]`, clamp
+  `0.0..=1.0` in `normalize`).
+- `playlists.json`: `Playlist.volume: f32` (same default/clamp).
+- Schema bump for both files whose shape changes (current **v2 → v3**); v2 files load with
+  `volume = 1.0`. No new runtime state. `Snapshot` exposes each track's and playlist's
+  volume plus the active effective gain for display.
+
+### 4.3 Commands / events
+
+- `Command::SetTrackVolume { track_id, volume }` and
+  `Command::SetPlaylistVolume { playlist_id, volume }` (or one generic update-command
+  pattern used by the UI), applied through core so normalization/clamping lives in one
+  place.
+- Core updates state, recalculates the active voice gain if the playing track or active
+  scene is affected, publishes a snapshot, and saves (debounced).
+- Audio: per-voice gain command (`AudioCommand::SetVoiceGain(f32)`) or a `gain` field on
+  `Play`/`Transition`; mixer multiplies by master.
+
+### 4.4 UI
+
+- Library item (List row and Box card): per-track volume slider (compact inline slider or
+  popover), persisted.
+- Scene Playlist item: per-track slider for that track.
+- Scene Playlist header: per-scene slider (overall attenuation for the scene's playlist).
+- Existing master volume slider stays in the transport bar / Settings → Audio.
+- All controls use the `src/ui/theme.rs` spacing tokens; show percentage (0–100%) and a
+  reset-to-100% affordance; keyboard accessible.
+
+### 4.5 Failure / edge cases
+
+- Out-of-range or non-finite values clamp/ignore on load and on input.
+- Deleting a track or playlist drops its value; re-adding starts at 1.0.
+- Changing scene/track, shuffle/ordered picks, pause/resume, seek and device switches keep
+  the stored gains; each picked track uses its own value.
+- Scene-switch crossfade/`FadeOut` uses the outgoing and incoming voices' own gains.
+- No extra memory or growing per-track buffer.
+
+### 4.6 Done when
+
+- [ ] schema bump + v2 → v3 load test (missing fields default 1.0, out-of-range clamps)
+- [ ] pure core tests for effective gain (master × scene × track, clamping, zero, finite)
+- [ ] mixer test: per-voice gain applies on top of master, ramps without a click, never
+      emits `TrackEnded`
+- [ ] UI sliders in Library item, Scene Playlist item, Scene Playlist header + master;
+      headless snapshots for List and Box views
+- [ ] Settings/Help/README/SPEC updated; budgets measured and unchanged

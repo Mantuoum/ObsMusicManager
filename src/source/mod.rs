@@ -243,6 +243,8 @@ pub fn find_ytdlp(configured: &str) -> Option<PathBuf> {
     ytdlp::find_ytdlp(configured)
 }
 
+pub use ytdlp::install_ytdlp;
+
 /// Blocking: resolve a YouTube video or playlist URL with yt-dlp.
 pub fn resolve_youtube(url: &str, ytdlp: &str) -> Result<YoutubeInfo, String> {
     ytdlp::resolve_youtube(url, ytdlp)
