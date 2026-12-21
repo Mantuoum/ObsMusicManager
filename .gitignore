@@ -12,6 +12,11 @@ config/
 *.log
 crash.log
 
+# local planning docs (SoundDeck-style: never committed)
+context.md
+plan.md
+plan-*.md
+
 # OS / editor noise
 Thumbs.db
 desktop.ini

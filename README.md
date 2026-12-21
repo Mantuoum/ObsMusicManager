@@ -3,9 +3,8 @@
 A small Windows tray app that follows OBS Studio's active program scene over
 obs-websocket and plays the matching scene playlist into one OBS audio source.
 
-**Status:** planning only — no code yet. Milestones, the feature backlog, the
-Streamer.bot integration spec, the feature-add playbook and settled decisions live in
-[`plan.md`](plan.md).
+**Status:** MVP in active development. The behaviour contract is [`SPEC.md`](SPEC.md);
+post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
 ## Hard requirements
 
@@ -40,5 +39,10 @@ Streamer.bot integration spec, the feature-add playbook and settled decisions li
 
 | File | Contents |
 | --- | --- |
-| [`plan.md`](plan.md) | Milestones (M0–M5), feature backlog, Streamer.bot integration spec (F-12), the path for adding any feature, open decisions |
+| [`SPEC.md`](SPEC.md) | Behaviour contract: constraints, resource budgets, architecture, data model, playback rules, YouTube/OBS setup, UI requirements, settled decisions |
+| [`docs/BACKLOG.md`](docs/BACKLOG.md) | Post-MVP backlog (F-01…F-23 incl. native OBS plugin & Streamer.bot integration spec) and the feature-add playbook |
 | [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation |
+| [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
+
+`plan.md` (current work list) and `context.md` (session handoff) are local planning files
+and are gitignored, following the SoundDeck workflow.
