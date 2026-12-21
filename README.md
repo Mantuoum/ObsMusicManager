@@ -1,0 +1,39 @@
+# Obs Music Manager (working title)
+
+A small Windows tray app that follows OBS Studio's active program scene over
+obs-websocket and plays the matching scene playlist into one OBS audio source.
+
+**Status:** planning only — no code yet. Milestones, the feature backlog, the
+feature-add playbook and open decisions live in [`plan.md`](plan.md).
+
+## Hard requirements
+
+- **Scene-aware playback.** Switching the OBS program scene switches the playlist.
+  A scene with no playlist stops the music.
+- **One playlist per scene**, many-to-many between playlists and tracks (one track can
+  sit in several scene playlists).
+- **Library.** Every imported track lives here, including tracks that are in no
+  playlist. Local files are referenced by path, never copied. YouTube URLs are saved
+  as playable items and streamed.
+- **Stream-only playback.** Local files are decoded from disk as they play; YouTube
+  items are decoded from the network. No track is ever loaded into RAM whole and there
+  is no preload cache. Memory stays flat regardless of track length.
+- **Audio goes to exactly one OBS source.** Nothing else on the machine hears it
+  (Discord screen-share audio, recordings, etc.). The only way to hear it locally is
+  OBS's own audio monitoring for that source.
+- **Tiny footprint.** Rust, no webview, no Electron. Idle in the background, a handful
+  of MB of private working set.
+- **OBS-style workspace.** Panels are docks: rearranged by dragging, can fill the
+  workspace (fullscreen a panel), and a **Reset docks** action restores the default
+  layout.
+- **Look and feel** in the spirit of SoundDeck (same dark, compact style and the five
+  SoundDeck palettes: Graphite, Macchiato, Mocha, Frappe, Latte), built with
+  [Rune](https://github.com/anomalyco/rune).
+- **Menus.** Top-left: File → Settings, Help, Exit. Docks toolbar: Reset docks, Guide.
+
+## Docs
+
+| File | Contents |
+| --- | --- |
+| [`plan.md`](plan.md) | Milestones (M0–M5), feature backlog, Streamer.bot integration spec (F-12), the path for adding any feature, open decisions |
+| [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation |

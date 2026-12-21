@@ -1,0 +1,20 @@
+# build output
+/target/
+/dist/
+*.pdb
+
+# local runtime state: settings, library, playlists, themes and any credentials
+# (OBS password, Streamer.bot password, control-API token) live only here, never in git
+/config/
+config/
+
+# logs and crash dumps
+*.log
+crash.log
+
+# OS / editor noise
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/

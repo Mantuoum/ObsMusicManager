@@ -1,0 +1,82 @@
+# Sending audio to OBS — options and recommendation
+
+The question: how does audio decoded by our app reach **one OBS source** so that OBS
+mixes it (stream, recording, monitor) like any other source, while staying inaudible to
+the rest of Windows (including Discord's screen-share audio) until OBS monitoring is
+turned on?
+
+## What we know about the pieces
+
+- **obs-websocket 5.x** (built into OBS 28+; this PC has OBS 33.0.3) can switch scenes,
+  create/configure inputs, and fire `CurrentProgramSceneChanged` events. It has **no
+  API that carries audio**. Audio has to travel outside the WebSocket.
+- **OBS only mixes sources that are present in the active program scene.** A capture
+  source that exists in the scene collection but not in the current scene is silent.
+  So whatever source we use must be added to every scene (the app can automate this
+  over WebSocket with `CreateSceneItem`).
+- **Discord screen-share audio captures the Windows default playback device.**
+  Anything rendered to the default endpoint can be picked up by other apps. Playing
+  to some other endpoint (or not to an audio endpoint at all) is the only isolation
+  that works without depending on how each app captures audio.
+- **"I only hear it when I enable the monitor source in OBS"** is exactly OBS audio
+  monitoring: the source's monitor type is Off by default, so it is heard nowhere but
+  the stream/recording. Switching it to *Monitor and Output* in Advanced Audio
+  Properties is the one switch that lets the user hear it.
+- **OBS audio input kinds available today:** Audio Input Capture (WASAPI capture
+  endpoint, e.g. a virtual cable's output), Audio Output Capture (loopback of a render
+  endpoint), Application Audio Capture (BETA, WASAPI process loopback), Media Source
+  (file/URL/playlist), Browser Source (CEF, can be "controlled by OBS" as an audio
+  source).
+
+## The options
+
+| # | Path | How it works | Added latency | Extra install | Isolation from other apps | Works for YouTube | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **A** | **Virtual cable** (VB-Cable) | App renders WASAPI to `CABLE Input`; OBS has one **Audio Input Capture** source on `CABLE Output` | ~30–100 ms | VB-Cable driver (**already installed on this PC**) | Clean: default output stays untouched | Yes — the app streams and decodes everything | **MVP recommendation** |
+| **B** | **Custom OBS source plugin** over localhost | App decodes/mixes to 48 kHz stereo PCM and pushes it over a named pipe/TCP; a small OBS plugin exposes it as an `obs_source_info` audio source | ~15–40 ms | Plugin DLL installed into OBS (admin once; tied to OBS ABI) | Perfect: audio never touches an audio endpoint | Yes | Phase 2 upgrade, cable-free |
+| C | Application Audio Capture (BETA) on our process | OBS captures our process tree's audio via process loopback | ~50–150 ms | None | Not by itself: our app still has to render somewhere; if that is the default device, the user and Discord hear it. Needs a second output device, at which point A is simpler | Yes | Reject as the primary path |
+| D | OBS Browser Source with "Control audio via OBS" | App serves a tiny local web player; OBS's Chromium plays the audio; app drives it via a local socket | ~100–300 ms | None | Good (audio lives inside OBS) | Fragile (embed restrictions, ads, no login) | Reject: CEF costs 100s of MB inside OBS, known Chromium audio bugs, split playback logic |
+| E | OBS Media Source driven by WebSocket | OBS plays the local file itself; app only swaps `local_file` and restarts the source | 0.2–1 s gap per track | None | Good | No (OBS's ffmpeg cannot run yt-dlp) | Reject: gaps, no gapless shuffle, no YouTube |
+| F | OBS Media Source reading a continuous HTTP stream from the app | App decodes any source (file or YouTube), re-encodes it to one infinite stream (MP3/Opus), serves `http://127.0.0.1:PORT`; OBS Media Source plays the URL | ~0.5–2 s (media buffering) | None | Good | Yes, after re-encode | Possible no-install fallback; extra encoder, buffering and reconnection edge cases |
+| G | NDI / VLC / third-party bridge | Extra runtime and plugin | varies | Large | Good | varies | Reject: heavy |
+
+### Why A is the recommendation
+
+- **Zero new dependencies.** VB-Audio Virtual Cable is already installed on this
+  machine (`VB-Audio Virtual Cable` is in the device list).
+- **The app stays tiny.** WASAPI shared-mode output to one chosen device is the same
+  low-level code SoundDeck already runs (we can adapt its MIT-licensed `audio/wasapi.rs`
+  and `audio/engine.rs`, simplified to a single output and a single streamed voice).
+- **All playback logic stays in our app**, which is what shuffle/no-repeat, ordered
+  mode, pause, scene handoff and YouTube streaming need.
+- **OBS sees exactly one source** — e.g. `Scene Music` (Audio Input Capture →
+  `CABLE Output`). It gets its own fader, filter, monitor switch and track in OBS like
+  any other source. The app can create it and add it to every scene over WebSocket
+  ("Set up OBS" button), and force Monitor Off with `SetInputAudioMonitorType`.
+- **Nothing else hears it.** Other apps capture the default device; our audio only ever
+  goes to the cable's render endpoint. Discord screen shares stay clean.
+- Caveat: the cable is a driver install. For machines without it, the app says so
+  plainly and points at the download; that is also the argument for B later.
+
+### Phase 2: native OBS source (option B)
+
+Once the app works, a ~200-line OBS plugin (audio-only source, receives PCM over a
+localhost pipe) removes the cable entirely. It slots behind the same trait as the
+WASAPI sink (`AudioSink`), so the player, playlists and UI do not change. Not in the
+MVP because it adds a C/C++ component, an install step and an OBS-version coupling.
+
+### What to verify first (M0 spike)
+
+1. A test tone from a throwaway Rust binary rendered to `CABLE Input` shows up in OBS,
+   in a source created through WebSocket on `CABLE Output`, present in every scene.
+2. With Monitor Off, the tone is only in the OBS meter and stream/recording, not in
+   speakers and not in a Discord screen share. With Monitor and Output, it is audible.
+3. Switching scenes while the tone plays does not interrupt it (source is in every
+   scene); removing it from the active scene does.
+4. `CurrentProgramSceneChanged` arrives reliably on scene switches, including scene
+   collection switches.
+
+## Open decision
+
+Which transport to build the MVP on: **A** (recommended), **B** immediately, or
+**F**. The app will keep the sink behind an `AudioSink` trait either way.
