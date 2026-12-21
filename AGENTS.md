@@ -19,13 +19,36 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   (hundreds of crates) — do not kill it early or assume it hung.
 - Focused tests: `cargo test audio::`, `cargo test source::`, `cargo test obs::`,
   `cargo test core::`, `cargo test storage::`.
-- Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+  → expect **255 lib tests** (4 ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
+  (1 ignored = YouTube through the core) + doc tests. `mvp_flow` needs VB-Audio Virtual Cable.
+  Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
+  `cargo test --lib source:: -- --ignored --nocapture`.
 - PowerShell can report exit code 1 for cargo even on success (progress on stderr). Trust
   the output, or check with `cmd /c "cargo test > nul 2>&1 & echo %ERRORLEVEL%"`.
+- **Review build for the user:** `cargo build --release` (incremental ~3 min; first build
+  ~10 min) then `Copy-Item target\release\obs-music-manager.exe review\obs-music-manager.exe -Force`.
+  `review/` is gitignored and holds the **user's real config** (`review\config\`: settings,
+  library, playlists, dock layout). Never delete or overwrite `review\config\`; never launch
+  or kill the review exe while they are testing (single instance: a second launch just
+  focuses their window). The user's OBS can be running while the app is in use.
 - Manual tone check: `cargo run --example audio_tone` (2 s 440 Hz sine to the cable input;
   exits instead of falling back to speakers if no cable device exists).
 - Live cable capture check: `python "C:\My files\Open code projects\temp\cable_probe.py" 3`
   (ffmpeg dshow capture of "CABLE Output (VB-Audio Virtual Cable)", prints AUDIBLE/SILENT).
+- **Full-app live probe** (mock OBS + real app + cable + memory):
+  `python "C:\My files\Open code projects\temp\live_probe.py" target\release\obs-music-manager.exe [--cpu-first]`.
+  It binds a mock obs-websocket server on **127.0.0.1:4455** (port must be free — OBS must
+  not be listening on 4455), launches the app with a throwaway config, plays a 40 s 440 Hz
+  WAV through the real cable, checks A/B scene switch + close-to-tray, prints private
+  working set / CPU, then kills the app. **Never run it while the user is reviewing/test-
+  streaming** (it flashes a window and plays a test tone). If a run dies early, check
+  `Get-Process obs-music-manager` and stop leftovers (a live exe blocks `cargo build` with
+  "Access is denied").
+- **Default dock layout is V2 (Scenes first)** — `LayoutPreset::DEFAULT` in `src/ui/mod.rs`;
+  `OMM_UI_LAYOUT=v1..v4` overrides, a saved `config/dock_layout.json` wins, Reset docks
+  resets to the active preset. Changing the default also touches README layout table,
+  SPEC §8/§10 and `docs/layouts/compare.html` (previews `docs/layouts/v1..v4.png`).
 - UI is verified **headlessly** (debug builds include Rune's CLI):
   `target\debug\obs-music-manager.exe --snap target\ui-main.png --size 1280x800`,
   `--tree out.json`, `--list-scenes`. Never claim UI works without a snapshot; never leave
@@ -82,6 +105,12 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   transport bar, status bar, Settings tabs, Help guide. Five SoundDeck palette themes
   (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`; source colors in
   `C:\My files\Open code projects\active\SoundDeck\review\config\themes\*.json`).
+  `ui::run` keeps the window on Rune's **CPU painter** (`app.cpu_first(CpuFirst::Only)`)
+  unless `RUNE_CPU_FIRST` is set — that is the ~18 MB private working set vs ~54 MB on GPU;
+  don't remove it. Tray (Show/Hide, Play/Pause, Exit) + `keep_running` + close-to-tray when
+  `minimize_to_tray`, single instance (`dev.obsmm.obsmusicmanager`), start-minimized. Headless
+  `--scene demo*` scenes freeze on `Snapshot::demo()`; a normal run follows the live core.
+  `ui/` also reads/writes `config/dock_layout.json` (the one exception to UI-never-touches-files).
 
 ## Conventions
 
@@ -104,4 +133,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Licensing (F-23): when adding a dependency or external tool, list it with its license in
   `THIRD_PARTY_NOTICES.md` and the in-app About/Licenses view (Rune, rune-kit, Symphonia,
   windows, tungstenite, ureq, serde, crossbeam-channel, sha1/sha2/base64; external: yt-dlp,
-  VB-Audio Virtual Cable, OBS Studio).
+  VB-Audio Virtual Cable, OBS Studio). `THIRD_PARTY_NOTICES.md` is generated from
+  `cargo metadata` (`Cargo.lock`) — regenerate it when dependencies change.
+- Docs split (SoundDeck style): `SPEC.md` = tracked behaviour contract; `docs/BACKLOG.md` =
+  tracked post-MVP backlog (F-01..F-23) + Streamer.bot spec + playbook; `context.md` +
+  `plan.md` = local, gitignored handoff/work list (never commit them).
