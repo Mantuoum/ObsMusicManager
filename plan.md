@@ -1,13 +1,14 @@
 # plan.md — Obs Music Manager
 
 Working title **Obs Music Manager**; folder `active/ObsMusicManager/`.
-This file is the single source of truth for **what gets built next** (milestones), **what
-comes after** (feature backlog), and **how any new feature is added** (the feature path
-in §8). Update the checkboxes and the backlog as work lands.
+This file is the single source of truth for **what gets built next** (milestones, §7),
+**what comes after** (feature backlog, §8), the **Streamer.bot integration spec**
+(§9), **how any new feature is added** (the feature path, §10), **settled decisions**
+(§11) and **repo rules** (§12). Update the checkboxes and the backlog as work lands.
 
 - Audio transport options and the recommendation: [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md)
-- Decisions marked **[open]** in §10 are waiting on the user; everything else is the
-  current proposal.
+- All previously open questions are settled — see §11. The app name stays
+  `ObsMusicManager` until the user decides otherwise.
 
 ---
 
@@ -23,9 +24,10 @@ in §8). Update the checkboxes and the backlog as work lands.
   with Windows (off by default).
 - OBS link: obs-websocket 5.x (built into OBS 28+), default `127.0.0.1:4455`, follows
   the **program** scene (`CurrentProgramSceneChanged`), not studio-mode preview.
-- Audio transport: WASAPI to VB-Cable `CABLE Input` → one OBS Audio Input Capture
-  source `Scene Music` on `CABLE Output`, added to **every** scene by the app. Behind
-  an `AudioSink` trait so a native OBS source plugin can replace the cable later.
+- Audio transport (**settled 2026-12-21: cable now, plugin later**): WASAPI to VB-Cable
+  `CABLE Input` → one OBS Audio Input Capture source `Scene Music` on `CABLE Output`,
+  added to **every** scene by the app. The sink sits behind an `AudioSink` trait; the
+  native OBS source plugin (F-01) replaces the cable in Phase 2.
 
 ### Resource budgets (targets, measured before "done")
 
@@ -93,21 +95,29 @@ budget upward must say so in its plan entry.
 
 ```jsonc
 // library.json
-{ "version": 1, "tracks": [
-  { "id": 12, "kind": "local", "path": "D:/Music/song.mp3",
-    "title": "song", "duration_ms": 214000, "added": "..." },
-  { "id": 13, "kind": "youtube", "url": "https://www.youtube.com/watch?v=...",
-    "title": "Resolved title", "channel": "...", "duration_ms": 203000, "added": "..." }
-] }
+{ "version": 1,
+  "tracks": [
+    { "id": 12, "kind": "local", "path": "D:/Music/song.mp3",
+      "title": "song", "duration_ms": 214000, "group_id": 1, "added": "..." },
+    { "id": 13, "kind": "youtube", "url": "https://www.youtube.com/watch?v=...",
+      "title": "Resolved title", "channel": "...", "duration_ms": 203000,
+      "group_id": null, "added": "..." }
+  ],
+  "groups": [ { "id": 1, "name": "Lo-fi", "collapsed": false } ] }   // library-only folders
 
 // playlists.json
 { "version": 1, "playlists": [
   { "id": 3, "name": "Chill", "scene": "Just Chatting",   // one scene per playlist; null = unassigned
     "mode": "shuffle",                                      // "shuffle" | "ordered"
+    "on_enter": "fresh",                                    // "fresh" | "resume" | "restart" (see §5)
     "items": [12, 13, 7],                                   // display order; shuffle uses a separate bag
     "paused": false }
 ] }
 ```
+
+- **Library groups** (settled, in MVP): Discord-style folders for the library. A track
+  is in at most one group; ungrouped tracks show in "All music". Groups organize the
+  library only — they never add tracks to playlists and playlists ignore them.
 
 - A track id may appear in any number of playlists. Removing a track from the library
   removes it from playlists (confirm); files are never touched.
@@ -127,10 +137,17 @@ budget upward must say so in its plan entry.
 - **Ordered**: list order, looping to the first item at the end.
 - **Mode** is per playlist, toggleable live; toggling keeps the current track playing
   and rebuilds what comes next.
-- **Pause** is per playlist; see §10 for behaviour across scene switches.
-- **Scene switch**: fade out current stream → save old scene's runtime state → resolve
-  the new scene's playlist. None / empty / all unplayable → silence. Otherwise play
-  per the on-scene-switch rule.
+- **Pause** is per playlist and **persists** (settled): a paused playlist stays silent
+  when its scene becomes active again, until the user unpauses it.
+- **On scene enter** is a per-playlist option with three choices (settled; the global
+  default lives in Settings → Playback and defaults to **Fresh track**):
+  - `fresh` (default): start the next track (next in order / next from the shuffle
+    bag) from the beginning.
+  - `resume`: remember the track and position; continue where it left off.
+  - `restart`: start the playlist over from the top (ordered) or a fresh shuffle.
+- **Scene switch**: fade out current stream → save the old scene's runtime state →
+  resolve the new scene's playlist. None / empty / all unplayable / paused → silence.
+  Otherwise apply the playlist's on-enter option.
 - **Unplayable items** are skipped with a log line; a playlist with nothing playable is
   silent; limited retries with backoff (no tight loop).
 - **OBS disconnect**: keep playing; reconnect; resync the scene and apply a switch only
@@ -216,7 +233,9 @@ recorded here and becomes the default dock layout.
 - [ ] `library.rs`: tracks, add local files, dedupe by path/URL, remove
 - [ ] `playlists.rs`: playlists, scene binding, mode, items, reorder, many-to-many
 - [ ] `player.rs`: state machine (Stopped/Playing/Paused), shuffle bag + ordered,
-      end-of-track → next, skip unplayable, scene switch routing, manual commands
+      end-of-track → next, skip unplayable, manual commands
+- [ ] On-enter modes `fresh` / `resume` / `restart` per playlist (default `fresh`),
+      and paused playlists stay paused across scene switches
 - [ ] `audio/wasapi.rs` + `mixer.rs` + bounded ring (adapted from SoundDeck)
 - [ ] `source/stream.rs`: Symphonia file streaming → 48 kHz stereo f32 → bounded chunks
 - [ ] `obs/client.rs`: connect/auth/reconnect, scene list, scene-changed events,
@@ -236,14 +255,20 @@ recorded here and becomes the default dock layout.
 ### M3 — Library & playlist editing
 - [ ] Import files dialog + drag-and-drop files onto Library
 - [ ] Multi-select (Ctrl/Shift/drag-box) and drag selection onto playlists
+- [ ] Library groups (Discord-style folders): create/rename/delete, assign tracks via
+      drag or context menu, collapse/expand, ungrouped section; selection-based
+      "Group selected" action; groups stay out of playlists
 - [ ] Drag-reorder inside a playlist; remove items; add/remove playlists
 - [ ] Scene list panel with active highlight and live updates; assign playlist to scene
-- [ ] Pause per playlist; shuffle/ordered toggle live
+- [ ] Pause per playlist (persists across switches); on-enter option per playlist in the
+      playlist menu (fresh / resume / restart) + default in Settings; shuffle/ordered toggle live
 - [ ] Persistence: relaunch restores library, playlists, bindings, layout
 - [ ] Missing-file state and skip behaviour surfaced in UI
 
 ### M4 — YouTube, Settings, tray, Help
-- [ ] Add YouTube URL → yt-dlp metadata resolve → library item (worker, errors surfaced)
+- [ ] Add YouTube URL: a video URL becomes one track resolved with yt-dlp; a playlist
+      URL expands (`yt-dlp --flat-playlist`) into one library item per video at add
+      time, with progress, cancel and duplicate skipping (F-16, in MVP)
 - [ ] Stream YouTube audio via resolved URL + Range HTTP source
 - [ ] Settings: OBS, Audio, Playback, YouTube, Appearance, Window, About
 - [ ] "Set up OBS" helper: create/attach source, device check, monitor hint
@@ -266,7 +291,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 
 | ID | Feature | Value | Size | Notes / dependencies |
 | --- | --- | --- | --- | --- |
-| F-01 | **Native OBS audio source plugin** | Drops the virtual cable; perfect isolation; lowest latency | L | `AudioSink` impl over localhost pipe; C/C++ `obs_source_info`; OBS 33 ABI; install step |
+| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | `AudioSink` impl over localhost pipe; C/C++ `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
 | F-02 | Crossfade / gapless chaining | Smoother scene switches and track changes | M | Pre-open next source, bounded read-ahead only; never buffers a full track |
 | F-03 | Global hotkeys + media keys | Next/prev/pause without focusing the window | S | Rune `App::shortcuts` / media-key handling; configurable in Settings |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
@@ -276,12 +301,12 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | F-08 | Manual "Play next" queue | Request a track once, then return to playlist flow | M | Per-scene queue ahead of the bag |
 | F-09 | Per-playlist volume + replay-gain style trim | Balance loudness between scenes/tracks | S | One gain multiplier per track and playlist, clamped |
 | F-10 | Now-playing text file for OBS Text Source | Show current track on stream | S | Write `config/now_playing.txt` on change; toggle in Settings |
-| F-11 | Library groups / collections | Organize large libraries (collapsible groups) | M | Only if multi-select is not enough (see open question 4) |
+| F-11 | ~~Library groups / collections~~ | Promoted into the MVP (settled 2026-12-21) | — | See M3 and §4 data model |
 | F-12 | **Streamer.bot integration** | React to streams, drive music from Streamer.bot | M | Spec in §9 |
 | F-13 | Local control API (HTTP/WS) | Base for Streamer.bot, Stream Deck, scripts, widgets | S | Spec in §9; F-12 builds on it |
 | F-14 | Themes: import SoundDeck JSON themes, light variants | Familiar look, user themes | S | Map palette tokens to Rune `Kit`/theme |
 | F-15 | OBS source self-check | Warn when cable or `Scene Music` source is missing/detached | S | Re-check on OBS connect and scene collection change |
-| F-16 | YouTube playlist URLs expand on add | Bulk-add from a playlist | S | yt-dlp `--flat-playlist`; depends on open question 5 |
+| F-16 | ~~YouTube playlist URLs expand on add~~ | Promoted into the MVP (settled 2026-12-21) | — | yt-dlp `--flat-playlist`; see M4 |
 | F-17 | Network/buffer tuning | YouTube start latency vs stability | S | Buffer size + yt-dlp args in Settings |
 | F-18 | Usage log / diagnostics export | Support and bug reports | S | In-memory ring log → file on demand; no telemetry |
 | F-19 | Portable backup/restore bundle | One JSON with settings, library, playlists | S | Like SoundDeck bundle; audio files stay in place |
@@ -431,6 +456,22 @@ only when all nine steps hold.
 
 ---
 
+## 11. Decisions log
+
+Settled with the user on 2026-12-21:
+
+| Question | Decision |
+| --- | --- |
+| Audio transport | **VB-Cable for the MVP; native OBS source plugin later** (F-01) behind the `AudioSink` trait |
+| Returning to a scene | **Per-playlist `on_enter` option with all three choices** (`fresh`, `resume`, `restart`); global default = **fresh track** (changeable in Settings → Playback) |
+| Paused playlist on scene return | **Stays paused until the user unpauses it** |
+| "Group select like Discord" | **Multi-select + library groups** (Discord-style folders) — both in the MVP |
+| YouTube URLs | **Single videos + playlist URLs** (playlists expand into one track per video at add time) |
+| UI layout | Sketch is a starting point only; **3–4 variations shown right after the M0 spike**, user picks the MVP layout |
+| Name | Decided later — keep **ObsMusicManager** as the working name |
+
+---
+
 ## 12. Repository & public-repo hygiene
 
 - Remote: `https://github.com/Mantuoum/ObsMusicManager` (public, `origin` on `master`).
@@ -450,16 +491,3 @@ only when all nine steps hold.
     minimum a grep for `password|token|secret|Bearer|gho_|ghp_` in the staged diff).
   - If a secret ever is committed by accident: treat it as leaked, rotate it, and do
     not just delete the next commit.
-
----
-
-## 11. Open decisions
-
-1. Audio transport for the MVP: **A** virtual cable (recommended), **B** custom OBS
-   plugin first, or **F** localhost HTTP stream.
-2. Returning to a scene: resume where it left off, start a fresh pick, or restart.
-3. Paused scene playlists: stay paused when the scene comes back, or auto-resume.
-4. "Group select tracks like servers in Discord": multi-select only, or also
-   collapsible groups/collections in the library (F-11).
-5. YouTube URL types: single videos only, or also playlist URLs expanded on add (F-16).
-6. Final app / folder name.

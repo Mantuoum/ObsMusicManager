@@ -76,7 +76,9 @@ MVP because it adds a C/C++ component, an install step and an OBS-version coupli
 4. `CurrentProgramSceneChanged` arrives reliably on scene switches, including scene
    collection switches.
 
-## Open decision
+## Decision (2026-12-21)
 
-Which transport to build the MVP on: **A** (recommended), **B** immediately, or
-**F**. The app will keep the sink behind an `AudioSink` trait either way.
+**Cable now, native plugin later.** The MVP uses **A** (VB-Cable → OBS Audio Input
+Capture), with the sink behind an `AudioSink` trait. Once the MVP is done, **B** (the
+native OBS audio source plugin, backlog item F-01) replaces the cable with no changes
+to playlists, player or UI.

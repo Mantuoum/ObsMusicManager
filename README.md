@@ -4,7 +4,8 @@ A small Windows tray app that follows OBS Studio's active program scene over
 obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 **Status:** planning only — no code yet. Milestones, the feature backlog, the
-feature-add playbook and open decisions live in [`plan.md`](plan.md).
+Streamer.bot integration spec, the feature-add playbook and settled decisions live in
+[`plan.md`](plan.md).
 
 ## Hard requirements
 
@@ -14,7 +15,11 @@ feature-add playbook and open decisions live in [`plan.md`](plan.md).
   sit in several scene playlists).
 - **Library.** Every imported track lives here, including tracks that are in no
   playlist. Local files are referenced by path, never copied. YouTube URLs are saved
-  as playable items and streamed.
+  as playable items and streamed; playlist URLs expand into one item per video when
+  added. Tracks can be organized into Discord-style collapsible groups (library only).
+- **Per-playlist options.** Shuffle or ordered playback (with no immediate repeat),
+  Pause (stays paused until unpaused), and what happens when the scene becomes active
+  again: fresh track (default), resume where it left off, or restart the playlist.
 - **Stream-only playback.** Local files are decoded from disk as they play; YouTube
   items are decoded from the network. No track is ever loaded into RAM whole and there
   is no preload cache. Memory stays flat regardless of track length.
