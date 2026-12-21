@@ -44,14 +44,13 @@ The first build compiles Rune from git and takes a while (5–15+ minutes); late
 ### Layout variants
 
 The panels are a Rune dock workspace (drag panes to redock or split, maximize per pane,
-**Docks → Reset docks**). Four default-layout presets ship for picking the MVP default; select
-one with the `OMM_UI_LAYOUT` environment variable (falls back to the saved layout, and Reset
-docks resets to the selected preset):
+**Docks → Reset docks**). The default layout is **V2 — Scenes first**; any saved layout wins,
+and `OMM_UI_LAYOUT=v1|v2|v3|v4` picks a different default/reset preset:
 
 | Variant | Shape | Snapshot |
 | --- | --- | --- |
-| `v1` — Sketch (current default) | Library 28% · Scene Playlist 40% · Scenes 32% | [`docs/layouts/v1.png`](docs/layouts/v1.png) |
-| `v2` — Scenes first | Scenes 22% · Scene Playlist 46% · Library 32% | [`docs/layouts/v2.png`](docs/layouts/v2.png) |
+| `v1` — Sketch | Library 28% · Scene Playlist 40% · Scenes 32% | [`docs/layouts/v1.png`](docs/layouts/v1.png) |
+| `v2` — Scenes first (**default**) | Scenes 22% · Scene Playlist 46% · Library 32% | [`docs/layouts/v2.png`](docs/layouts/v2.png) |
 | `v3` — Playlist workbench | Library 36% · right 64% stacked: Scene Playlist above Scenes | [`docs/layouts/v3.png`](docs/layouts/v3.png) |
 | `v4` — Playlist focus | Scene Playlist 56% · right 44% stacked: Library above Scenes | [`docs/layouts/v4.png`](docs/layouts/v4.png) |
 

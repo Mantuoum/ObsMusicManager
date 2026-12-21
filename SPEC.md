@@ -187,8 +187,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - **Dock workspace** (rune-kit `Dock` + `DockLayout`): panels **Library**, **Scene
   Playlist**, **Scenes**; panes can be dragged to redock/split; each pane header has a
   maximize/restore button; layout persists to `config/dock_layout.json`; **Reset docks**
-  restores the default layout. The exact default layout is picked by the user from 3–4
-  rendered variations (sketch is a starting point, not binding).
+  restores the default layout. Default layout (picked 2026-12-21): **V2 — Scenes first**
+  (Scenes 22% · Scene Playlist 46% · Library 32%); v1 (sketch), v3 and v4 stay selectable
+  via `OMM_UI_LAYOUT=v1..v4`.
 - **Library panel**: search; Import files (native multi-file dialog / drop); Add URL
   (inline YouTube URL field); groups as collapsible sections with rename/delete + an
   Ungrouped section; "New group" from selection; multi-select (click, Ctrl+click,
@@ -233,7 +234,7 @@ See `docs/BACKLOG.md`: F-01 native OBS source plugin, F-12/F-13 Streamer.bot int
 | Paused playlist | Stays paused across scene switches until the user unpauses |
 | Group select | Multi-select **and** Discord-style library groups, both in MVP |
 | YouTube URLs | Single videos and playlist URLs (playlists expand at add time) |
-| UI layout | Sketch not binding; 3–4 variations rendered after the Rune spike, user picks |
+| UI layout | 4 variants offered (`OMM_UI_LAYOUT`); **V2 — Scenes first picked as default** (v1 = original sketch stays available) |
 | Name | `ObsMusicManager` working title (final name later) |
 | Repo | Public GitHub `Mantuoum/ObsMusicManager`, `master`; commit & push completed units; MVP done only when pushed |
 | Secrets | Never in the repo: credentials only in runtime `config/settings.json`; `.gitignore` covers `/config/`, `/target/`, `/dist/`, logs; `plan.md`/`context.md` are local-only |

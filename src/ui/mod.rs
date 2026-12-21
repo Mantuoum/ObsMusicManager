@@ -272,7 +272,7 @@ pub fn layout_path() -> std::path::PathBuf {
     crate::storage::config_dir().join("dock_layout.json")
 }
 
-/// Environment variable selecting the default dock layout preset (`v1`..`v4`, default `v1`).
+/// Environment variable selecting the default dock layout preset (`v1`..`v4`, default `v2`).
 pub const LAYOUT_ENV: &str = "OMM_UI_LAYOUT";
 
 /// Stable app id for the single-instance lock and tray (reverse-DNS style).
@@ -292,12 +292,15 @@ pub enum LayoutPreset {
 }
 
 impl LayoutPreset {
+    /// Preset used when `OMM_UI_LAYOUT` is unset or unknown (picked by the user 2026-12-21).
+    pub const DEFAULT: LayoutPreset = LayoutPreset::V2;
+
     pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "v2" => LayoutPreset::V2,
+            "v1" => LayoutPreset::V1,
             "v3" => LayoutPreset::V3,
             "v4" => LayoutPreset::V4,
-            _ => LayoutPreset::V1,
+            _ => LayoutPreset::DEFAULT,
         }
     }
 
@@ -320,12 +323,12 @@ impl LayoutPreset {
     }
 }
 
-/// The preset selected by `OMM_UI_LAYOUT` (unknown or unset = `v1`).
+/// The preset selected by `OMM_UI_LAYOUT` (selected by default: `v2`, Scenes first).
 pub fn active_layout_preset() -> LayoutPreset {
     LayoutPreset::parse(&std::env::var(LAYOUT_ENV).unwrap_or_default())
 }
 
-/// Default dock layout for a preset name (`"v1"`..`"v4"`, unknown = `v1`).
+/// Default dock layout for a preset name (`"v1"`..`"v4"`, unknown = the default `v2`).
 ///
 /// Every variant uses all three panels and the transport/status bars stay fixed below the dock
 /// workspace; only the split tree inside the workspace differs.
@@ -1713,9 +1716,11 @@ mod tests {
         let v3 = default_dock_for("v3");
         let v4 = default_dock_for("v4");
 
-        // Unknown/absent variants fall back to V1.
-        assert_eq!(default_dock_for("nope"), v1);
-        assert_eq!(default_dock_for(""), v1);
+        // Unknown/absent variants fall back to the default preset (V2, picked by the user).
+        assert_eq!(LayoutPreset::DEFAULT, LayoutPreset::V2);
+        assert_eq!(default_dock_for("nope"), v2);
+        assert_eq!(default_dock_for(""), v2);
+        assert_eq!(LayoutPreset::parse(" V1 "), LayoutPreset::V1);
         assert_eq!(LayoutPreset::parse(" V3 "), LayoutPreset::V3);
         assert_eq!(LayoutPreset::V1.id(), "v1");
 
