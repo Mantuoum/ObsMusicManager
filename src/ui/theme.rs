@@ -1,0 +1,272 @@
+//! SoundDeck palettes and how they are applied to the Rune UI.
+//!
+//! # How themes are applied
+//!
+//! The five SoundDeck palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) live in
+//! `Pal` below with the exact hex tokens from SoundDeck's `config/themes/*.json` (`bg`,
+//! `panel`, `panel_deep`, `card`, `card_hover`, `field`, `border`, `border_soft`, `text`,
+//! `muted`, `faint`, `accent`, `accent_soft`, `purple`, `amber`, `red`).
+//!
+//! Two layers consume the palette:
+//! 1. **Rune-kit components** (`Button`, `TextInput`, `Switch`, `Slider`, `Select`, `Dialog`,
+//!    ...) read a `rune_kit::Kit`. `make_kit` starts from `Kit::from_palette(PaletteSeed { bg,
+//!    fg: text, accent })` so radii/typography/elevation stay sane, then overwrites the
+//!    semantic palette tokens (`Kit::c`) with the SoundDeck colours (panel/card/border/text/
+//!    accent/status colours, hover/press overlays) and uses SoundDeck-like small radii.
+//! 2. **Custom chrome** (shell, panel bodies, rows, transport/status bars, settings cards) is
+//!    painted directly with `Pal` colours via `El::fill` / `El::border` / `El::color`.
+//!
+//! `AppState` caches `pal`, `kit` and `theme_name`; `poll` rebuilds them whenever
+//! `Snapshot::settings.theme` changes (or a theme click applies locally at once, see
+//! `pending_theme`). Headless `--scene theme-*` snapshots override the same fields so every
+//! screen can be rendered in all five themes without a live core.
+
+use rune::{color::hex, Color};
+use rune_kit::{Kit, PaletteSeed, Radius, StateColors};
+
+/// SoundDeck palette tokens for one theme (see the module docs for how they are applied).
+#[derive(Clone, Copy, Debug)]
+pub struct Pal {
+    pub light: bool,
+    pub bg: Color,
+    pub panel: Color,
+    pub panel_deep: Color,
+    pub card: Color,
+    pub card_hover: Color,
+    pub field: Color,
+    pub border: Color,
+    pub border_soft: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub purple: Color,
+    pub amber: Color,
+    pub red: Color,
+}
+
+/// `(id, display name)` of the five themes, in picker order. `graphite` is the default.
+pub const THEMES: [(&str, &str); 5] = [
+    ("graphite", "Graphite"),
+    ("macchiato", "Macchiato"),
+    ("mocha", "Mocha"),
+    ("frappe", "Frappe"),
+    ("latte", "Latte"),
+];
+
+fn hexc(s: &str) -> Color {
+    hex(s).unwrap_or(Color::WHITE)
+}
+
+macro_rules! pal {
+    ($light:expr, $bg:expr, $panel:expr, $panel_deep:expr, $card:expr, $card_hover:expr, $field:expr,
+     $border:expr, $border_soft:expr, $text:expr, $muted:expr, $faint:expr, $accent:expr,
+     $accent_soft:expr, $purple:expr, $amber:expr, $red:expr) => {
+        Pal {
+            light: $light,
+            bg: hexc($bg),
+            panel: hexc($panel),
+            panel_deep: hexc($panel_deep),
+            card: hexc($card),
+            card_hover: hexc($card_hover),
+            field: hexc($field),
+            border: hexc($border),
+            border_soft: hexc($border_soft),
+            text: hexc($text),
+            muted: hexc($muted),
+            faint: hexc($faint),
+            accent: hexc($accent),
+            accent_soft: hexc($accent_soft),
+            purple: hexc($purple),
+            amber: hexc($amber),
+            red: hexc($red),
+        }
+    };
+}
+
+/// Palette for `name`; unknown names fall back to `graphite`.
+pub fn palette(name: &str) -> Pal {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "macchiato" => pal!(
+            false, "#24273A", "#1E2030", "#181926", "#363A4F", "#494D64", "#181926", "#5B6078",
+            "#494D64", "#CAD3F5", "#A5ADCB", "#8087A2", "#0097FF", "#1C3D61", "#C6A0F6", "#F5A97F",
+            "#ED8796"
+        ),
+        "mocha" => pal!(
+            false, "#1E1E2E", "#181825", "#11111B", "#313244", "#45475A", "#11111B", "#585B70",
+            "#45475A", "#CDD6F4", "#A6ADC8", "#7F849C", "#0097FF", "#183657", "#CBA6F7", "#FAB387",
+            "#F38BA8"
+        ),
+        "frappe" => pal!(
+            false, "#303446", "#292C3C", "#232634", "#414559", "#51576D", "#232634", "#626880",
+            "#51576D", "#C6D0F5", "#A5ADCE", "#838BA7", "#0097FF", "#26476B", "#CA9EE6", "#EF9F76",
+            "#E78284"
+        ),
+        "latte" => pal!(
+            true, "#EFF1F5", "#E6E9EF", "#DCE0E8", "#CCD0DA", "#BCC0CC", "#E6E9EF", "#ACB0BE",
+            "#CCD0DA", "#4C4F69", "#6C6F85", "#8C8FA1", "#0097FF", "#C3E0F6", "#8839EF", "#DF8E1D",
+            "#D20F39"
+        ),
+        _ => pal!(
+            false, "#0E1013", "#15171B", "#111316", "#1B1E23", "#20242A", "#0C0E11", "#30343C",
+            "#252930", "#E8ECEF", "#8A919A", "#5C636C", "#0097FF", "#0A314E", "#8B78E6", "#D6A656",
+            "#DE6969"
+        ),
+    }
+}
+
+impl Pal {
+    /// Translucent hover overlay for rows and buttons.
+    pub fn hover(&self) -> Color {
+        self.text.alpha(if self.light { 0.055 } else { 0.07 })
+    }
+
+    /// Translucent press overlay.
+    pub fn press(&self) -> Color {
+        self.text.alpha(if self.light { 0.1 } else { 0.13 })
+    }
+
+    /// Selected-row fill (accent wash).
+    pub fn selected_fill(&self) -> Color {
+        self.accent.alpha(if self.light { 0.16 } else { 0.2 })
+    }
+
+    /// Accent ink that stays readable as text on `bg`/`panel` in both light and dark palettes.
+    pub fn accent_text(&self) -> Color {
+        if self.light {
+            hexc("#0063AE")
+        } else {
+            self.accent
+        }
+    }
+
+    /// Purple ink readable on the palette's surfaces.
+    pub fn purple_text(&self) -> Color {
+        if self.light {
+            hexc("#6B21C8")
+        } else {
+            self.purple
+        }
+    }
+
+    /// Amber ink readable on the palette's surfaces.
+    pub fn amber_text(&self) -> Color {
+        if self.light {
+            hexc("#955600")
+        } else {
+            self.amber
+        }
+    }
+
+    /// Danger ink readable on the palette's surfaces.
+    pub fn red_text(&self) -> Color {
+        if self.light {
+            hexc("#B00E2E")
+        } else {
+            self.red
+        }
+    }
+}
+
+/// Builds the `rune_kit::Kit` for `p`: semantic palette tokens from the SoundDeck JSON values,
+/// neutral radii/typography/elevation from `Kit::from_palette`.
+pub fn make_kit(p: &Pal) -> Kit {
+    let mut k = Kit::from_palette(PaletteSeed {
+        bg: p.bg,
+        fg: p.text,
+        accent: p.accent,
+    });
+    k.dark = !p.light;
+    k.radius = Radius {
+        xs: 4.0,
+        sm: 5.0,
+        md: 7.0,
+        lg: 10.0,
+        xl: 14.0,
+    };
+
+    let hover = p.hover();
+    let pressed = p.press();
+    let c = &mut k.c;
+    c.page = p.bg;
+    c.bg_base = p.bg;
+    c.bg_deep = p.panel_deep;
+    c.layer_01 = p.panel;
+    c.layer_02 = p.card;
+    c.layer_03 = p.card_hover;
+    c.layer_04 = p.border;
+    c.text_base = p.text;
+    c.text_muted = p.muted;
+    c.text_faint = p.faint;
+    c.text_accent = p.accent;
+    c.text_inverse = p.bg;
+    c.text_contrast = p.bg;
+    c.text_strong = p.text;
+    c.text_weak = p.muted;
+    c.icon_base = p.text;
+    c.icon_muted = p.muted;
+    c.icon_faint = p.faint;
+    c.icon_accent = p.accent;
+    c.icon_inverse = p.bg;
+    c.icon_contrast = p.bg;
+    c.icon_weaker = p.faint;
+    c.std_icon = p.muted;
+    c.std_icon_invert = p.bg;
+    c.std_icon_strong = p.text;
+    c.std_text = p.text;
+    c.bg_accent = p.accent;
+    c.bg_inverse = p.text;
+    c.bg_contrast = p.text;
+    c.bg_button_neutral = p.card;
+    c.submit_fg = p.bg;
+    c.submit_icon = p.bg;
+    c.submit_highlight = Color::WHITE.alpha(0.18);
+    c.submit_hover = p.bg.alpha(0.12);
+    c.border_base = p.border;
+    c.border_weak = p.border_soft;
+    c.border_strong = p.border;
+    c.border_muted = p.border_soft;
+    c.border_focus = p.accent;
+    c.border_hover = p.border;
+    c.border_active = p.accent;
+    c.border_disabled = p.border_soft;
+    c.std_border = p.border;
+    c.hover = hover;
+    c.pressed = pressed;
+    c.surface_base = p.panel;
+    c.surface_weak = p.panel_deep;
+    c.surface_hover = hover;
+    c.surface_raised = p.card;
+    c.surface_raised_base = p.card;
+    c.surface_raised_hover = p.card_hover;
+    c.surface_float = p.panel;
+    c.surface_disabled = p.panel;
+    c.knob = p.text;
+    c.knob_on = p.text;
+    c.danger = StateColors {
+        bg: p.red.alpha(0.16),
+        fg: p.red_text(),
+        border: p.red.alpha(0.55),
+        icon: p.red,
+    };
+    c.warning = StateColors {
+        bg: p.amber.alpha(0.16),
+        fg: p.amber_text(),
+        border: p.amber.alpha(0.55),
+        icon: p.amber,
+    };
+    c.success = StateColors {
+        bg: p.accent.alpha(0.16),
+        fg: p.accent_text(),
+        border: p.accent.alpha(0.55),
+        icon: p.accent,
+    };
+    c.info = StateColors {
+        bg: p.purple.alpha(0.16),
+        fg: p.purple_text(),
+        border: p.purple.alpha(0.55),
+        icon: p.purple,
+    };
+    k
+}

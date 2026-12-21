@@ -1,0 +1,509 @@
+//! Transport bar, status bar and the activity-log dialog.
+
+use rune::{col, el, icon, row, text, El};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
+    SegmentedControl, Slider, Spinner,
+};
+
+use super::theme::Pal;
+use super::widgets::{self, *};
+use super::{
+    active_playlist_id, playlist_by_id, playlist_for_scene, sync_drafts, AppState, Screen,
+    SettingsTab,
+};
+use crate::api::{Command, LogLine, PlayState, PlaybackMode};
+
+/// Full-width transport bar below the dock workspace.
+pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
+    let snap = s.snap();
+    let pb = &snap.playback;
+
+    let active_id = active_playlist_id(snap);
+    let active_pl = active_id.and_then(|id| playlist_by_id(snap, id));
+    let has_live = active_id.is_some();
+
+    let nothing = pb.title.is_empty() || pb.state == PlayState::Stopped;
+    let title = if nothing {
+        "Nothing playing".to_string()
+    } else {
+        pb.title.clone()
+    };
+
+    // The playlist actually producing audio right now (stopped playback has none, even if the
+    // live scene still resolves to a playlist).
+    let playing_pl = if nothing {
+        None
+    } else {
+        pb.playlist_id
+            .and_then(|id| playlist_by_id(snap, id))
+            .or_else(|| {
+                pb.scene
+                    .as_deref()
+                    .and_then(|sc| playlist_for_scene(snap, Some(sc)))
+            })
+    };
+    let mut subtitle_parts: Vec<String> = Vec::new();
+    if let Some(scene) = &pb.scene {
+        subtitle_parts.push(scene.clone());
+    }
+    if let Some(pl) = playing_pl {
+        subtitle_parts.push(pl.name.clone());
+    }
+    let subtitle = if subtitle_parts.is_empty() {
+        "No active scene playlist".to_string()
+    } else {
+        subtitle_parts.join(" \u{00b7} ")
+    };
+
+    let mut title_row = row()
+        .key("now-playing-title-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(title.clone())
+                .key("now-playing-title")
+                .font(k.ty.ui_medium)
+                .color(if nothing { p.muted } else { p.text })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .help(title),
+        );
+    if pb.state == PlayState::Paused && !nothing {
+        title_row = title_row.child(paused_pill(k, p));
+    }
+    if let Some(err) = &pb.last_error {
+        title_row = title_row.child(
+            row()
+                .key("transport-error")
+                .role("status")
+                .label(format!("Playback error: {err}"))
+                .shrink()
+                .gap(4.0)
+                .px(6.0)
+                .h(18.0)
+                .center()
+                .radius(5.0)
+                .fill(p.red.alpha(0.16))
+                .border(1.0, p.red.alpha(0.55))
+                .help(err.clone())
+                .child(icon(&widgets::WARNING, 11.0).color(p.red_text()))
+                .child(text("Error").font(k.ty.small_medium).color(p.red_text()))
+                .child(
+                    text(widgets::shorten(err, 28))
+                        .font(k.ty.small)
+                        .color(p.red_text())
+                        .truncate(),
+                ),
+        );
+    }
+
+    let now_playing = col()
+        .key("now-playing")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(title_row)
+        .child(
+            text(subtitle.clone())
+                .key("now-playing-sub")
+                .font(k.ty.small)
+                .color(p.muted)
+                .truncate()
+                .help(subtitle),
+        );
+
+    // Seek / progress column (idle when nothing is playing)
+    let duration = if nothing {
+        None
+    } else {
+        pb.duration_ms.filter(|d| *d > 0)
+    };
+    let pos_ms = if nothing {
+        0
+    } else {
+        s.scrubbing_ms.unwrap_or(pb.position_ms)
+    };
+    let seek_row: El = match duration {
+        Some(dur) => {
+            let pos_secs = (pos_ms.min(dur) as f32) / 1000.0;
+            let dur_secs = (dur as f32) / 1000.0;
+            let key = format!("seek-{}", pb.track_id.unwrap_or(0));
+            Slider::new(key, pos_secs)
+                .range(0.0..=dur_secs.max(0.1))
+                .knobless()
+                .label("Playback position")
+                .hide_label()
+                .fill()
+                .on_change(|s: &mut AppState, v, done| {
+                    let ms = (v.max(0.0) * 1000.0).round() as u64;
+                    s.scrubbing_ms = Some(ms);
+                    if done {
+                        s.send(Command::Seek { position_ms: ms });
+                    }
+                })
+                .build(k)
+        }
+        None => row()
+            .key("seek-inert")
+            .w_full()
+            .h(18.0)
+            .center_y()
+            .child(el().w_full().h(6.0).radius(3.0).fill(p.card_hover)),
+    };
+    let time_text = match duration {
+        Some(d) => format!("{} / {}", format_ms(pos_ms.min(d)), format_ms(d)),
+        None => format!("{} / --:--", format_ms(pos_ms)),
+    };
+    let seek_col = col()
+        .key("seek")
+        .grow(1.15)
+        .min_w(150.0)
+        .gap(0.0)
+        .justify_center()
+        .child(seek_row)
+        .child(
+            row()
+                .key("seek-times")
+                .w_full()
+                .justify_between()
+                .child(
+                    text(time_text.clone())
+                        .key("elapsed")
+                        .font(k.ty.small)
+                        .color(p.muted),
+                )
+                .child(text("Seek").font(k.ty.small).color(p.faint)),
+        );
+
+    // Mode toggle (per played playlist)
+    let mode = active_pl.map(|pl| pl.mode).unwrap_or(PlaybackMode::Shuffle);
+    let mode_idx = if mode == PlaybackMode::Ordered { 1 } else { 0 };
+    let mode_pick_id = active_id;
+    let mode_seg = SegmentedControl::new(&["Shuffle", "Ordered"], Some(mode_idx))
+        .label("Playlist mode")
+        .on_pick(move |s: &mut AppState, i, _| {
+            if let Some(id) = mode_pick_id {
+                let mode = if i == 1 {
+                    PlaybackMode::Ordered
+                } else {
+                    PlaybackMode::Shuffle
+                };
+                s.send(Command::SetPlaylistMode { id, mode });
+            }
+        })
+        .build(k)
+        .key("transport-mode");
+
+    let playing = pb.state == PlayState::Playing;
+    let (play_icon, play_label) = if playing {
+        (&widgets::PAUSE, "Pause")
+    } else {
+        (&widgets::PLAY, "Play")
+    };
+    let play_btn = IconButton::new(play_icon)
+        .label(play_label)
+        .help(format!("{play_label} (Space)"))
+        .variant(IconButtonVariant::Contrast)
+        .disabled(!has_live)
+        .on_press(|s: &mut AppState| s.send(Command::TogglePause))
+        .build(k)
+        .key("transport-play");
+
+    let buttons = row()
+        .key("transport-buttons")
+        .gap(2.0)
+        .center_y()
+        .child(
+            icon_btn_ghost(&widgets::PREV, "Previous track")
+                .disabled(!has_live)
+                .on_press(|s: &mut AppState| s.send(Command::Prev))
+                .build(k)
+                .key("transport-prev"),
+        )
+        .child(play_btn)
+        .child(
+            icon_btn_ghost(&widgets::STOP, "Stop")
+                .disabled(!has_live)
+                .on_press(|s: &mut AppState| s.send(Command::Stop))
+                .build(k)
+                .key("transport-stop"),
+        )
+        .child(
+            icon_btn_ghost(&widgets::NEXT, "Next track")
+                .disabled(!has_live)
+                .on_press(|s: &mut AppState| s.send(Command::Next))
+                .build(k)
+                .key("transport-next"),
+        );
+
+    // Volume
+    let vol = s
+        .volume_drag
+        .unwrap_or(snap.settings.volume)
+        .clamp(0.0, 1.0);
+    let vol_slider = Slider::new("volume", vol)
+        .range(0.0..=1.0)
+        .label("Volume")
+        .hide_label()
+        .width(96.0)
+        .on_change(|s: &mut AppState, v, done| {
+            let v = v.clamp(0.0, 1.0);
+            s.volume_drag = Some(v);
+            s.send(Command::SetVolume(v));
+            if done {
+                s.volume_drag = Some(v);
+            }
+        })
+        .build(k)
+        .key("volume-slider");
+    let volume = row()
+        .key("volume")
+        .gap(5.0)
+        .center_y()
+        .child(icon(&widgets::VOLUME, 14.0).color(p.muted))
+        .child(vol_slider)
+        .child(
+            text(format!("{:.0}%", vol * 100.0))
+                .key("volume-label")
+                .font(k.ty.small)
+                .color(p.muted)
+                .w(34.0),
+        );
+
+    row()
+        .key("transport-bar")
+        .w_full()
+        .h(70.0)
+        .px(12.0)
+        .gap(14.0)
+        .center_y()
+        .fill(p.panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(now_playing)
+        .child(seek_col)
+        .child(
+            row()
+                .key("transport-controls")
+                .shrink()
+                .gap(8.0)
+                .center_y()
+                .child(mode_seg)
+                .child(buttons)
+                .child(volume),
+        )
+}
+
+/// Thin status bar at the bottom of the main screen.
+pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
+    let snap = s.snap();
+    let obs = &snap.obs;
+    let audio = &snap.audio;
+
+    let mut bar = row()
+        .key("status-bar")
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .gap(12.0)
+        .center_y()
+        .fill(p.panel_deep)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft);
+
+    // OBS connection
+    let obs_text = if obs.connected {
+        if obs.version.is_empty() {
+            "OBS connected".to_string()
+        } else {
+            format!("OBS connected {}", obs.version)
+        }
+    } else {
+        "OBS offline".to_string()
+    };
+    let mut obs_row = row()
+        .key("status-obs")
+        .gap(5.0)
+        .center_y()
+        .child(dot(if obs.connected { p.accent } else { p.red }, 8.0))
+        .child(
+            text(obs_text.clone())
+                .font(k.ty.small)
+                .color(if obs.connected { p.muted } else { p.red_text() })
+                .nowrap(),
+        );
+    if let Some(err) = &obs.error {
+        obs_row = obs_row.help(err.clone());
+    }
+    bar = bar.child(obs_row);
+
+    // Current scene
+    let scene_text = match (&obs.current_scene, obs.connected) {
+        (Some(scene), true) => format!("Scene: {scene}"),
+        _ => "No scene".to_string(),
+    };
+    bar = bar.child(
+        text(scene_text.clone())
+            .key("status-scene")
+            .font(k.ty.small)
+            .color(p.muted)
+            .nowrap(),
+    );
+
+    // Output device
+    let dev_text = if audio.device_name.is_empty() {
+        "Audio: default".to_string()
+    } else {
+        format!("Audio: {}", audio.device_name)
+    };
+    bar = bar.child(
+        row()
+            .key("status-audio")
+            .gap(5.0)
+            .center_y()
+            .child(dot(if audio.device_ok { p.accent } else { p.amber }, 6.0))
+            .child(
+                text(dev_text.clone())
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .nowrap()
+                    .help(dev_text),
+            ),
+    );
+
+    if let Some(msg) = &audio.message {
+        bar = bar.child(
+            text(msg.clone())
+                .key("status-audio-message")
+                .font(k.ty.small)
+                .color(p.amber_text())
+                .truncate()
+                .help(msg.clone()),
+        );
+    }
+
+    for job in &snap.jobs {
+        bar = bar.child(
+            row()
+                .key(format!("job-{}", job.id))
+                .gap(5.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).color(p.accent).build(k))
+                .child(
+                    text(job.label.clone())
+                        .font(k.ty.small)
+                        .color(p.muted)
+                        .truncate(),
+                ),
+        );
+    }
+
+    let last_log = snap
+        .logs
+        .last()
+        .map(|l| format!("{}: {}", l.level, l.text))
+        .unwrap_or_else(|| "No activity yet".to_string());
+    bar = bar.child(
+        el().key("status-log-wrap").grow(1.0).min_w(0.0).child(
+            text(last_log.clone())
+                .key("status-log")
+                .font(k.ty.small)
+                .color(p.faint)
+                .truncate()
+                .help(last_log),
+        ),
+    );
+
+    bar = bar
+        .child(
+            Button::new("Log")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Show the activity log")
+                .on_press(|s: &mut AppState| s.log_open = true)
+                .build(k)
+                .key("open-log"),
+        )
+        .child(
+            Button::new("Settings")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .icon(&widgets::GEAR)
+                .on_press(|s: &mut AppState| {
+                    s.open_menu = None;
+                    s.open_select = None;
+                    s.screen = Screen::Settings;
+                    s.settings_tab = SettingsTab::Obs;
+                    sync_drafts(s);
+                })
+                .build(k)
+                .key("open-settings"),
+        );
+    bar
+}
+
+/// Modal overlay listing the most recent log lines from the snapshot.
+pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
+    let snap = s.snap();
+    let start = snap.logs.len().saturating_sub(200);
+    let lines: Vec<&LogLine> = snap.logs[start..].iter().collect();
+    let mut list = col().key("log-lines").w_full().gap(3.0);
+    if lines.is_empty() {
+        list = list.child(text("No log lines yet.").font(k.ty.small).color(p.muted));
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let level = line.level.to_ascii_lowercase();
+        let ink = match level.as_str() {
+            "error" | "err" => p.red_text(),
+            "warn" | "warning" => p.amber_text(),
+            "info" => p.text,
+            _ => p.muted,
+        };
+        list = list.child(
+            row()
+                .key(format!("log-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    text(line.level.to_ascii_uppercase())
+                        .key("lvl")
+                        .font(k.ty.mono)
+                        .color(p.faint)
+                        .w(46.0)
+                        .nowrap(),
+                )
+                .child(
+                    text(line.text.clone())
+                        .key("msg")
+                        .font(k.ty.mono)
+                        .color(ink)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    let footer = row().w_full().padding(12.0).justify_end().child(
+        Button::new("Close")
+            .variant(ButtonVariant::Neutral)
+            .on_press(|s: &mut AppState| s.log_open = false)
+            .build(k),
+    );
+    Dialog::new("log-dialog", "Activity log")
+        .description(format!(
+            "Last {} log lines (newest at the bottom)",
+            lines.len()
+        ))
+        .width(760.0)
+        .height(480.0)
+        .body_scrollable(true)
+        .open(true)
+        .on_close(|s: &mut AppState| s.log_open = false)
+        .footer(footer)
+        .child(list)
+        .build(k, layer);
+}

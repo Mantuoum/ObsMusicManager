@@ -1,0 +1,1420 @@
+//! Tests for the OBS worker.
+//!
+//! - Pure protocol checks (auth vector, Identify/Request building, parsing).
+//! - End-to-end runs of the real worker thread against a scripted mock
+//!   obs-websocket server built on `std::net::TcpListener` + `tungstenite::accept`.
+//!   No OBS is needed.
+
+use std::collections::HashMap;
+use std::net::{Shutdown as TcpShutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use serde_json::{json, Value};
+use tungstenite::protocol::frame::coding::CloseCode;
+use tungstenite::protocol::CloseFrame;
+use tungstenite::{Message, WebSocket};
+
+use super::protocol::{
+    self, build_identify, build_request, compute_auth, parse_input_list, parse_message,
+    parse_scene_item_sources, parse_scene_names, Incoming,
+};
+use super::{spawn, ObsCommand, ObsConfig, ObsEvent};
+
+// ---------------------------------------------------------------------------
+// Protocol unit tests
+// ---------------------------------------------------------------------------
+
+/// Official example from protocol.md ("Creating an authentication string").
+/// The expected value was computed independently with Python's `hashlib`:
+/// `b64(sha256(b64(sha256(password + salt)) + challenge))`.
+const PROTOCOL_VECTOR: &str = "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=";
+const PROTOCOL_PASSWORD: &str = "supersecretpassword";
+const PROTOCOL_SALT: &str = "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=";
+const PROTOCOL_CHALLENGE: &str = "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=";
+
+#[test]
+fn auth_matches_the_protocol_doc_vector() {
+    assert_eq!(
+        compute_auth(PROTOCOL_PASSWORD, PROTOCOL_SALT, PROTOCOL_CHALLENGE),
+        PROTOCOL_VECTOR
+    );
+}
+
+#[test]
+fn auth_matches_an_independently_computed_vector() {
+    // Python: hashlib-based computation for password "test", salt "c2FsdA==" ("salt"),
+    // challenge "Y2hhbGxlbmdl" ("challenge").
+    assert_eq!(
+        compute_auth("test", "c2FsdA==", "Y2hhbGxlbmdl"),
+        "B5QyDSQyytvArqCLgKxIzCFjKl4XtzMWqf4iukYoIO8="
+    );
+    assert_ne!(
+        compute_auth("Test", "c2FsdA==", "Y2hhbGxlbmdl"),
+        "B5QyDSQyytvArqCLgKxIzCFjKl4XtzMWqf4iukYoIO8="
+    );
+    assert_ne!(
+        compute_auth("test", "c2FsdA==", "Y2hhbGxlbmdl"),
+        compute_auth("test", "c2FsdA==", "Y2hhbGxlbmdl2")
+    );
+}
+
+#[test]
+fn hello_with_authentication_produces_the_right_identify() {
+    let hello_text = r#"{"op":0,"d":{"obsStudioVersion":"33.0.3","obsWebSocketVersion":"5.5.0","rpcVersion":1,"authentication":{"challenge":"+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=","salt":"lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI="}}}"#;
+    let Incoming::Hello(hello) = parse_message(hello_text).unwrap() else {
+        panic!("expected a Hello");
+    };
+    assert_eq!(hello.obs_web_socket_version, "5.5.0");
+    assert_eq!(hello.rpc_version, 1);
+    let challenge = hello.authentication.clone().expect("auth challenge");
+    assert_eq!(challenge.challenge, PROTOCOL_CHALLENGE);
+    assert_eq!(challenge.salt, PROTOCOL_SALT);
+
+    let identify = build_identify(&hello, PROTOCOL_PASSWORD);
+    assert_eq!(identify["op"], 1);
+    assert_eq!(identify["d"]["rpcVersion"], 1);
+    assert_eq!(
+        identify["d"]["eventSubscriptions"],
+        protocol::EVENT_SUBSCRIPTIONS
+    );
+    assert_eq!(identify["d"]["authentication"], PROTOCOL_VECTOR);
+}
+
+#[test]
+fn hello_without_authentication_omits_the_auth_field() {
+    let hello_text = r#"{"op":0,"d":{"obsStudioVersion":"33.0.3","obsWebSocketVersion":"5.5.0","rpcVersion":1}}"#;
+    let Incoming::Hello(hello) = parse_message(hello_text).unwrap() else {
+        panic!("expected a Hello");
+    };
+    assert!(hello.authentication.is_none());
+
+    let identify = build_identify(&hello, "unused-password");
+    assert!(identify["d"].get("authentication").is_none());
+    assert_eq!(identify["d"]["rpcVersion"], 1);
+    assert_eq!(
+        identify["d"]["eventSubscriptions"],
+        protocol::EVENT_SUBSCRIPTIONS
+    );
+}
+
+#[test]
+fn event_subscriptions_cover_config_and_scenes_without_high_volume() {
+    let mask = protocol::EVENT_SUBSCRIPTIONS;
+    assert_eq!(
+        mask & (1 << 1),
+        1 << 1,
+        "Config events (CurrentSceneCollectionChanged)"
+    );
+    assert_eq!(
+        mask & (1 << 2),
+        1 << 2,
+        "Scenes events (CurrentProgramSceneChanged, SceneListChanged)"
+    );
+    assert_eq!(mask & 0xFF0000, 0, "high-volume bits must stay off");
+}
+
+#[test]
+fn parses_request_responses_and_already_exists() {
+    let ok = r#"{"op":7,"d":{"requestType":"GetVersion","requestId":"7","requestStatus":{"result":true,"code":100},"responseData":{"obsWebSocketVersion":"5.5.0"}}}"#;
+    let Incoming::Response(response) = parse_message(ok).unwrap() else {
+        panic!("expected a Response");
+    };
+    assert_eq!(response.request_type, "GetVersion");
+    assert_eq!(response.request_id, "7");
+    assert!(response.status.result);
+    assert_eq!(response.status.code, protocol::REQUEST_SUCCESS);
+    assert_eq!(response.data["obsWebSocketVersion"], "5.5.0");
+    assert!(!response.is_already_exists());
+
+    let failed = r#"{"op":7,"d":{"requestType":"CreateInput","requestId":"9","requestStatus":{"result":false,"code":601,"comment":"A source already exists by that input name."}}}"#;
+    let Incoming::Response(response) = parse_message(failed).unwrap() else {
+        panic!("expected a Response");
+    };
+    assert!(!response.status.result);
+    assert_eq!(response.status.code, protocol::RESOURCE_ALREADY_EXISTS);
+    assert!(response.data.is_null(), "responseData is absent");
+    assert!(response.is_already_exists());
+    assert_eq!(
+        response.error_text(),
+        "A source already exists by that input name. (code 601)"
+    );
+
+    // Only the comment signals it (a different code):
+    let commented = r#"{"op":7,"d":{"requestType":"CreateSceneItem","requestId":"10","requestStatus":{"result":false,"code":205,"comment":"Scene item already exists in scene"}}}"#;
+    let Incoming::Response(response) = parse_message(commented).unwrap() else {
+        panic!("expected a Response");
+    };
+    assert!(response.is_already_exists());
+
+    // A plain failure is not mistaken for "already exists":
+    let other = r#"{"op":7,"d":{"requestType":"CreateInput","requestId":"11","requestStatus":{"result":false,"code":600,"comment":"No source was found."}}}"#;
+    let Incoming::Response(response) = parse_message(other).unwrap() else {
+        panic!("expected a Response");
+    };
+    assert!(!response.is_already_exists());
+    assert_eq!(response.error_text(), "No source was found. (code 600)");
+}
+
+#[test]
+fn parses_events_and_identified_variants() {
+    let event = r#"{"op":5,"d":{"eventType":"CurrentProgramSceneChanged","eventIntent":4,"eventData":{"sceneName":"Gaming","sceneUuid":"u"}}}"#;
+    match parse_message(event).unwrap() {
+        Incoming::Event {
+            event_type,
+            event_data,
+        } => {
+            assert_eq!(event_type, "CurrentProgramSceneChanged");
+            assert_eq!(
+                protocol::parse_program_scene_changed(&event_data).as_deref(),
+                Some("Gaming")
+            );
+        }
+        other => panic!("expected Event, got {other:?}"),
+    }
+
+    let identified = r#"{"op":2,"d":{"negotiatedRpcVersion":1}}"#;
+    assert_eq!(
+        parse_message(identified).unwrap(),
+        Incoming::Identified {
+            negotiated_rpc_version: 1
+        }
+    );
+
+    // Op 2 carrying a failure text instead of a negotiated version:
+    let rejected = r#"{"op":2,"d":{"message":"Authentication failed"}}"#;
+    match parse_message(rejected).unwrap() {
+        Incoming::IdentifyRejected { message } => assert_eq!(message, "Authentication failed"),
+        other => panic!("expected IdentifyRejected, got {other:?}"),
+    }
+
+    assert!(parse_message("not json").is_err());
+    assert!(parse_message(r#"{"d":{}}"#).is_err());
+    assert!(parse_message(r#"{"op":5,"d":{"eventData":{}}}"#).is_err());
+}
+
+#[test]
+fn scene_list_is_reversed_to_ui_order() {
+    // obs-websocket returns scenes bottom-up; the UI lists the first scene first.
+    let data = json!({
+        "currentProgramSceneName": "Scene 1",
+        "scenes": [
+            { "sceneName": "Scene 3", "sceneIndex": 0 },
+            { "sceneName": "Scene 2", "sceneIndex": 1 },
+            { "sceneName": "Scene 1", "sceneIndex": 2 },
+        ]
+    });
+    assert_eq!(
+        parse_scene_names(&data),
+        vec!["Scene 1", "Scene 2", "Scene 3"]
+    );
+    assert_eq!(
+        protocol::parse_current_scene(&data).as_deref(),
+        Some("Scene 1")
+    );
+    // GetCurrentProgramScene response:
+    assert_eq!(
+        protocol::parse_current_scene(&json!({ "sceneName": "Gaming", "sceneUuid": "u" }))
+            .as_deref(),
+        Some("Gaming")
+    );
+    assert!(parse_scene_names(&json!({})).is_empty());
+}
+
+#[test]
+fn parses_inputs_and_scene_items() {
+    let inputs = json!({
+        "inputs": [
+            { "inputName": "Mic/Aux", "inputKind": "wasapi_input_capture", "unversionedInputKind": "wasapi_input_capture" },
+            { "inputName": "Scene Music", "inputKind": "wasapi_input_capture_v2", "unversionedInputKind": "wasapi_input_capture" },
+        ]
+    });
+    let parsed = parse_input_list(&inputs);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].name, "Mic/Aux");
+    assert!(parsed[1].is_kind(protocol::INPUT_KIND_WASAPI));
+    assert!(!parsed[1].is_kind("ffmpeg_source"));
+
+    let items = json!({
+        "sceneItems": [
+            { "sourceName": "Display Capture", "sceneItemId": 1 },
+            { "sourceName": "Scene Music", "sceneItemId": 2 },
+        ]
+    });
+    assert_eq!(
+        parse_scene_item_sources(&items),
+        vec!["Display Capture", "Scene Music"]
+    );
+}
+
+#[test]
+fn build_request_shapes() {
+    let without = build_request("GetSceneList", "1", None);
+    assert_eq!(without["op"], 6);
+    assert_eq!(without["d"]["requestType"], "GetSceneList");
+    assert_eq!(without["d"]["requestId"], "1");
+    assert!(without["d"].get("requestData").is_none());
+
+    let with = build_request(
+        "CreateSceneItem",
+        "2",
+        Some(
+            json!({ "sceneName": "Scene 1", "sourceName": "Scene Music", "sceneItemEnabled": true }),
+        ),
+    );
+    assert_eq!(with["op"], 6);
+    assert_eq!(with["d"]["requestData"]["sceneName"], "Scene 1");
+    assert_eq!(with["d"]["requestData"]["sceneItemEnabled"], true);
+}
+
+#[test]
+fn close_codes_map_to_friendly_reasons() {
+    assert!(
+        protocol::describe_close(4009, "Authentication failed.").contains("Authentication failed")
+    );
+    assert!(protocol::describe_close(4010, "").contains("RPC version"));
+    assert!(protocol::describe_close(4011, "").contains("session invalidated"));
+    assert_eq!(
+        protocol::describe_close(4006, "bad op"),
+        "OBS closed the connection (code 4006: bad op)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mock obs-websocket server
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct MockInput {
+    name: String,
+    kind: String,
+    device_id: Option<String>,
+}
+
+#[derive(Default)]
+struct MockState {
+    /// Connections that completed the WebSocket handshake.
+    sessions: u32,
+    /// Identify payloads, one per connection that sent one.
+    identifies: Vec<Value>,
+    /// Every request received, in order.
+    requests: Vec<(String, Value)>,
+    inputs: Vec<MockInput>,
+    /// Scene names in OBS UI order.
+    scenes: Vec<String>,
+    current_scene: String,
+    /// Scene name → source names of its items. Duplicates allowed, like real OBS.
+    scene_items: HashMap<String, Vec<String>>,
+    monitor_types: HashMap<String, String>,
+}
+
+fn mock_state(scenes: &[&str], current: &str) -> MockState {
+    MockState {
+        scenes: scenes.iter().map(|s| s.to_string()).collect(),
+        current_scene: current.to_owned(),
+        ..MockState::default()
+    }
+}
+
+/// Server-side actions the test can trigger while the worker is connected.
+enum Action {
+    ProgramSceneChanged(String),
+    ScenesReplaced(Vec<String>),
+    SceneCollectionChanged,
+    DropConnection,
+    Shutdown,
+}
+
+struct MockObs {
+    port: u16,
+    state: Arc<Mutex<MockState>>,
+    actions: Sender<Action>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MockObs {
+    fn start(password: Option<&str>, state: MockState) -> MockObs {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OBS listener");
+        let port = listener.local_addr().unwrap().port();
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
+        let state = Arc::new(Mutex::new(state));
+        let (tx, rx) = unbounded::<Action>();
+        let state_for_thread = Arc::clone(&state);
+        let password = password.map(str::to_owned);
+        let thread = std::thread::spawn(move || {
+            server_thread(listener, password, state_for_thread, rx);
+        });
+        MockObs {
+            port,
+            state,
+            actions: tx,
+            thread: Some(thread),
+        }
+    }
+
+    fn config(&self, password: &str, source_name: &str, device: Option<&str>) -> ObsConfig {
+        ObsConfig {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            password: password.into(),
+            source_name: source_name.into(),
+            capture_device_id: device.map(str::to_owned),
+        }
+    }
+
+    fn push(&self, action: Action) {
+        let _ = self.actions.send(action);
+    }
+
+    fn state(&self) -> MutexGuard<'_, MockState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sessions(&self) -> u32 {
+        self.state().sessions
+    }
+}
+
+impl Drop for MockObs {
+    fn drop(&mut self) {
+        let _ = self.actions.send(Action::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn server_thread(
+    listener: TcpListener,
+    password: Option<String>,
+    state: Arc<Mutex<MockState>>,
+    actions: Receiver<Action>,
+) {
+    loop {
+        // Handle stop / offline state updates.
+        while let Ok(action) = actions.try_recv() {
+            match action {
+                Action::Shutdown => return,
+                Action::ProgramSceneChanged(scene) => state.lock().unwrap().current_scene = scene,
+                Action::ScenesReplaced(scenes) => state.lock().unwrap().scenes = scenes,
+                Action::SceneCollectionChanged | Action::DropConnection => {}
+            }
+        }
+
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let ws = match tungstenite::accept(stream) {
+                    Ok(ws) => ws,
+                    Err(_) => continue,
+                };
+                state.lock().unwrap().sessions += 1;
+                if serve_session(ws, password.as_deref(), &state, &actions) {
+                    return; // Shutdown
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn send_json(ws: &mut WebSocket<TcpStream>, value: &Value) -> bool {
+    ws.send(Message::text(value.to_string())).is_ok()
+}
+
+/// Serves one client connection. Returns `true` when the server should stop.
+fn serve_session(
+    mut ws: WebSocket<TcpStream>,
+    password: Option<&str>,
+    state: &Arc<Mutex<MockState>>,
+    actions: &Receiver<Action>,
+) -> bool {
+    let _ = ws
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(30)));
+    let _ = ws.get_mut().set_write_timeout(Some(Duration::from_secs(2)));
+
+    // 1. Hello (op 0).
+    let mut hello = json!({
+        "obsStudioVersion": "33.0.3",
+        "obsWebSocketVersion": "5.5.0",
+        "rpcVersion": 1,
+    });
+    if password.is_some() {
+        hello["authentication"] = json!({
+            "challenge": PROTOCOL_CHALLENGE,
+            "salt": PROTOCOL_SALT,
+        });
+    }
+    if !send_json(&mut ws, &json!({ "op": 0, "d": hello })) {
+        return false;
+    }
+
+    // 2. Identify (op 1).
+    let identify = match wait_for_identify(&mut ws, actions, Duration::from_secs(3)) {
+        Some(identify) => identify,
+        None => return false,
+    };
+    state.lock().unwrap().identifies.push(identify.clone());
+
+    if let Some(password) = password {
+        let expected = compute_auth(password, PROTOCOL_SALT, PROTOCOL_CHALLENGE);
+        if identify.get("authentication").and_then(Value::as_str) != Some(expected.as_str()) {
+            // Like OBS: close with 4009 AuthenticationFailed.
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::Library(4009),
+                reason: "Authentication failed.".into(),
+            }));
+            let _ = ws.flush();
+            return false;
+        }
+    }
+
+    // 3. Identified (op 2).
+    if !send_json(
+        &mut ws,
+        &json!({ "op": 2, "d": { "negotiatedRpcVersion": 1 } }),
+    ) {
+        return false;
+    }
+
+    // 4. Serve requests and push actions until the session ends.
+    loop {
+        while let Ok(action) = actions.try_recv() {
+            match action {
+                Action::Shutdown => return true,
+                Action::DropConnection => {
+                    let _ = ws.get_mut().shutdown(TcpShutdown::Both);
+                    return false;
+                }
+                Action::ProgramSceneChanged(scene) => {
+                    state.lock().unwrap().current_scene = scene.clone();
+                    let event = json!({
+                        "op": 5,
+                        "d": {
+                            "eventType": "CurrentProgramSceneChanged",
+                            "eventIntent": 4,
+                            "eventData": { "sceneName": scene, "sceneUuid": "scene-uuid" },
+                        }
+                    });
+                    if !send_json(&mut ws, &event) {
+                        return false;
+                    }
+                }
+                Action::ScenesReplaced(scenes) => {
+                    state.lock().unwrap().scenes = scenes;
+                    let event = json!({
+                        "op": 5,
+                        "d": {
+                            "eventType": "SceneListChanged",
+                            "eventIntent": 4,
+                            "eventData": { "scenes": [] },
+                        }
+                    });
+                    if !send_json(&mut ws, &event) {
+                        return false;
+                    }
+                }
+                Action::SceneCollectionChanged => {
+                    let event = json!({
+                        "op": 5,
+                        "d": {
+                            "eventType": "CurrentSceneCollectionChanged",
+                            "eventIntent": 2,
+                            "eventData": { "sceneCollectionName": "Main" },
+                        }
+                    });
+                    if !send_json(&mut ws, &event) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
+                    continue;
+                };
+                if message["op"].as_u64() != Some(6) {
+                    continue;
+                }
+                let request_type = message["d"]["requestType"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                let request_id = message["d"]["requestId"].clone();
+                let request_data = message["d"]
+                    .get("requestData")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+
+                state
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .push((request_type.clone(), request_data.clone()));
+
+                let reply = handle_mock_request(&request_type, &request_data, state);
+                let mut d = serde_json::Map::new();
+                d.insert("requestType".into(), Value::String(request_type));
+                d.insert("requestId".into(), request_id);
+                d.insert("requestStatus".into(), reply.status());
+                if let Some(data) = reply.data {
+                    d.insert("responseData".into(), data);
+                }
+                if !send_json(&mut ws, &json!({ "op": 7, "d": Value::Object(d) })) {
+                    return false;
+                }
+            }
+            Ok(Message::Close(_)) => {
+                let _ = ws.flush(); // reply to the close handshake
+                return false;
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn wait_for_identify(
+    ws: &mut WebSocket<TcpStream>,
+    actions: &Receiver<Action>,
+    timeout: Duration,
+) -> Option<Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        while let Ok(action) = actions.try_recv() {
+            if matches!(action, Action::Shutdown) {
+                return None;
+            }
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let value: Value = serde_json::from_str(text.as_str()).ok()?;
+                if value["op"].as_u64() == Some(1) {
+                    return Some(value["d"].clone());
+                }
+            }
+            Ok(Message::Close(_)) => return None,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+struct MockReply {
+    result: bool,
+    code: i64,
+    comment: Option<String>,
+    data: Option<Value>,
+}
+
+impl MockReply {
+    fn ok(data: Option<Value>) -> Self {
+        MockReply {
+            result: true,
+            code: 100,
+            comment: None,
+            data,
+        }
+    }
+
+    fn err(code: i64, comment: &str) -> Self {
+        MockReply {
+            result: false,
+            code,
+            comment: Some(comment.to_owned()),
+            data: None,
+        }
+    }
+
+    fn status(&self) -> Value {
+        let mut status = serde_json::Map::new();
+        status.insert("result".into(), json!(self.result));
+        status.insert("code".into(), json!(self.code));
+        if let Some(comment) = &self.comment {
+            status.insert("comment".into(), json!(comment));
+        }
+        Value::Object(status)
+    }
+}
+
+/// Answers a request the way real OBS does, including its quirks:
+/// `GetSceneList` returns scenes bottom-up, `CreateInput` refuses an existing
+/// name with code 601, and `CreateSceneItem` does NOT refuse duplicates.
+fn handle_mock_request(
+    request_type: &str,
+    data: &Value,
+    state: &Arc<Mutex<MockState>>,
+) -> MockReply {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match request_type {
+        "GetVersion" => MockReply::ok(Some(json!({
+            "obsVersion": "33.0.3",
+            "obsWebSocketVersion": "5.5.0",
+            "rpcVersion": 1,
+            "availableRequests": [
+                "GetVersion", "GetSceneList", "GetCurrentProgramScene", "GetInputList",
+                "CreateInput", "SetInputSettings", "SetInputAudioMonitorType",
+                "CreateSceneItem", "GetSceneItemList"
+            ],
+            "supportedImageFormats": ["png"],
+            "platform": "windows",
+            "platformDescription": "Windows 11",
+        }))),
+        "GetSceneList" => {
+            let scenes: Vec<Value> = st
+                .scenes
+                .iter()
+                .rev()
+                .enumerate()
+                .map(|(index, name)| json!({ "sceneName": name, "sceneIndex": index }))
+                .collect();
+            MockReply::ok(Some(json!({
+                "currentProgramSceneName": st.current_scene,
+                "currentProgramSceneUuid": "scene-uuid",
+                "currentPreviewSceneName": Value::Null,
+                "currentPreviewSceneUuid": Value::Null,
+                "scenes": scenes,
+            })))
+        }
+        "GetCurrentProgramScene" => MockReply::ok(Some(json!({
+            "sceneName": st.current_scene,
+            "sceneUuid": "scene-uuid",
+            "currentProgramSceneName": st.current_scene,
+            "currentProgramSceneUuid": "scene-uuid",
+        }))),
+        "GetInputList" => {
+            let inputs: Vec<Value> = st
+                .inputs
+                .iter()
+                .map(|input| {
+                    json!({
+                        "inputName": input.name,
+                        "inputKind": input.kind,
+                        "unversionedInputKind": input.kind.trim_end_matches("_v2"),
+                        "inputUuid": format!("input-uuid-{}", input.name),
+                    })
+                })
+                .collect();
+            MockReply::ok(Some(json!({ "inputs": inputs })))
+        }
+        "CreateInput" => {
+            let name = data["inputName"].as_str().unwrap_or("").to_owned();
+            let kind = data["inputKind"].as_str().unwrap_or("").to_owned();
+            let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
+            if st.inputs.iter().any(|input| input.name == name) {
+                return MockReply::err(601, "A source already exists by that input name.");
+            }
+            if !st.scenes.iter().any(|known| known == &scene) {
+                return MockReply::err(600, "The specified scene does not exist.");
+            }
+            let device_id = data
+                .get("inputSettings")
+                .and_then(|settings| settings.get("device_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            st.inputs.push(MockInput {
+                name: name.clone(),
+                kind,
+                device_id,
+            });
+            // CreateInput also adds the input as a scene item to that scene.
+            st.scene_items.entry(scene).or_default().push(name);
+            MockReply::ok(Some(json!({ "inputUuid": "input-uuid", "sceneItemId": 1 })))
+        }
+        "SetInputSettings" => {
+            let name = data["inputName"].as_str().unwrap_or("").to_owned();
+            let Some(input) = st.inputs.iter_mut().find(|input| input.name == name) else {
+                return MockReply::err(600, "No source was found by the name of `inputName`.");
+            };
+            if data.get("overlay").and_then(Value::as_bool) == Some(false) {
+                input.device_id = None;
+            }
+            if let Some(device) = data
+                .get("inputSettings")
+                .and_then(|settings| settings.get("device_id"))
+                .and_then(Value::as_str)
+            {
+                input.device_id = Some(device.to_owned());
+            }
+            MockReply::ok(None)
+        }
+        "SetInputAudioMonitorType" => {
+            let name = data["inputName"].as_str().unwrap_or("").to_owned();
+            if !st.inputs.iter().any(|input| input.name == name) {
+                return MockReply::err(600, "No source was found by the name of `inputName`.");
+            }
+            if let Some(monitor) = data["monitorType"].as_str() {
+                st.monitor_types.insert(name, monitor.to_owned());
+            }
+            MockReply::ok(None)
+        }
+        "GetSceneItemList" => {
+            let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
+            if !st.scenes.iter().any(|known| known == &scene) {
+                return MockReply::err(600, "The specified scene does not exist.");
+            }
+            let items: Vec<Value> = st
+                .scene_items
+                .get(&scene)
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .map(|(index, source)| {
+                    json!({
+                        "inputKind": "wasapi_input_capture",
+                        "isGroup": false,
+                        "sceneItemId": index as i64 + 1,
+                        "sceneItemIndex": index,
+                        "sceneItemEnabled": true,
+                        "sceneItemLocked": false,
+                        "sourceName": source,
+                        "sourceType": "Input",
+                        "sourceUuid": format!("uuid-{source}"),
+                    })
+                })
+                .collect();
+            MockReply::ok(Some(json!({ "sceneItems": items })))
+        }
+        "CreateSceneItem" => {
+            let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
+            let source = data["sourceName"].as_str().unwrap_or("").to_owned();
+            if !st.scenes.iter().any(|known| known == &scene) {
+                return MockReply::err(600, "The specified scene does not exist.");
+            }
+            if !st.inputs.iter().any(|input| input.name == source) {
+                return MockReply::err(600, "No source was found by the name of `sourceName`.");
+            }
+            // Like real OBS: adds the item even if the source is already in the scene.
+            let items = st.scene_items.entry(scene).or_default();
+            items.push(source);
+            MockReply::ok(Some(json!({ "sceneItemId": items.len() as i64 })))
+        }
+        other => MockReply::err(
+            204,
+            &format!("Your request type '{other}' is not supported."),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event assertions
+// ---------------------------------------------------------------------------
+
+struct Events {
+    rx: Receiver<ObsEvent>,
+}
+
+impl Events {
+    fn new(rx: Receiver<ObsEvent>) -> Self {
+        Events { rx }
+    }
+
+    fn next(&self, timeout: Duration) -> ObsEvent {
+        match self.rx.recv_timeout(timeout) {
+            Ok(event) => event,
+            Err(_) => panic!("timed out after {timeout:?} waiting for an OBS event"),
+        }
+    }
+
+    fn expect_connected(&self, version: &str) {
+        match self.next(Duration::from_secs(3)) {
+            ObsEvent::Connected { version: got } => assert_eq!(got, version),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+    }
+
+    /// Tolerates extra `Disconnected` events from failed retry attempts.
+    fn expect_connected_after_retries(&self, version: &str) {
+        loop {
+            match self.next(Duration::from_secs(3)) {
+                ObsEvent::Disconnected { .. } => continue,
+                ObsEvent::Connected { version: got } => {
+                    assert_eq!(got, version);
+                    return;
+                }
+                other => panic!("expected Connected, got {other:?}"),
+            }
+        }
+    }
+
+    fn expect_scenes(&self, scenes: &[&str], current: Option<&str>) {
+        match self.next(Duration::from_secs(3)) {
+            ObsEvent::Scenes {
+                scenes: got,
+                current: got_current,
+            } => {
+                let want: Vec<String> = scenes.iter().map(|s| (*s).to_owned()).collect();
+                assert_eq!(got, want);
+                assert_eq!(got_current.as_deref(), current);
+            }
+            other => panic!("expected Scenes, got {other:?}"),
+        }
+    }
+
+    fn expect_current_scene(&self, scene: &str) {
+        match self.next(Duration::from_secs(3)) {
+            ObsEvent::CurrentScene { scene: got } => assert_eq!(got, scene),
+            other => panic!("expected CurrentScene, got {other:?}"),
+        }
+    }
+
+    fn expect_setup(&self, ok: bool, message: &str) {
+        match self.next(Duration::from_secs(5)) {
+            ObsEvent::SetupResult {
+                ok: got_ok,
+                message: got_message,
+            } => {
+                assert_eq!(got_ok, ok, "SetupResult message: {got_message}");
+                assert_eq!(got_message, message);
+            }
+            other => panic!("expected SetupResult, got {other:?}"),
+        }
+    }
+
+    fn expect_disconnected_containing(&self, needle: &str) {
+        match self.next(Duration::from_secs(3)) {
+            ObsEvent::Disconnected { reason } => {
+                assert!(
+                    reason.contains(needle),
+                    "Disconnected reason {reason:?} does not contain {needle:?}"
+                );
+            }
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+    }
+
+    fn assert_quiet(&self, wait: Duration) {
+        match self.rx.recv_timeout(wait) {
+            Err(_) => {}
+            Ok(event) => panic!("unexpected OBS event: {event:?}"),
+        }
+    }
+}
+
+fn count_item(items: &Option<&Vec<String>>, name: &str) -> usize {
+    items
+        .map(|list| list.iter().filter(|item| item.as_str() == name).count())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end tests against the mock server
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auth_connect_events_and_setup_end_to_end() {
+    let mock = MockObs::start(
+        Some(PROTOCOL_PASSWORD),
+        mock_state(&["Scene 1", "Scene 2", "Scene 3", "Scene 4"], "Scene 2"),
+    );
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    let device = "{0.0.0.00000000}.{cable-output-endpoint}";
+    obs.send(ObsCommand::Connect(mock.config(
+        PROTOCOL_PASSWORD,
+        "Scene Music",
+        Some(device),
+    )));
+
+    events.expect_connected("5.5.0");
+    events.expect_scenes(
+        &["Scene 1", "Scene 2", "Scene 3", "Scene 4"],
+        Some("Scene 2"),
+    );
+
+    {
+        let state = mock.state();
+        assert_eq!(state.sessions, 1);
+        assert_eq!(state.identifies.len(), 1);
+        let identify = &state.identifies[0];
+        assert_eq!(identify["rpcVersion"], 1);
+        assert_eq!(
+            identify["eventSubscriptions"],
+            protocol::EVENT_SUBSCRIPTIONS
+        );
+        assert_eq!(identify["authentication"], PROTOCOL_VECTOR);
+    }
+
+    // Program scene changes are forwarded.
+    mock.push(Action::ProgramSceneChanged("Scene 3".into()));
+    events.expect_current_scene("Scene 3");
+
+    // SceneListChanged → worker re-fetches GetSceneList / GetCurrentProgramScene.
+    mock.push(Action::ScenesReplaced(vec![
+        "Scene 1".into(),
+        "Scene 2".into(),
+        "Scene 3".into(),
+        "Scene 4".into(),
+        "Scene 5".into(),
+    ]));
+    events.expect_scenes(
+        &["Scene 1", "Scene 2", "Scene 3", "Scene 4", "Scene 5"],
+        Some("Scene 3"),
+    );
+
+    // CurrentSceneCollectionChanged → refetch again.
+    mock.push(Action::SceneCollectionChanged);
+    events.expect_scenes(
+        &["Scene 1", "Scene 2", "Scene 3", "Scene 4", "Scene 5"],
+        Some("Scene 3"),
+    );
+
+    // Set up the source: created in the current scene with the chosen device.
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        true,
+        "Created 'Scene Music' on the selected capture device; added it to 5 scenes.",
+    );
+    {
+        let state = mock.state();
+        let input = state
+            .inputs
+            .iter()
+            .find(|input| input.name == "Scene Music")
+            .expect("input created");
+        assert_eq!(input.kind, "wasapi_input_capture");
+        assert_eq!(input.device_id.as_deref(), Some(device));
+
+        let (_, create_input) = state
+            .requests
+            .iter()
+            .find(|(request_type, _)| request_type == "CreateInput")
+            .expect("CreateInput sent");
+        assert_eq!(create_input["inputName"], "Scene Music");
+        assert_eq!(create_input["inputKind"], "wasapi_input_capture");
+        assert_eq!(create_input["sceneName"], "Scene 3");
+        assert_eq!(create_input["sceneItemEnabled"], true);
+        assert_eq!(create_input["inputSettings"]["device_id"], device);
+
+        // CreateInput already applied device_id, so no extra SetInputSettings is needed.
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "SetInputSettings")
+                .count(),
+            0,
+            "a newly created input gets its device from CreateInput"
+        );
+
+        assert_eq!(
+            state.monitor_types.get("Scene Music").map(String::as_str),
+            Some("OBS_MONITORING_TYPE_NONE")
+        );
+
+        // Every scene has the source exactly once (no duplicate on the create scene).
+        for scene in &state.scenes {
+            let items = state.scene_items.get(scene);
+            assert_eq!(
+                count_item(&items, "Scene Music"),
+                1,
+                "scene {scene} should have exactly one 'Scene Music' item: {items:?}"
+            );
+        }
+        let create_item_calls = state
+            .requests
+            .iter()
+            .filter(|(request_type, _)| request_type == "CreateSceneItem")
+            .count();
+        assert_eq!(
+            create_item_calls, 4,
+            "one per scene other than the create scene"
+        );
+    }
+
+    // Running setup again changes nothing: no duplicate items, no duplicate input.
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        true,
+        "Updated 'Scene Music' on the selected capture device; it is already in 5 scenes.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.inputs.len(), 1);
+        for scene in &state.scenes {
+            let items = state.scene_items.get(scene);
+            assert_eq!(
+                count_item(&items, "Scene Music"),
+                1,
+                "scene {scene} after second setup: {items:?}"
+            );
+        }
+        let create_item_calls = state
+            .requests
+            .iter()
+            .filter(|(request_type, _)| request_type == "CreateSceneItem")
+            .count();
+        assert_eq!(
+            create_item_calls, 4,
+            "second setup must not call CreateSceneItem"
+        );
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn connect_without_auth_and_setup_without_a_device() {
+    let mock = MockObs::start(None, mock_state(&["Scene 1", "Scene 2"], "Scene 1"));
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config(
+        "ignored-password",
+        "Scene Music",
+        None,
+    )));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+    {
+        let state = mock.state();
+        assert!(
+            state.identifies[0].get("authentication").is_none(),
+            "Identify must not carry authentication when Hello has none"
+        );
+    }
+
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        true,
+        "Created 'Scene Music'; added it to 2 scenes; select \"CABLE Output\" as the device for 'Scene Music' in OBS (Source Properties) if it is not set yet.",
+    );
+    {
+        let state = mock.state();
+        assert!(
+            state
+                .requests
+                .iter()
+                .all(|(request_type, _)| request_type != "SetInputSettings"),
+            "no device to select: SetInputSettings must not be sent"
+        );
+        let (_, create_input) = state
+            .requests
+            .iter()
+            .find(|(request_type, _)| request_type == "CreateInput")
+            .expect("CreateInput sent");
+        assert!(create_input.get("inputSettings").is_none());
+        assert_eq!(create_input["sceneName"], "Scene 1");
+        assert_eq!(
+            state.monitor_types.get("Scene Music").map(String::as_str),
+            Some("OBS_MONITORING_TYPE_NONE")
+        );
+        for scene in &state.scenes {
+            let items = state.scene_items.get(scene);
+            assert_eq!(
+                count_item(&items, "Scene Music"),
+                1,
+                "scene {scene}: {items:?}"
+            );
+        }
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn setup_reports_an_unrelated_input_with_the_same_name() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "ffmpeg_source".into(),
+        device_id: None,
+    });
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config(
+        "",
+        "Scene Music",
+        Some("dev"),
+    )));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SetupSource);
+    match events.next(Duration::from_secs(3)) {
+        ObsEvent::SetupResult { ok, message } => {
+            assert!(!ok, "setup must fail for an unrelated input");
+            assert!(
+                message.contains("not an Audio Input Capture"),
+                "message: {message}"
+            );
+            assert!(message.contains("ffmpeg_source"), "message: {message}");
+        }
+        other => panic!("expected SetupResult, got {other:?}"),
+    }
+    {
+        let state = mock.state();
+        assert!(
+            state
+                .requests
+                .iter()
+                .all(|(request_type, _)| request_type != "CreateInput"
+                    && request_type != "SetInputSettings"
+                    && request_type != "CreateSceneItem"),
+            "nothing may be changed on a name collision: {:?}",
+            state.requests
+        );
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn setup_updates_device_and_adds_only_missing_scene_items() {
+    let mut state = mock_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("old-device".into()),
+    });
+    state.scene_items.insert(
+        "Scene 1".into(),
+        vec!["Display Capture".into(), "Scene Music".into()],
+    );
+    state
+        .scene_items
+        .insert("Scene 3".into(), vec!["Scene Music".into()]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config(
+        "",
+        "Scene Music",
+        Some("new-device"),
+    )));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        true,
+        "Updated 'Scene Music' on the selected capture device; added it to 1 more scene (now in all 3).",
+    );
+    {
+        let state = mock.state();
+        let input = state
+            .inputs
+            .iter()
+            .find(|input| input.name == "Scene Music")
+            .unwrap();
+        assert_eq!(input.device_id.as_deref(), Some("new-device"));
+        assert_eq!(
+            state.scene_items["Scene 2"],
+            vec!["Scene Music".to_string()]
+        );
+        assert_eq!(
+            count_item(&state.scene_items.get("Scene 1"), "Scene Music"),
+            1
+        );
+        assert_eq!(
+            count_item(&state.scene_items.get("Scene 3"), "Scene Music"),
+            1
+        );
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "CreateInput")
+                .count(),
+            0,
+            "existing input must not be created again"
+        );
+        let create_items: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(request_type, _)| request_type == "CreateSceneItem")
+            .collect();
+        assert_eq!(create_items.len(), 1);
+        assert_eq!(create_items[0].1["sceneName"], "Scene 2");
+        assert_eq!(create_items[0].1["sourceName"], "Scene Music");
+        assert_eq!(create_items[0].1["sceneItemEnabled"], true);
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn reconnects_after_the_connection_drops() {
+    let mock = MockObs::start(None, mock_state(&["Scene 1", "Scene 2"], "Scene 1"));
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+    assert_eq!(mock.sessions(), 1);
+
+    // OBS goes away (socket closed without a close handshake).
+    mock.push(Action::DropConnection);
+    events.expect_disconnected_containing("closed");
+
+    // The worker retries on its own and the same listener accepts again.
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+    assert_eq!(mock.sessions(), 2);
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn setup_while_disconnected_and_new_connect_interrupts_backoff() {
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    // Idle: no Connect sent yet.
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(false, "Not connected to OBS");
+
+    // A port with nothing listening on it.
+    let dead_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let bad_config = ObsConfig {
+        host: "127.0.0.1".into(),
+        port: dead_port,
+        password: String::new(),
+        source_name: "Scene Music".into(),
+        capture_device_id: None,
+    };
+    let mock = MockObs::start(None, mock_state(&["Scene 1"], "Scene 1"));
+
+    obs.send(ObsCommand::Connect(bad_config));
+    match events.next(Duration::from_secs(3)) {
+        ObsEvent::Disconnected { reason } => {
+            assert!(
+                reason.contains("Could not connect to OBS"),
+                "reason: {reason}"
+            );
+            assert!(reason.contains(&dead_port.to_string()), "reason: {reason}");
+        }
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+
+    // Still inside the 0.5 s backoff: SetupSource reports "Not connected".
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(false, "Not connected to OBS");
+
+    // A new Connect must be acted on at once instead of waiting out the backoff.
+    let sent_at = Instant::now();
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected_after_retries("5.5.0");
+    let elapsed = sent_at.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "new Connect waited for the backoff ({elapsed:?})"
+    );
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    // Disconnect emits Disconnected, stops retrying and returns to idle.
+    obs.send(ObsCommand::Disconnect);
+    events.expect_disconnected_containing("Disconnected from OBS");
+    let sessions_after_disconnect = mock.sessions();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        mock.sessions(),
+        sessions_after_disconnect,
+        "worker must not reconnect after Disconnect"
+    );
+    events.assert_quiet(Duration::from_millis(100));
+
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(false, "Not connected to OBS");
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn wrong_password_reports_authentication_failed_without_leaking_it() {
+    let mock = MockObs::start(Some("right-password"), mock_state(&["Scene 1"], "Scene 1"));
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config(
+        "wrong-password",
+        "Scene Music",
+        None,
+    )));
+    match events.next(Duration::from_secs(3)) {
+        ObsEvent::Disconnected { reason } => {
+            assert!(reason.contains("Authentication failed"), "reason: {reason}");
+            assert!(
+                !reason.contains("wrong-password"),
+                "password must never leak into events: {reason}"
+            );
+        }
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+    {
+        let state = mock.state();
+        assert_eq!(state.identifies.len(), 1);
+        assert_ne!(
+            state.identifies[0]["authentication"],
+            compute_auth("right-password", PROTOCOL_SALT, PROTOCOL_CHALLENGE)
+        );
+        assert!(
+            state.requests.is_empty(),
+            "no request may be sent before Identified"
+        );
+    }
+
+    obs.send(ObsCommand::Disconnect);
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn missing_password_is_reported_before_identify() {
+    let mock = MockObs::start(Some("right-password"), mock_state(&["Scene 1"], "Scene 1"));
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    match events.next(Duration::from_secs(3)) {
+        ObsEvent::Disconnected { reason } => {
+            assert!(
+                reason.contains("requires a WebSocket password"),
+                "reason: {reason}"
+            );
+        }
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        mock.state().identifies.is_empty(),
+        "no Identify may be sent without a password when OBS asks for one"
+    );
+
+    obs.send(ObsCommand::Disconnect);
+    obs.send(ObsCommand::Shutdown);
+}
