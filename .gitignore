@@ -1,3 +1,6 @@
+# portable review build (binary + its config/, like SoundDeck's review folder)
+/review/
+
 # build output
 /target/
 /dist/
