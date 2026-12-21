@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Obs Music Manager — layout variants</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 28px 32px 48px; background: #101216; color: #e6e9ef;
+         font-family: "Segoe UI", system-ui, sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  p.lead { margin: 0 0 24px; color: #9aa3b2; font-size: 14px; max-width: 980px; line-height: 1.5; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; max-width: 1720px; }
+  .card { background: #161a21; border: 1px solid #262c37; border-radius: 12px; overflow: hidden; }
+  .card img { display: block; width: 100%; height: auto; border-bottom: 1px solid #262c37; }
+  .meta { padding: 14px 18px 16px; }
+  .tag { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .08em;
+         text-transform: uppercase; color: #6ea8ff; background: rgba(64,140,255,.14);
+         border-radius: 6px; padding: 3px 8px; margin-right: 8px; }
+  .meta h2 { display: inline; font-size: 16px; margin: 0; }
+  .meta p { margin: 8px 0 0; font-size: 13.5px; color: #a8b1c0; line-height: 1.5; }
+  .shape { color: #d7dce6; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <h1>Obs Music Manager — pick the MVP default layout</h1>
+  <p class="lead">All four are the same dock workspace with different default splits. In the app you can drag
+    panes to redock or split, maximize any pane, and reset via <b>Docks &rarr; Reset docks</b>. The transport bar and
+    status bar stay fixed at the bottom in every variant. Tell me which one you want (V1–V4) and I will make it the default.</p>
+  <div class="grid">
+    <div class="card">
+      <img src="v1.png" alt="V1 Sketch layout">
+      <div class="meta"><span class="tag">V1</span><h2>Sketch <span class="shape">— the layout from your drawing (current default)</span></h2>
+        <p>Library 28% | Scene Playlist 40% | Scenes 32%. Everything visible at once in three columns.</p></div>
+    </div>
+    <div class="card">
+      <img src="v2.png" alt="V2 Scenes first layout">
+      <div class="meta"><span class="tag">V2</span><h2>Scenes first <span class="shape">— live controls left to right</span></h2>
+        <p>Scenes 22% | Scene Playlist 46% | Library 32%. Pick the scene, see its playlist, add tracks from the library on the right.</p></div>
+    </div>
+    <div class="card">
+      <img src="v3.png" alt="V3 Playlist workbench layout">
+      <div class="meta"><span class="tag">V3</span><h2>Playlist workbench <span class="shape">— library left, playlist + scenes stacked right</span></h2>
+        <p>Library 36% | right 64% stacked: Scene Playlist 62% above Scenes 38%.</p></div>
+    </div>
+    <div class="card">
+      <img src="v4.png" alt="V4 Playlist focus layout">
+      <div class="meta"><span class="tag">V4</span><h2>Playlist focus <span class="shape">— big playlist left, library + scenes stacked right</span></h2>
+        <p>Scene Playlist 56% | right 44% stacked: Library 58% above Scenes 42%.</p></div>
+    </div>
+  </div>
+</body>
+</html>
