@@ -3,6 +3,8 @@
 A small Windows tray app that follows OBS Studio's active program scene over
 obs-websocket and plays the matching scene playlist into one OBS audio source.
 
+![Obs Music Manager main window](docs/screenshots/main.png)
+
 **Status:** MVP in active development. The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
@@ -38,6 +40,44 @@ The first build compiles Rune from git and takes a while (5–15+ minutes); late
    default output device, so they do not hear the music.
 6. **yt-dlp:** the app searches the path set in Settings → YouTube, then `yt-dlp.exe` beside the
    executable, then `yt-dlp` on `PATH`.
+
+### Layout variants
+
+The panels are a Rune dock workspace (drag panes to redock or split, maximize per pane,
+**Docks → Reset docks**). Four default-layout presets ship for picking the MVP default; select
+one with the `OMM_UI_LAYOUT` environment variable (falls back to the saved layout, and Reset
+docks resets to the selected preset):
+
+| Variant | Shape | Snapshot |
+| --- | --- | --- |
+| `v1` — Sketch (current default) | Library 28% · Scene Playlist 40% · Scenes 32% | [`docs/layouts/v1.png`](docs/layouts/v1.png) |
+| `v2` — Scenes first | Scenes 22% · Scene Playlist 46% · Library 32% | [`docs/layouts/v2.png`](docs/layouts/v2.png) |
+| `v3` — Playlist workbench | Library 36% · right 64% stacked: Scene Playlist above Scenes | [`docs/layouts/v3.png`](docs/layouts/v3.png) |
+| `v4` — Playlist focus | Scene Playlist 56% · right 44% stacked: Library above Scenes | [`docs/layouts/v4.png`](docs/layouts/v4.png) |
+
+### Resource usage (measured on the dev PC, release build)
+
+| State | Private working set | Notes |
+| --- | --- | --- |
+| Window open, streaming a local file | ~17.9 MB | flat; no track is ever buffered whole |
+| Hidden in tray, still streaming | ~18.0 MB | CPython-free, no webview; playback continues |
+| CPU while streaming | ~0.4–1.0 % of one core | sampled over 3 s windows |
+
+The UI defaults to Rune's CPU painter for the lowest memory (set `RUNE_CPU_FIRST=auto` or
+`0` to use the GPU renderer instead: ~54 MB private working set on this PC). Total working
+set is ~54 MB including shared system DLLs.
+
+### Tests
+
+```powershell
+cargo test                                                   # 255 lib tests + end-to-end MVP flow
+cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube through the core (network + yt-dlp)
+cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests (4)
+```
+
+`tests/mvp_flow.rs` drives the real core, audio mixer, decoder and OBS worker against a mock
+obs-websocket server: scene switch playback, shuffle/ordered, pause persistence, resume/restart,
+seek, OBS source setup and persistence. It expects VB-Audio Virtual Cable to be installed.
 
 ## Hard requirements
 

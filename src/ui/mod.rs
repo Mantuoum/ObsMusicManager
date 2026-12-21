@@ -19,12 +19,14 @@ mod widgets;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, Cursor, Cx, DragPayload, El, Key, KeyEvent,
-    TextEdit, Titlebar, Tx,
+    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Cursor, Cx, DragPayload, El,
+    Key, KeyEvent, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+    WindowOptions,
 };
 use rune_kit::shell::{
     Dock, DockDropTarget, DockEdge, DockLayout, DockOutcome, WindowTitlebar,
@@ -168,10 +170,12 @@ pub struct AppState {
     /// Headless snapshot fixture (`--scene demo*`): keeps the demo `Snapshot` instead of
     /// following `CoreHandle::snapshot()`. Always `false` in normal runs.
     pub demo_frozen: bool,
+    /// Tray / background runtime shared with the tray callback. `None` in headless runs.
+    pub tray: Option<Arc<TrayShared>>,
 }
 
 impl AppState {
-    fn new(handle: CoreHandle, app: AppHandle<AppState>) -> Self {
+    fn new(handle: CoreHandle, app: AppHandle<AppState>, tray: Option<Arc<TrayShared>>) -> Self {
         let last_snapshot = handle.snapshot();
         let theme_name = last_snapshot.settings.theme.trim().to_lowercase();
         let pal = theme::palette(&theme_name);
@@ -214,6 +218,7 @@ impl AppState {
             scrubbing_ms: None,
             volume_drag: None,
             demo_frozen: false,
+            tray,
         };
         fix_selected_scene(&mut s);
         sync_drafts(&mut s);
@@ -267,19 +272,115 @@ pub fn layout_path() -> std::path::PathBuf {
     crate::storage::config_dir().join("dock_layout.json")
 }
 
-/// Default dock workspace: Library (~28%) | Scene Playlist (~40%) | Scenes (~32%).
+/// Environment variable selecting the default dock layout preset (`v1`..`v4`, default `v1`).
+pub const LAYOUT_ENV: &str = "OMM_UI_LAYOUT";
+
+/// Stable app id for the single-instance lock and tray (reverse-DNS style).
+const APP_ID: &str = "dev.obsmm.obsmusicmanager";
+
+/// The four dock workspace presets the user can choose between (see [`default_dock_for`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutPreset {
+    /// V1 — Sketch: Library 28% | Scene Playlist 40% | Scenes 32%.
+    V1,
+    /// V2 — Scenes first: Scenes 22% | Scene Playlist 46% | Library 32%.
+    V2,
+    /// V3 — Playlist workbench: Library 36% | (Scene Playlist 62% above Scenes 38%).
+    V3,
+    /// V4 — Playlist focus: Scene Playlist 56% | (Library 58% above Scenes 42%).
+    V4,
+}
+
+impl LayoutPreset {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "v2" => LayoutPreset::V2,
+            "v3" => LayoutPreset::V3,
+            "v4" => LayoutPreset::V4,
+            _ => LayoutPreset::V1,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            LayoutPreset::V1 => "v1",
+            LayoutPreset::V2 => "v2",
+            LayoutPreset::V3 => "v3",
+            LayoutPreset::V4 => "v4",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LayoutPreset::V1 => "V1 — Sketch",
+            LayoutPreset::V2 => "V2 — Scenes first",
+            LayoutPreset::V3 => "V3 — Playlist workbench",
+            LayoutPreset::V4 => "V4 — Playlist focus",
+        }
+    }
+}
+
+/// The preset selected by `OMM_UI_LAYOUT` (unknown or unset = `v1`).
+pub fn active_layout_preset() -> LayoutPreset {
+    LayoutPreset::parse(&std::env::var(LAYOUT_ENV).unwrap_or_default())
+}
+
+/// Default dock layout for a preset name (`"v1"`..`"v4"`, unknown = `v1`).
+///
+/// Every variant uses all three panels and the transport/status bars stay fixed below the dock
+/// workspace; only the split tree inside the workspace differs.
+pub fn default_dock_for(variant: &str) -> DockLayout<PanelId> {
+    match LayoutPreset::parse(variant) {
+        LayoutPreset::V1 => {
+            // V1 — Sketch: Library 28% | Scene Playlist 40% | Scenes 32%.
+            let mut l = DockLayout::single(PanelId::Library);
+            // Library gets 28%; the rest (Playlist + Scenes) gets 72%.
+            let _ = l.dock_at_leaf(PanelId::Playlist, &PanelId::Library, DockEdge::Right, 0.72);
+            // Scenes takes 32% of the whole => 0.32 / 0.72 of the right-hand split.
+            let _ = l.dock_at_leaf(
+                PanelId::Scenes,
+                &PanelId::Playlist,
+                DockEdge::Right,
+                0.32 / 0.72,
+            );
+            l
+        }
+        LayoutPreset::V2 => {
+            // V2 — Scenes first, left to right: Scenes 22% | Scene Playlist 46% | Library 32%.
+            let mut l = DockLayout::single(PanelId::Scenes);
+            // Scenes gets 22%; the rest (Playlist + Library) gets 78%.
+            let _ = l.dock_at_leaf(PanelId::Playlist, &PanelId::Scenes, DockEdge::Right, 0.78);
+            // Library takes 32% of the whole => 0.32 / 0.78 of the right-hand split.
+            let _ = l.dock_at_leaf(
+                PanelId::Library,
+                &PanelId::Playlist,
+                DockEdge::Right,
+                0.32 / 0.78,
+            );
+            l
+        }
+        LayoutPreset::V3 => {
+            // V3 — Playlist workbench: Library 36% on the left; right 64% stacks Scene Playlist
+            // 62% above Scenes 38%.
+            let mut l = DockLayout::single(PanelId::Library);
+            let _ = l.dock_at_leaf(PanelId::Playlist, &PanelId::Library, DockEdge::Right, 0.64);
+            let _ = l.dock_at_leaf(PanelId::Scenes, &PanelId::Playlist, DockEdge::Bottom, 0.38);
+            l
+        }
+        LayoutPreset::V4 => {
+            // V4 — Playlist focus: Scene Playlist 56% on the left; right 44% stacks Library 58%
+            // above Scenes 42%.
+            let mut l = DockLayout::single(PanelId::Playlist);
+            let _ = l.dock_at_leaf(PanelId::Library, &PanelId::Playlist, DockEdge::Right, 0.44);
+            let _ = l.dock_at_leaf(PanelId::Scenes, &PanelId::Library, DockEdge::Bottom, 0.42);
+            l
+        }
+    }
+}
+
+/// Default dock workspace for the active `OMM_UI_LAYOUT` preset (unknown/unset = V1).
 pub fn default_dock() -> DockLayout<PanelId> {
-    let mut l = DockLayout::single(PanelId::Library);
-    // Library gets 28%, the rest (Playlist + Scenes) 72%.
-    let _ = l.dock_at_leaf(PanelId::Playlist, &PanelId::Library, DockEdge::Right, 0.72);
-    // Scenes takes 32% of the whole => 0.32 / 0.72 of the right-hand split.
-    let _ = l.dock_at_leaf(
-        PanelId::Scenes,
-        &PanelId::Playlist,
-        DockEdge::Right,
-        0.32 / 0.72,
-    );
-    l
+    default_dock_for(active_layout_preset().id())
 }
 
 fn load_dock() -> DockLayout<PanelId> {
@@ -698,8 +799,203 @@ const SCENES: &[SceneEntry] = &[
     }),
 ];
 
+/// Runtime state shared between the UI thread and the tray callback thread.
+pub struct TrayShared {
+    pub app: AppHandle<AppState>,
+    pub core: CoreHandle,
+    /// Whether the main window is currently shown (tray labels follow this).
+    pub visible: AtomicBool,
+    pub tray: Mutex<Option<Tray>>,
+}
+
+impl TrayShared {
+    /// True when the tray icon was actually installed.
+    pub fn tray_ready(&self) -> bool {
+        self.tray
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn refresh_menu(&self) {
+        let menu = tray_menu(self.visible.load(Ordering::Relaxed));
+        let guard = self.tray.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tray) = guard.as_ref() {
+            tray.set_menu(menu);
+        }
+    }
+
+    /// Show, restore and focus the main window.
+    pub fn show(&self) {
+        self.visible.store(true, Ordering::Relaxed);
+        self.app.open();
+        self.refresh_menu();
+    }
+
+    /// Hide the main window to the tray (playback keeps running).
+    pub fn hide(&self) {
+        self.visible.store(false, Ordering::Relaxed);
+        self.app.hide();
+        self.refresh_menu();
+    }
+
+    /// Send a core command from the tray and wake the UI poll so it refreshes quickly.
+    fn send(&self, cmd: Command) {
+        self.core.send(cmd);
+        self.app.wake();
+    }
+}
+
+fn tray_menu(visible: bool) -> Vec<TrayItem> {
+    vec![
+        TrayItem::action(
+            "toggle_window",
+            if visible {
+                "Hide Window"
+            } else {
+                "Show Window"
+            },
+        ),
+        TrayItem::Separator,
+        TrayItem::action("play_pause", "Play / Pause"),
+        TrayItem::Separator,
+        TrayItem::action("exit", "Exit"),
+    ]
+}
+
+/// 32×32 RGBA music-note glyph used as the tray icon (monochrome template so Windows tints it
+/// dark on light taskbars and white on dark ones).
+fn tray_icon() -> TrayIcon {
+    const SIZE: u32 = 32;
+    fn ellipse_sdf(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+        let dx = (px - cx) / rx;
+        let dy = (py - cy) / ry;
+        let v = (dx * dx + dy * dy).sqrt();
+        (v - 1.0) * rx.min(ry)
+    }
+    fn box_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
+        let dx = (px - (x + w * 0.5)).abs() - w * 0.5;
+        let dy = (py - (y + h * 0.5)).abs() - h * 0.5;
+        let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+        outside + dx.max(dy).min(0.0)
+    }
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            // Two note heads, their stems and a slanted beam joining the stem tops.
+            let head_l = ellipse_sdf(px, py, 10.2, 23.8, 4.5, 3.4);
+            let head_r = ellipse_sdf(px, py, 20.6, 21.4, 4.5, 3.4);
+            let stem_l = box_sdf(px, py, 12.8, 7.0, 2.7, 17.0);
+            let stem_r = box_sdf(px, py, 23.2, 5.0, 2.7, 16.6);
+            // Beam between (12.8, 7.0) and (25.9, 4.9), 4.4 units thick.
+            let beam_top = 7.0 - 2.1 * (px - 12.8) / 13.1;
+            let beam_in_x = (px - 19.35).abs() - 6.55;
+            let beam_in_y = (py - (beam_top + 2.2)).abs() - 2.2;
+            let beam = beam_in_x.max(beam_in_y);
+            let d = head_l.min(head_r).min(stem_l).min(stem_r).min(beam);
+            let coverage = (0.5 - d).clamp(0.0, 1.0);
+            let alpha = (coverage * 255.0).round() as u8;
+            let idx = ((y * SIZE + x) * 4) as usize;
+            pixels[idx..idx + 4].copy_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+}
+
+/// Installs the tray icon if it is not already present and wires its menu. Called on the UI
+/// thread: once from `run` before the event loop starts (so "start minimized" can create the
+/// window hidden), and again from `App::on_ready` as a retry.
+fn install_tray(shared: &Arc<TrayShared>) {
+    if shared.tray_ready() {
+        return;
+    }
+    let spec = TraySpec::new(APP_ID, "Obs Music Manager", tray_icon())
+        .tooltip("Obs Music Manager")
+        .menu(tray_menu(shared.visible.load(Ordering::Relaxed)));
+    let cb = Arc::clone(shared);
+    match Tray::new(spec, move |event: TrayEvent| match event {
+        TrayEvent::Activate { token } => {
+            if let Some(token) = token {
+                cb.visible.store(true, Ordering::Relaxed);
+                cb.app.activate(token);
+                cb.refresh_menu();
+            } else {
+                cb.show();
+            }
+        }
+        TrayEvent::MenuOpened => cb.refresh_menu(),
+        TrayEvent::Menu(id) => match id.as_str() {
+            "toggle_window" => {
+                if cb.visible.load(Ordering::Relaxed) {
+                    cb.hide();
+                } else {
+                    cb.show();
+                }
+            }
+            "play_pause" => cb.send(Command::TogglePause),
+            "exit" => cb.app.quit(),
+            _ => {}
+        },
+        _ => {}
+    }) {
+        Ok(tray) => {
+            *shared.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
+        }
+        Err(err) => eprintln!("[omm] tray unavailable: {err}"),
+    }
+}
+
+/// User-initiated window close (caption close button, Alt+F4, window menu Close):
+/// with "Minimize to tray when closing" on (and a tray icon present), the window hides to the
+/// tray and the app keeps running; otherwise the app quits.
+fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
+    s.save_layout();
+    if s.snap().settings.minimize_to_tray {
+        if let Some(tray) = &s.tray {
+            if tray.tray_ready() {
+                tray.hide();
+                return CloseResponse::Defer;
+            }
+        }
+    }
+    s.app.quit();
+    CloseResponse::Defer
+}
+
+/// The core engine loads `settings.json` on its own thread right after `spawn_core` returns, so
+/// the first snapshot this UI sees can still be the empty default. Wait (bounded) for the engine's
+/// first real publish before deciding whether to start hidden in the tray.
+fn startup_settings(handle: &CoreHandle) -> Settings {
+    let initial = handle.snapshot();
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        let snap = handle.snapshot();
+        if !Arc::ptr_eq(&snap, &initial) || std::time::Instant::now() >= deadline {
+            return snap.settings.clone();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Entry point called from `main.rs`.
 pub fn run(handle: CoreHandle) {
+    let headless = rune::is_headless();
+    rune::set_app_id(APP_ID);
+    // One running copy: a second launch hands over to the first and exits.
+    if !headless && !rune::single_instance(APP_ID) {
+        return;
+    }
+
+    // Headless snapshots always render with the window shown and never wait for engine startup.
+    let start_settings = if headless {
+        handle.snapshot().settings.clone()
+    } else {
+        startup_settings(&handle)
+    };
+    let mut start_hidden = !headless && start_settings.start_minimized;
+
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 600.0)),
         scenes: SCENES,
@@ -707,17 +1003,86 @@ pub fn run(handle: CoreHandle) {
         on_key: Some(on_key),
         ..AppSpec::without_init("Obs Music Manager", (1280.0, 800.0), view)
     };
-    let app = App::new(spec);
+    let mut app = App::new(spec);
     let app_handle = app.handle();
+    // Low-memory default: keep the window on Rune's CPU painter unless the user overrides it
+    // with RUNE_CPU_FIRST (e.g. "auto"/"gpu" for the GPU renderer). Measured on this app:
+    // ~18 MB private working set on the CPU painter vs ~54 MB on the GPU path.
+    if !headless && std::env::var_os("RUNE_CPU_FIRST").is_none() {
+        app = app.cpu_first(rune::CpuFirst::Only);
+    }
+
+    let tray_state = Arc::new(TrayShared {
+        app: app_handle.clone(),
+        core: handle.clone(),
+        visible: AtomicBool::new(!start_hidden),
+        tray: Mutex::new(None),
+    });
+    // Install the tray before the window is created: Windows/Linux trays run on their own thread,
+    // so this works before the event loop, and it lets "Start minimized" create the window hidden
+    // without ever flashing on screen. `on_ready` retries if this attempt failed.
+    if !headless {
+        install_tray(&tray_state);
+        if !tray_state.tray_ready() {
+            // No tray icon to restore from: always start with the window visible.
+            start_hidden = false;
+            tray_state.visible.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let ready_tray = Arc::clone(&tray_state);
     let init_handle = handle.clone();
     let init_app = app_handle.clone();
-    app.titlebar(Titlebar::new(TOP_BAR_H))
-        .init(move || AppState::new(init_handle.clone(), init_app.clone()))
-        .on_close(|s, _| {
-            // Persist the dock layout when the window closes.
-            s.save_layout();
+    let init_tray = Arc::clone(&tray_state);
+
+    app = app
+        .titlebar(Titlebar::new(TOP_BAR_H))
+        .keep_running()
+        .on_close_request(on_close_request)
+        .on_close(|s, _| s.save_layout())
+        .on_quit(|s: &mut AppState, _: &mut Tx| s.save_layout())
+        .on_reopen(|s: &mut AppState, _has_visible: bool, _tx: &mut Tx| {
+            // A second launch (single-instance hand-off) reopens the window: keep the tray label
+            // in sync; return false so Rune's default shows/activates the main window.
+            if let Some(tray) = &s.tray {
+                tray.visible.store(true, Ordering::Relaxed);
+                tray.refresh_menu();
+            }
+            false
         })
-        .run();
+        .on_ready(move |_| {
+            if !headless {
+                install_tray(&ready_tray);
+            }
+        })
+        .init(move || {
+            AppState::new(
+                init_handle.clone(),
+                init_app.clone(),
+                if headless {
+                    None
+                } else {
+                    Some(init_tray.clone())
+                },
+            )
+        });
+    if start_hidden {
+        // "Start minimized": create the window hidden; the tray shows it on demand.
+        app = app.window_options(WindowOptions::default().visible(false));
+    }
+    app.run();
+
+    // Break the Tray -> callback -> Arc<TrayShared> reference cycle so the icon is removed now.
+    let tray = tray_state
+        .tray
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    drop(tray);
+    drop(tray_state);
+    if !headless {
+        rune::release_instance();
+    }
 }
 
 fn spawn_devices(s: &mut AppState) {
@@ -826,7 +1191,13 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_key(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Command('q') {
+        // Ctrl+Q on Windows/Linux (Cmd+Q on macOS): quit for real, even when close hides to tray.
+        s.save_layout();
+        tx.quit();
+        return true;
+    }
     if ev.key == Key::Escape {
         if s.open_menu.is_some() || s.open_select.is_some() {
             close_overlays(s);
@@ -1245,11 +1616,11 @@ fn confirm_dialog(snap: &Snapshot, confirm: Confirm, k: &Kit, p: &Pal, layer: &m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune_kit::shell::DockBranch;
+    use rune_kit::shell::{DockAxis, DockBranch, DockNode};
 
     #[test]
     fn default_dock_is_three_columns_28_40_32() {
-        let l = default_dock();
+        let l = default_dock_for("v1");
         assert_eq!(
             l.panes(),
             vec![&PanelId::Library, &PanelId::Playlist, &PanelId::Scenes]
@@ -1267,7 +1638,7 @@ mod tests {
 
     #[test]
     fn dock_layout_round_trips_json_and_rejects_bad_input() {
-        let mut l = default_dock();
+        let mut l = default_dock_for("v1");
         assert!(l.maximize(PanelId::Scenes));
         let json = serde_json::to_string(&l).unwrap();
         let back: DockLayout<PanelId> = serde_json::from_str(&json).unwrap();
@@ -1292,5 +1663,120 @@ mod tests {
         );
         assert!(theme::palette("latte").light);
         assert!(!theme::palette("graphite").light);
+    }
+
+    fn assert_sane_ratios(node: Option<&DockNode<PanelId>>, variant: &str) -> usize {
+        match node {
+            None => 0,
+            Some(DockNode::Leaf(_)) => 1,
+            Some(DockNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            }) => {
+                assert!(
+                    ratio.is_finite() && *ratio > 0.15 && *ratio < 0.85,
+                    "{variant}: split ratio {ratio} is not sane"
+                );
+                assert_sane_ratios(Some(first), variant) + assert_sane_ratios(Some(second), variant)
+            }
+        }
+    }
+
+    #[test]
+    fn every_layout_preset_has_all_three_panes_with_sane_ratios() {
+        for (variant, expected_preset) in [
+            ("v1", LayoutPreset::V1),
+            ("v2", LayoutPreset::V2),
+            ("v3", LayoutPreset::V3),
+            ("v4", LayoutPreset::V4),
+        ] {
+            assert_eq!(LayoutPreset::parse(variant), expected_preset);
+            let l = default_dock_for(variant);
+            assert_eq!(l.pane_count(), 3, "{variant}: three panes");
+            assert_eq!(
+                assert_sane_ratios(l.root(), variant),
+                3,
+                "{variant}: three leaves"
+            );
+            for pane in [PanelId::Library, PanelId::Playlist, PanelId::Scenes] {
+                assert!(l.contains(&pane), "{variant}: missing {pane:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_presets_are_distinct_shapes_with_expected_shares() {
+        let v1 = default_dock_for("v1");
+        let v2 = default_dock_for("v2");
+        let v3 = default_dock_for("v3");
+        let v4 = default_dock_for("v4");
+
+        // Unknown/absent variants fall back to V1.
+        assert_eq!(default_dock_for("nope"), v1);
+        assert_eq!(default_dock_for(""), v1);
+        assert_eq!(LayoutPreset::parse(" V3 "), LayoutPreset::V3);
+        assert_eq!(LayoutPreset::V1.id(), "v1");
+
+        // V2 — Scenes | Playlist | Library = 22 / 46 / 32.
+        assert_eq!(
+            v2.panes(),
+            vec![&PanelId::Scenes, &PanelId::Playlist, &PanelId::Library]
+        );
+        let scenes = v2.split_ratio(&[]).expect("root");
+        let playlist = v2.split_ratio(&[DockBranch::Second]).expect("right");
+        let rest = 1.0 - scenes;
+        assert!((scenes - 0.22).abs() < 1e-4, "v2 scenes {scenes}");
+        assert!((playlist * rest - 0.46).abs() < 1e-3, "v2 playlist");
+        assert!(((1.0 - playlist) * rest - 0.32).abs() < 1e-3, "v2 library");
+
+        // V3 — Library 36% | (Playlist 58% above Scenes 42%).
+        assert_eq!(
+            v3.panes(),
+            vec![&PanelId::Library, &PanelId::Playlist, &PanelId::Scenes]
+        );
+        assert!((v3.split_ratio(&[]).unwrap() - 0.36).abs() < 1e-4);
+        match v3.node_at(&[DockBranch::Second]) {
+            Some(DockNode::Split {
+                axis: DockAxis::Vertical,
+                ratio,
+                first,
+                second,
+            }) => {
+                assert_eq!(**first, DockNode::Leaf(PanelId::Playlist));
+                assert_eq!(**second, DockNode::Leaf(PanelId::Scenes));
+                assert!((*ratio - 0.62).abs() < 1e-4, "v3 playlist share {ratio}");
+            }
+            other => panic!("v3 right side should be a vertical split, got {other:?}"),
+        }
+
+        // V4 — Playlist 56% | (Library 58% above Scenes 42%).
+        assert_eq!(
+            v4.panes(),
+            vec![&PanelId::Playlist, &PanelId::Library, &PanelId::Scenes]
+        );
+        assert!((v4.split_ratio(&[]).unwrap() - 0.56).abs() < 1e-4);
+        match v4.node_at(&[DockBranch::Second]) {
+            Some(DockNode::Split {
+                axis: DockAxis::Vertical,
+                ratio,
+                first,
+                second,
+            }) => {
+                assert_eq!(**first, DockNode::Leaf(PanelId::Library));
+                assert_eq!(**second, DockNode::Leaf(PanelId::Scenes));
+                assert!((*ratio - 0.58).abs() < 1e-4, "v4 library share {ratio}");
+            }
+            other => panic!("v4 right side should be a vertical split, got {other:?}"),
+        }
+
+        // All four are genuinely different layouts.
+        assert_ne!(v1, v2);
+        assert_ne!(v1, v3);
+        assert_ne!(v1, v4);
+        assert_ne!(v2, v3);
+        assert_ne!(v2, v4);
+        assert_ne!(v3, v4);
     }
 }

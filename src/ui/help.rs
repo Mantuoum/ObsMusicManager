@@ -162,7 +162,8 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             bullet(k, pv, "Menus", "File \u{2192} Settings, Help, Exit. Docks \u{2192} Reset docks, Guide. Closing the window can keep the app running in the tray (Settings \u{2192} Appearance)."),
             bullet(k, pv, "Rearrange docks", "Drag a pane title (the grip and title area) onto another pane\u{2019}s edge to split beside it, or onto its middle to swap. The accent preview shows where it will land."),
             bullet(k, pv, "Maximize / restore", "Every pane header has a maximize button that fills the workspace without losing the split tree; press Restore to return."),
-            bullet(k, pv, "Resize & persistence", "Drag the dividers to resize; double-click a divider to reset it to 50/50. The layout is saved to config/dock_layout.json and restored on launch. Docks \u{2192} Reset docks rebuilds the default three-column layout."),
+            bullet(k, pv, "Resize & persistence", "Drag the dividers to resize; double-click a divider to reset it to 50/50. The layout is saved to config/dock_layout.json and restored on launch. Docks \u{2192} Reset docks rebuilds the default layout of the active workspace preset (OMM_UI_LAYOUT=v1..v4, default v1: Library | Scene Playlist | Scenes)."),
+            bullet(k, pv, "Background & tray", "Closing the window hides it to the system tray when \u{201c}Minimize to tray when closing\u{201d} is on in Settings \u{2192} Appearance: playback keeps running and the tray menu (or a click on the tray icon) brings the window back, pauses/resumes with Play / Pause, or exits with Exit. File \u{2192} Exit and Ctrl+Q always quit completely."),
             bullet(k, pv, "Status bar & log", "The bottom bar shows OBS, scene, audio device, active jobs and the last log line. Press Log for the last 200 lines, or Settings to jump to configuration."),
         ],
     );

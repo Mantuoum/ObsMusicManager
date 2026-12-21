@@ -263,6 +263,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let mode_idx = if mode == PlaybackMode::Ordered { 1 } else { 0 };
     let mode_seg = SegmentedControl::new(&["Shuffle", "Ordered"], Some(mode_idx))
         .label("Playlist mode")
+        .fit()
         .on_pick(move |s: &mut AppState, i, _| {
             let mode = if i == 1 {
                 PlaybackMode::Ordered
@@ -284,7 +285,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         .appearance(SelectAppearance::Field)
         .label("When this scene becomes active")
         .current(Some(cur_enter))
-        .width(220.0)
+        .width(210.0)
         .open(s.is_select_open("pl-onenter"))
         .on_toggle(|s: &mut AppState| toggle_select(s, "pl-onenter"))
         .on_close(|s: &mut AppState| {
@@ -306,32 +307,25 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         })
         .build(k, &mut layer.borrow_mut());
 
-    let controls = col()
+    let controls = row()
         .key("playlist-controls")
         .w_full()
-        .gap(8.0)
+        .min_w(0.0)
         .px(10.0)
-        .pt(8.0)
-        .pb(8.0)
+        .pt(6.0)
+        .pb(6.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(pause_switch)
+        .child(mode_seg)
         .child(
             row()
-                .key("playlist-controls-row1")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(pause_switch)
-                .child(el().grow(1.0))
-                .child(mode_seg),
-        )
-        .child(
-            row()
-                .key("playlist-controls-row2")
-                .w_full()
-                .gap(8.0)
+                .key("playlist-onenter-row")
+                .gap(6.0)
                 .center_y()
                 .child(text("On enter").font(k.ty.small).color(p.faint).nowrap())
-                .child(on_enter_select)
-                .child(el().grow(1.0)),
+                .child(on_enter_select),
         );
 
     // ---- Items list ---------------------------------------------------------------
