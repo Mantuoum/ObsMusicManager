@@ -6,6 +6,39 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 **Status:** MVP in active development. The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
+## Build & run
+
+Requirements: Windows 10/11 x64, Rust 1.92+ (MSVC toolchain), [OBS Studio 28+](https://obsproject.com/),
+[VB-Audio Virtual Cable](https://vb-audio.com/Cable/), and [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+on `PATH` (or in Settings → YouTube) for YouTube items. Optional: `ffmpeg` on `PATH` only for the
+test fixtures.
+
+```powershell
+cargo build --release
+target\release\obs-music-manager.exe      # config/ is created beside the exe
+```
+
+The first build compiles Rune from git and takes a while (5–15+ minutes); later builds are fast.
+
+### First-run setup
+
+1. **OBS:** Tools → WebSocket Server Settings → enable the WebSocket server (port 4455, set a
+   password if you like).
+2. **App:** open Settings → OBS, enter the host/port/password, **Save OBS settings**, then press
+   **Set up OBS source**. The app creates (or reuses) an Audio Input Capture source named
+   *Scene Music* on the `CABLE Output` device, turns its monitoring off, and adds it to every scene
+   so music keeps playing across scene switches.
+3. **Library:** *Import* local audio files and/or *Add URL* for YouTube videos or playlists.
+   Organize tracks into groups, select one or more tracks, and add them to a scene's playlist.
+4. **Scenes:** in the Scenes panel pick the OBS scene, create/assign its playlist and choose
+   Shuffle/Ordered plus what happens when the scene becomes active (fresh track, resume, restart).
+5. **Hear it (optional):** nothing plays on your speakers. To listen locally, right-click the
+   *Scene Music* source in OBS → Advanced Audio Properties → Audio Monitoring → *Monitor and Output*
+   (set it back to *Monitor Off* to keep it stream-only). Discord screen shares still only hear the
+   default output device, so they do not hear the music.
+6. **yt-dlp:** the app searches the path set in Settings → YouTube, then `yt-dlp.exe` beside the
+   executable, then `yt-dlp` on `PATH`.
+
 ## Hard requirements
 
 - **Scene-aware playback.** Switching the OBS program scene switches the playlist.
@@ -43,6 +76,7 @@ post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 | [`docs/BACKLOG.md`](docs/BACKLOG.md) | Post-MVP backlog (F-01…F-23 incl. native OBS plugin & Streamer.bot integration spec) and the feature-add playbook |
 | [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (Rust crates, Rune, Symphonia, yt-dlp, VB-Audio, OBS) |
 
 `plan.md` (current work list) and `context.md` (session handoff) are local planning files
 and are gitignored, following the SoundDeck workflow.
