@@ -572,8 +572,9 @@ pub struct BuiltinPalette {
 }
 
 /// The five built-in palettes in picker order (`graphite` is the default).
-/// `muted`/`faint` meet >= 4.5:1 WCAG contrast on `panel`/`panel_deep` (and `bg`),
-/// keeping the text > muted > faint hierarchy.
+/// `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on every text surface
+/// (`bg`, `panel`, `panel_deep`, `card`, `card_hover`), keeping the
+/// `text > muted > faint` hierarchy on `panel`, `card` and `card_hover`.
 pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
     BuiltinPalette {
         id: "graphite",
@@ -589,7 +590,7 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         border_soft: "#252930",
         text: "#E8ECEF",
         muted: "#8A919A",
-        faint: "#7E8791",
+        faint: "#838C95",
         accent: "#0097FF",
         accent_soft: "#0A314E",
         purple: "#8B78E6",
@@ -609,8 +610,8 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         border: "#5B6078",
         border_soft: "#494D64",
         text: "#CAD3F5",
-        muted: "#AEB5D0",
-        faint: "#A1A7BA",
+        muted: "#C2C8DC",
+        faint: "#BBC0CD",
         accent: "#0097FF",
         accent_soft: "#1C3D61",
         purple: "#C6A0F6",
@@ -630,8 +631,8 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         border: "#585B70",
         border_soft: "#45475A",
         text: "#CDD6F4",
-        muted: "#A6ADC8",
-        faint: "#9A9EB1",
+        muted: "#B8BDD3",
+        faint: "#B4B7C5",
         accent: "#0097FF",
         accent_soft: "#183657",
         purple: "#CBA6F7",
@@ -651,8 +652,8 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         border: "#626880",
         border_soft: "#51576D",
         text: "#C6D0F5",
-        muted: "#BFC5DC",
-        faint: "#B2B7C8",
+        muted: "#CACFE2",
+        faint: "#CBCEDA",
         accent: "#0097FF",
         accent_soft: "#26476B",
         purple: "#CA9EE6",
@@ -671,9 +672,9 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         field: "#E6E9EF",
         border: "#ACB0BE",
         border_soft: "#CCD0DA",
-        text: "#4C4F69",
-        muted: "#55586E",
-        faint: "#5C5F77",
+        text: "#3A3D52",
+        muted: "#414459",
+        faint: "#484B62",
         accent: "#0097FF",
         accent_soft: "#C3E0F6",
         purple: "#8839EF",
@@ -896,6 +897,8 @@ impl Settings {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ObsState {
     pub connected: bool,
+    /// obs-websocket server version reported in the hello message (for example
+    /// `5.5.0`) — not the OBS Studio version.
     pub version: String,
     pub scenes: Vec<String>,
     pub current_scene: Option<String>,
@@ -993,7 +996,11 @@ pub struct Snapshot {
     /// User themes loaded from `config/themes/`.
     pub custom_themes: Vec<CustomTheme>,
     /// Latest transient notice/result (theme actions, imports, failures).
+    /// Kept as the newest entry for compatibility; prefer [`Self::recent_notices`].
     pub notice: Option<Notice>,
+    /// Recent transient notices ordered oldest→newest (bounded to the last 8,
+    /// includes the latest). Consumers can track `seq` to show each notice once.
+    pub recent_notices: Vec<Notice>,
 }
 
 impl Snapshot {
@@ -1120,7 +1127,7 @@ impl Snapshot {
             logs: vec![
                 LogLine {
                     level: "info".into(),
-                    text: "Connected to OBS Studio 33.0.3 (WebSocket 5.5.0)".into(),
+                    text: "Connected to OBS (WebSocket 5.5.0)".into(),
                 },
                 LogLine {
                     level: "info".into(),
@@ -1135,6 +1142,7 @@ impl Snapshot {
             ytdlp_install: None,
             custom_themes: Vec::new(),
             notice: None,
+            recent_notices: Vec::new(),
         }
     }
 }
@@ -1374,6 +1382,8 @@ mod tests {
                     ("bg", palette.bg),
                     ("panel", palette.panel),
                     ("panel_deep", palette.panel_deep),
+                    ("card", palette.card),
+                    ("card_hover", palette.card_hover),
                 ] {
                     let ratio = contrast(color, bg);
                     assert!(
@@ -1382,23 +1392,17 @@ mod tests {
                         palette.id
                     );
                 }
-                if !palette.light {
-                    let ratio = contrast(color, palette.card);
-                    assert!(
-                        ratio >= 4.5,
-                        "{} {token} on card is {ratio:.2}:1 (needs >= 4.5)",
-                        palette.id
-                    );
-                }
             }
-            let text = contrast(palette.text, palette.panel);
-            let muted = contrast(palette.muted, palette.panel);
-            let faint = contrast(palette.faint, palette.panel);
-            assert!(
-                text > muted && muted > faint,
-                "{} hierarchy broken: text {text:.2} muted {muted:.2} faint {faint:.2}",
-                palette.id
-            );
+            for surface in [palette.panel, palette.card, palette.card_hover] {
+                let text = contrast(palette.text, surface);
+                let muted = contrast(palette.muted, surface);
+                let faint = contrast(palette.faint, surface);
+                assert!(
+                    text > muted && muted > faint,
+                    "{} hierarchy broken: text {text:.2} muted {muted:.2} faint {faint:.2}",
+                    palette.id
+                );
+            }
         }
     }
 

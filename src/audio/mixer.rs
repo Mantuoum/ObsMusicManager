@@ -61,6 +61,9 @@ struct FadeOut {
 /// pace, with its own progress counter and fade state.
 struct Voice {
     rx: Receiver<StreamMsg>,
+    /// Monotonic token of the `Play`/`Transition` request that created this
+    /// voice; carried by its `TrackEnded`.
+    token: u64,
     /// Prefetched next message, so `End` is known while the final chunk plays
     /// and the natural fade-out can be applied to that chunk.
     next: Option<StreamMsg>,
@@ -81,9 +84,10 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(rx: Receiver<StreamMsg>, fade_in: u64) -> Self {
+    fn new(rx: Receiver<StreamMsg>, fade_in: u64, token: u64) -> Self {
         Self {
             rx,
+            token,
             next: None,
             chunk: Vec::new(),
             pos: 0,
@@ -201,6 +205,11 @@ pub(crate) struct MixerCore {
     gate_fade: Option<GateFade>,
     gain_target: f32,
     gain_current: f32,
+    /// Next voice token to assign (incremented on every `Play`/`Transition`).
+    next_token: u64,
+    /// Token of the most recently requested voice (latest `Play`/`Transition`,
+    /// including a pending transition target); `None` until the first request.
+    last_requested_token: Option<u64>,
     frames_played: Arc<AtomicU64>,
     events: Sender<AudioEvent>,
 }
@@ -215,8 +224,34 @@ impl MixerCore {
             gate_fade: None,
             gain_target: 1.0,
             gain_current: 1.0,
+            next_token: 0,
+            last_requested_token: None,
             frames_played,
             events,
+        }
+    }
+
+    /// Assigns the next monotonic voice token and records it as the most
+    /// recently requested token (used by `DeviceError`).
+    fn next_voice_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        self.last_requested_token = Some(self.next_token);
+        self.next_token
+    }
+
+    /// Handles a device failure at the `AudioEvent` level: emits
+    /// `DeviceError` carrying the most recently requested voice token, then
+    /// (when a voice is still around) `TrackEnded` for the audible voice that
+    /// ended. A pending transition stream is dropped without a second
+    /// `TrackEnded`.
+    pub(crate) fn device_error(&mut self, message: String) {
+        let voice_token = self.last_requested_token;
+        let _ = self.events.send(AudioEvent::DeviceError {
+            message,
+            voice_token,
+        });
+        if self.has_voice() {
+            self.end_voice_now();
         }
     }
 
@@ -226,8 +261,9 @@ impl MixerCore {
     /// stream) was replaced.
     pub(crate) fn play(&mut self, rx: Receiver<StreamMsg>) -> bool {
         let replaced = self.voice.is_some() || self.pending.is_some();
+        let token = self.next_voice_token();
         self.pending = None;
-        self.voice = Some(Voice::new(rx, FADE_IN_FRAMES));
+        self.voice = Some(Voice::new(rx, FADE_IN_FRAMES, token));
         self.frames_played.store(0, Ordering::Relaxed);
         self.gain_current = self.gain_target;
         // Cancel any gate fade; an unpaused start is at full level, while a
@@ -253,7 +289,8 @@ impl MixerCore {
         fade_out_ms: u32,
         fade_in_ms: u32,
     ) -> bool {
-        let next = Voice::new(rx, duration_ms_to_frames(fade_in_ms) as u64);
+        let token = self.next_voice_token();
+        let next = Voice::new(rx, duration_ms_to_frames(fade_in_ms) as u64, token);
         // Cancel any gate fade; a transition leaves an unpaused voice at full
         // gate and a held pause at gate 0 (the pending voice waits).
         self.gate_fade = None;
@@ -424,7 +461,9 @@ impl MixerCore {
         self.pending = None;
         if let Some(voice) = self.voice.take() {
             self.frames_played.store(voice.frames, Ordering::Relaxed);
-            let _ = self.events.send(AudioEvent::TrackEnded);
+            let _ = self.events.send(AudioEvent::TrackEnded {
+                voice_token: voice.token,
+            });
         }
         self.paused = false;
         self.gate_current = 1.0;
@@ -626,7 +665,9 @@ impl MixerCore {
         self.frames_played.store(voice.frames, Ordering::Relaxed);
 
         if finished {
-            let _ = self.events.send(AudioEvent::TrackEnded);
+            let _ = self.events.send(AudioEvent::TrackEnded {
+                voice_token: voice.token,
+            });
             self.paused = false;
             self.pending = None;
             // No stale pause gate may dim the next voice.
@@ -749,10 +790,7 @@ impl MixerThread {
                 // was waiting on this open is ended with TrackEnded like any
                 // other device failure.
                 self.ring.clear();
-                let _ = self.events.send(AudioEvent::DeviceError { message });
-                if self.core.has_voice() {
-                    self.core.end_voice_now();
-                }
+                self.core.device_error(message);
             }
         }
     }
@@ -797,12 +835,10 @@ impl MixerThread {
                         device.shutdown();
                     }
                     self.ring.clear();
-                    let _ = self.events.send(AudioEvent::DeviceError { message });
                     // A voice that was playing on the lost endpoint ends now
-                    // (exactly one TrackEnded, after the DeviceError).
-                    if self.core.has_voice() {
-                        self.core.end_voice_now();
-                    }
+                    // (DeviceError with the newest requested token, then one
+                    // TrackEnded for the audible voice that ended).
+                    self.core.device_error(message);
                 }
             }
         }

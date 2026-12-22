@@ -4,10 +4,10 @@
 
 use std::cell::RefCell;
 
-use rune::{col, icon, row, text, Cursor, DragPayload, El, ScrollSpec, Tx};
+use rune::{col, icon, row, text, Cursor, DragPayload, El, Key, KeyEvent, ScrollSpec, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance};
 
-use super::library::LibraryDrag;
+use super::library::{a11y_playing_label, LibraryDrag};
 use super::theme::{ItemMetrics, Pal, Radius, Space, Widths};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
@@ -15,7 +15,9 @@ use super::{
     note_cover_visible, panel_header, playlist_for_scene, toggle_select, AppState, CoverPanel,
     PanelId,
 };
-use crate::api::{Command, ItemView, OnEnter, PlayState, Playlist, PlaylistId, TrackId};
+use crate::api::{
+    Command, ItemView, OnEnter, PlayState, PlaybackView, Playlist, PlaylistId, TrackId,
+};
 use rune_kit::ScrollBar as _;
 
 /// Payload of an in-app drag that reorders an item inside the Scene Playlist panel.
@@ -54,23 +56,89 @@ fn is_live_playlist(s: &AppState, pl: &Playlist) -> bool {
     pb.playlist_id == Some(pl.id)
 }
 
+/// `true` when `tid` is the live (playing or paused) voice of playlist `pl_id`. A selected
+/// non-live playlist must not highlight a shared track that is playing in the live playlist,
+/// so both the live flag and the playlist id must match.
+fn item_is_playing(pb: &PlaybackView, pl_id: PlaylistId, live: bool, tid: TrackId) -> bool {
+    live && pb.playlist_id == Some(pl_id)
+        && pb.track_id == Some(tid)
+        && pb.state != PlayState::Stopped
+}
+
+/// Target index for a keyboard reorder chord (`Alt+↑` / `Alt+↓`) on the item at `idx`, or
+/// `None` when the event is not that chord or the move would leave the playlist.
+fn reorder_target(ev: &KeyEvent, idx: usize, len: usize) -> Option<usize> {
+    let only_alt = ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.shift && !ev.mods.logo;
+    if !only_alt {
+        return None;
+    }
+    match ev.key {
+        Key::Up if idx > 0 => Some(idx - 1),
+        Key::Down if idx + 1 < len => Some(idx + 1),
+        _ => None,
+    }
+}
+
+/// Keyboard handler for a focused playlist item: Enter/Space selects it, `Alt+↑` / `Alt+↓`
+/// reorders it one slot and keeps keyboard focus on the moved item. Returns `true` when the
+/// key was consumed, `false` otherwise (so scrolling and activation stay unaffected).
+#[allow(clippy::too_many_arguments)]
+fn item_key(
+    s: &mut AppState,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    focus_prefix: &'static str,
+    pl_id: PlaylistId,
+    idx: usize,
+    len: usize,
+    tid: TrackId,
+) -> bool {
+    if let Some(to) = reorder_target(ev, idx, len) {
+        if !tx.key_repeat() {
+            s.selected_pane = PanelId::Playlist;
+            s.send(Command::MovePlaylistItem {
+                playlist_id: pl_id,
+                from: idx,
+                to,
+            });
+            // Once the engine's snapshot lands, the key `{prefix}{to}` is the moved item;
+            // focus stays keyed to that index so repeated presses keep moving the same item.
+            tx.focus(format!("{focus_prefix}{to}"), true);
+        }
+        return true;
+    }
+    if is_activate_key(ev) {
+        select_item(s, tid);
+        return true;
+    }
+    false
+}
+
+const REORDER_HELP: &str = "Drag to reorder, or focus and press Alt+↑/↓";
+
 /// Shared display bits for one playlist item.
 struct ItemParts {
     title: String,
     tag: El,
     duration: String,
-    /// `true` when this item's track is the live (playing or paused) one.
+    /// `true` when this item is the live playlist's playing (or held paused) track.
     is_playing: bool,
     /// `true` when the track is missing from the library.
     missing: bool,
 }
 
-fn item_parts(s: &AppState, tid: TrackId, ctx: &ItemCtx) -> ItemParts {
+fn item_parts(
+    s: &AppState,
+    pl_id: PlaylistId,
+    live: bool,
+    tid: TrackId,
+    ctx: &ItemCtx,
+) -> ItemParts {
     let (k, p, m) = (ctx.k, ctx.p, ctx.m);
     let snap = s.snap();
     let pb = &snap.playback;
     let track = snap.library.track(tid);
-    let is_playing = pb.track_id == Some(tid) && pb.state != PlayState::Stopped;
+    let is_playing = item_is_playing(pb, pl_id, live, tid);
     let title = track
         .map(|t| t.title.clone())
         .unwrap_or_else(|| format!("(missing track #{tid})"));
@@ -93,6 +161,7 @@ fn item_parts(s: &AppState, tid: TrackId, ctx: &ItemCtx) -> ItemParts {
 fn playlist_item_row(
     s: &AppState,
     pl_id: PlaylistId,
+    live: bool,
     idx: usize,
     len: usize,
     tid: TrackId,
@@ -105,7 +174,7 @@ fn playlist_item_row(
         duration,
         is_playing,
         missing,
-    } = item_parts(s, tid, ctx);
+    } = item_parts(s, pl_id, live, tid, ctx);
     let selected = s.selected_playlist_item == Some(tid);
     let up = icon_btn_ghost(&widgets::UP, "Move up")
         .disabled(idx == 0)
@@ -144,6 +213,7 @@ fn playlist_item_row(
     let (fill, border_w, border) = track_surface(selected, is_playing, false, p);
     let drag_label = title.clone();
     let help_title = title.clone();
+    let a11y_label = a11y_playing_label(&title, is_playing);
 
     let row_el = row()
         .key(format!("pl-item-{idx}"))
@@ -161,9 +231,9 @@ fn playlist_item_row(
         .cursor(Cursor::Pointer)
         .focusable(true)
         .role("option")
-        .label(title.clone())
+        .label(a11y_label)
         .a11y_selected(selected)
-        .help("Drag to reorder")
+        .help(REORDER_HELP)
         .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
         .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
             note_cover_visible(s, CoverPanel::Playlist, tid, visible, tx);
@@ -224,15 +294,17 @@ fn playlist_item_row(
         .child(up)
         .child(down)
         .child(remove);
-    key_activate(row_el, move |s: &mut AppState, _tx: &mut Tx| {
-        select_item(s, tid)
+    row_el.on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+        item_key(s, ev, tx, "pl-item-", pl_id, idx, len, tid)
     })
 }
 
 fn playlist_item_card(
     s: &AppState,
     pl_id: PlaylistId,
+    live: bool,
     idx: usize,
+    len: usize,
     tid: TrackId,
     ctx: &ItemCtx,
 ) -> El {
@@ -243,7 +315,7 @@ fn playlist_item_card(
         duration,
         is_playing,
         missing,
-    } = item_parts(s, tid, ctx);
+    } = item_parts(s, pl_id, live, tid, ctx);
     let selected = s.selected_playlist_item == Some(tid);
     let remove = icon_btn_ghost(&widgets::CLOSE, "Remove from playlist")
         .on_press(move |s: &mut AppState| {
@@ -256,6 +328,7 @@ fn playlist_item_card(
         .build(k)
         .key(format!("pl-card-{idx}-remove"));
     let drag_label = title.clone();
+    let a11y_label = a11y_playing_label(&title, is_playing);
     let meta = meta_row(
         format!("pl-card-meta-{idx}"),
         tag,
@@ -279,9 +352,9 @@ fn playlist_item_card(
         .cursor(Cursor::Pointer)
         .focusable(true)
         .role("option")
-        .label(title.clone())
+        .label(a11y_label)
         .a11y_selected(selected)
-        .help("Drag to reorder")
+        .help(REORDER_HELP)
         .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
         .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
             note_cover_visible(s, CoverPanel::Playlist, tid, visible, tx);
@@ -336,8 +409,8 @@ fn playlist_item_card(
                 .child(remove),
         )
         .child(meta);
-    key_activate(card, move |s: &mut AppState, _tx: &mut Tx| {
-        select_item(s, tid)
+    card.on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+        item_key(s, ev, tx, "pl-card-", pl_id, idx, len, tid)
     })
 }
 
@@ -518,6 +591,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     .align(rune::Align::Center),
             )
     } else if snap.settings.playlist_view == ItemView::Box {
+        let len = pl.items.len();
         let mut grid = row()
             .key("playlist-item-rows")
             .w_full()
@@ -526,7 +600,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .items_start()
             .gap(m.gap);
         for (idx, tid) in pl.items.iter().copied().enumerate() {
-            grid = grid.child(playlist_item_card(s, pl_id, idx, tid, &ctx));
+            grid = grid.child(playlist_item_card(s, pl_id, live, idx, len, tid, &ctx));
         }
         grid
     } else {
@@ -537,7 +611,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .min_w(0.0)
             .gap(m.size(Space::XXS));
         for (idx, tid) in pl.items.iter().copied().enumerate() {
-            rows = rows.child(playlist_item_row(s, pl_id, idx, len, tid, &ctx));
+            rows = rows.child(playlist_item_row(s, pl_id, live, idx, len, tid, &ctx));
         }
         rows
     };
@@ -616,4 +690,80 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .child(footer),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Mods;
+
+    fn key_ev(key: Key, alt: bool) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods {
+                alt,
+                ..Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn playing_highlight_only_in_live_playlist_and_not_when_stopped() {
+        // Track 3 is playing from playlist 1 (Scene 1) and is also shared with playlist 2.
+        let pb = PlaybackView {
+            state: PlayState::Playing,
+            playlist_id: Some(1),
+            track_id: Some(3),
+            ..PlaybackView::default()
+        };
+        assert!(
+            item_is_playing(&pb, 1, true, 3),
+            "live playlist highlights its playing track"
+        );
+        assert!(
+            !item_is_playing(&pb, 2, false, 3),
+            "selected non-live playlist must not highlight a shared playing track"
+        );
+        assert!(!item_is_playing(&pb, 2, true, 3), "playlist id must match");
+        assert!(!item_is_playing(&pb, 1, false, 3), "live flag must match");
+        assert!(
+            !item_is_playing(&pb, 1, true, 4),
+            "other tracks are not playing"
+        );
+        let paused = PlaybackView {
+            state: PlayState::Paused,
+            ..pb.clone()
+        };
+        assert!(
+            item_is_playing(&paused, 1, true, 3),
+            "held-paused track stays highlighted"
+        );
+        let stopped = PlaybackView {
+            state: PlayState::Stopped,
+            ..pb
+        };
+        assert!(
+            !item_is_playing(&stopped, 1, true, 3),
+            "Stopped clears the playing highlight"
+        );
+    }
+
+    #[test]
+    fn reorder_keys_move_within_bounds_only() {
+        assert_eq!(reorder_target(&key_ev(Key::Up, true), 2, 4), Some(1));
+        assert_eq!(reorder_target(&key_ev(Key::Down, true), 2, 4), Some(3));
+        assert_eq!(reorder_target(&key_ev(Key::Up, true), 0, 4), None);
+        assert_eq!(reorder_target(&key_ev(Key::Down, true), 3, 4), None);
+        assert_eq!(reorder_target(&key_ev(Key::Up, false), 2, 4), None);
+        assert_eq!(reorder_target(&key_ev(Key::Enter, true), 2, 4), None);
+        let shift_alt = KeyEvent {
+            key: Key::Down,
+            mods: Mods {
+                alt: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(reorder_target(&shift_alt, 1, 4), None);
+    }
 }

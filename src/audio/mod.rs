@@ -27,6 +27,13 @@
 //! - `DeviceStarted { name }` arrives after a render stream has been opened and
 //!   started (at startup for the Windows default, and after a device switch or a
 //!   retry). The last one received names the device currently in use.
+//! - Voice tokens: each `Play` or `Transition` command handled by the mixer
+//!   assigns a new monotonic token (starting at 1) to the voice request — a
+//!   `Transition`'s token belongs to the pending new voice from the moment the
+//!   command is handled, while the fading old voice keeps its own token. The
+//!   core can mirror the same counter because it sends `Play`/`Transition` in
+//!   order over one channel. `TrackEnded { voice_token }` carries the token of
+//!   the voice that ended.
 //! - `TrackEnded` is emitted exactly once per voice that ended while it existed:
 //!   after the decoder's `End` was received and the last buffered samples were
 //!   rendered into the ring (the audio itself plays out over the next ~0.15 s),
@@ -34,9 +41,19 @@
 //!   stopped / the device is lost. `Play` replacing an active voice and
 //!   `SetDevice` while playing drop the voice without emitting `TrackEnded`.
 //!   `Stop` while already idle emits nothing.
-//! - On a device failure the mixer emits `DeviceError { message }` and, if a
-//!   voice was active, `TrackEnded` right after; it then goes idle. The next
-//!   `Play` or `SetDevice` retries opening the device.
+//! - On a device failure the mixer emits `DeviceError { message, voice_token }`
+//!   and, if a voice was active, `TrackEnded` right after; it then goes idle.
+//!   `DeviceError`'s `voice_token` is the most recently requested voice token
+//!   at the time the failure is processed (the latest `Play`/`Transition`
+//!   handled, including a pending transition target), or `None` if no
+//!   `Play`/`Transition` has ever been handled. The following `TrackEnded`
+//!   still carries the token of the audible voice that actually ended (so with
+//!   a pending transition: `DeviceError` names the pending token and
+//!   `TrackEnded` names the old audible token). Render failures are drained
+//!   before a queued `Play`/`Transition` is applied, so a `Failed` queued
+//!   before a new `Play` tags both events with the old voice's token and the
+//!   new token is only assigned when that `Play` runs. The next `Play` or
+//!   `SetDevice` retries opening the device.
 //! - `SetPaused(true)` gates the output to silence without consuming the voice
 //!   or advancing `frames_played`; `Play` keeps the gate as-is, while `Stop`,
 //!   a completed voice and `SetDevice` return the mixer to an unpaused idle.
@@ -186,12 +203,19 @@ pub enum AudioCommand {
 #[derive(Debug)]
 pub enum AudioEvent {
     /// The current voice finished (EOF, error-end, Stop, or device loss).
-    TrackEnded,
+    /// `voice_token` identifies the voice that ended.
+    TrackEnded {
+        voice_token: u64,
+    },
     DeviceStarted {
         name: String,
     },
     DeviceError {
         message: String,
+        /// Most recently requested voice token at the time the failure is
+        /// processed (latest `Play`/`Transition` handled, including a pending
+        /// transition target); `None` if no voice was ever requested.
+        voice_token: Option<u64>,
     },
 }
 
@@ -231,6 +255,7 @@ pub fn spawn() -> AudioHandle {
             // Nothing will ever run: report it once instead of failing silently.
             let _ = ev_tx.send(AudioEvent::DeviceError {
                 message: format!("Could not start the audio mixer thread: {err}"),
+                voice_token: None,
             });
         }
     }

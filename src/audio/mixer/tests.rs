@@ -26,7 +26,7 @@ impl Fixture {
     fn ended_events(&self) -> usize {
         let mut ended = 0;
         while let Ok(event) = self.ev_rx.try_recv() {
-            if matches!(event, AudioEvent::TrackEnded) {
+            if matches!(event, AudioEvent::TrackEnded { .. }) {
                 ended += 1;
             }
         }
@@ -1972,4 +1972,136 @@ fn transition_while_held_paused_waits_for_resume_and_resets_gate() {
     assert!((out[0] - 1.0).abs() < 1e-6, "new voice at full gate");
     assert_eq!(fx.frames(), 240);
     assert_eq!(fx.ended_events(), 0);
+}
+
+// -----------------------------------------------------------------------
+// Voice tokens (DeviceError / TrackEnded identity)
+// -----------------------------------------------------------------------
+
+#[test]
+fn queued_device_failure_before_play_tags_old_events_and_play_assigns_a_new_token() {
+    // `MixerThread::handle_command(Play)` drains render messages BEFORE calling
+    // `core.play(rx)`. A `Failed` queued before that Play therefore emits
+    // `DeviceError` + `TrackEnded` for the OLD voice, and the new voice's token
+    // is only assigned when `play` runs afterwards.
+    let mut fx = fixture();
+    let (tx_old, rx_old) = bounded(8);
+    fx.core.play(rx_old);
+    tx_old.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+    let mut sink = Vec::new();
+    fx.render(1, &mut sink);
+    assert_eq!(fx.frames(), 240);
+    assert!(fx.core.has_voice());
+
+    // The stale render failure is processed before the new Play:
+    // DeviceError + TrackEnded carry the old voice's token (1).
+    fx.core.device_error("device removed".into());
+    let (tx_new, rx_new) = bounded(8);
+    assert!(!fx.core.play(rx_new), "old voice already ended");
+
+    let mut events = Vec::new();
+    while let Ok(event) = fx.ev_rx.try_recv() {
+        events.push(event);
+    }
+    assert_eq!(
+        events.len(),
+        2,
+        "DeviceError then one TrackEnded: {events:?}"
+    );
+    match &events[0] {
+        AudioEvent::DeviceError {
+            message,
+            voice_token,
+        } => {
+            assert_eq!(message, "device removed");
+            assert_eq!(*voice_token, Some(1), "old requested token before Play");
+        }
+        other => panic!("expected DeviceError, got {other:?}"),
+    }
+    match &events[1] {
+        AudioEvent::TrackEnded { voice_token } => {
+            assert_eq!(*voice_token, 1, "TrackEnded names the audible old voice");
+        }
+        other => panic!("expected TrackEnded, got {other:?}"),
+    }
+
+    // The new Play starts on the (retried) device with a different token (2).
+    assert!(fx.core.has_voice());
+    assert_eq!(fx.frames(), 0, "new voice counts from zero");
+    tx_new.send(chunk_of(300, 0.5, 0.5)).unwrap();
+    tx_new.send(StreamMsg::End).unwrap();
+    fx.render(3, &mut sink); // 300 frames: 2 full chunks + 60 frames
+    assert!(!fx.core.has_voice());
+    match fx.ev_rx.try_recv() {
+        Ok(AudioEvent::TrackEnded { voice_token }) => {
+            assert_eq!(voice_token, 2, "new voice got a fresh token");
+        }
+        other => panic!("expected TrackEnded for the new voice, got {other:?}"),
+    }
+    assert!(fx.ev_rx.try_recv().is_err(), "no extra events");
+}
+
+#[test]
+fn device_failure_tokens_name_pending_transition_in_error_and_audible_voice_in_end() {
+    let mut fx = fixture();
+    // Before any voice request: DeviceError has no token and no TrackEnded.
+    fx.core.device_error("no endpoint".into());
+    match fx.ev_rx.try_recv() {
+        Ok(AudioEvent::DeviceError {
+            message,
+            voice_token,
+        }) => {
+            assert_eq!(message, "no endpoint");
+            assert_eq!(voice_token, None, "no voice was ever requested");
+        }
+        other => panic!("expected DeviceError, got {other:?}"),
+    }
+    assert!(
+        fx.ev_rx.try_recv().is_err(),
+        "no TrackEnded without a voice"
+    );
+
+    // Play old (token 1), then transition to pending new (token 2). A device
+    // failure carries the newest requested token (2) in DeviceError and ends
+    // the audible old voice with TrackEnded { voice_token: 1 }.
+    let (tx_old, rx_old) = bounded(8);
+    fx.core.play(rx_old);
+    tx_old.send(chunk_of(2000, 0.5, 0.5)).unwrap();
+    let mut sink = Vec::new();
+    fx.render(1, &mut sink);
+    assert_eq!(fx.frames(), 240);
+
+    let (tx_new, rx_new) = bounded(8);
+    tx_new.send(chunk_of(1000, 1.0, 1.0)).unwrap();
+    assert!(
+        !fx.core.transition(rx_new, 100, 10),
+        "old fades, new pending"
+    );
+    fx.core.device_error("device lost".into());
+
+    match fx.ev_rx.try_recv() {
+        Ok(AudioEvent::DeviceError {
+            message,
+            voice_token,
+        }) => {
+            assert_eq!(message, "device lost");
+            assert_eq!(
+                voice_token,
+                Some(2),
+                "most recently requested (pending) token"
+            );
+        }
+        other => panic!("expected DeviceError, got {other:?}"),
+    }
+    match fx.ev_rx.try_recv() {
+        Ok(AudioEvent::TrackEnded { voice_token }) => {
+            assert_eq!(voice_token, 1, "audible old voice is the one that ended");
+        }
+        other => panic!("expected TrackEnded, got {other:?}"),
+    }
+    assert!(
+        fx.ev_rx.try_recv().is_err(),
+        "pending transition dropped without a second TrackEnded"
+    );
+    assert!(!fx.core.has_voice());
 }

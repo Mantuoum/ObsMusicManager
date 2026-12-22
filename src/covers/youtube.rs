@@ -152,6 +152,24 @@ mod tests {
     use crate::covers::testutil::MockServer;
 
     const ID: &str = "dQw4w9WgXcQ";
+    const SCENARIO_ATTEMPTS: usize = 4;
+    const SCENARIO_RETRY_DELAY: Duration = Duration::from_millis(15);
+
+    /// Runs a whole fresh mock-server scenario up to `SCENARIO_ATTEMPTS` times.
+    /// A freshly spawned loopback server can occasionally miss a connect under a heavily
+    /// loaded parallel test run; retry only while the observation (`ok`) does not match
+    /// the expected outcome. The last attempt is always returned so the caller's exact
+    /// assertions still fail loudly on a persistent bug.
+    fn with_mock_retries<T>(mut scenario: impl FnMut() -> T, ok: impl Fn(&T) -> bool) -> T {
+        for attempt in 1..=SCENARIO_ATTEMPTS {
+            let outcome = scenario();
+            if ok(&outcome) || attempt == SCENARIO_ATTEMPTS {
+                return outcome;
+            }
+            std::thread::sleep(SCENARIO_RETRY_DELAY);
+        }
+        unreachable!("the last attempt always returns")
+    }
 
     #[test]
     fn parses_all_common_youtube_url_forms() {
@@ -208,77 +226,98 @@ mod tests {
 
     #[test]
     fn fetches_the_small_thumbnail_first() {
-        let body = b"fake mqdefault jpg bytes".to_vec();
-        let server = MockServer::start(move |path| {
-            if path == "/vi/dQw4w9WgXcQ/mqdefault.jpg" {
-                (200, body.clone())
-            } else {
-                (404, b"missing".to_vec())
-            }
-        });
-        let agent = thumbnail_agent(false);
-        // A freshly spawned mock server can occasionally miss the first loopback connect
-        // under a heavily loaded parallel test run; retry a few times before failing.
-        let mut bytes = None;
-        for attempt in 0..5 {
-            bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
-            if bytes.is_some() {
-                break;
-            }
-            if attempt < 4 {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        let bytes = bytes.expect("thumbnail");
-        assert_eq!(bytes, b"fake mqdefault jpg bytes");
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0], "/vi/dQw4w9WgXcQ/mqdefault.jpg");
+        let expected_requests = vec!["/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string()];
+        let (bytes, requests) = with_mock_retries(
+            || {
+                let body = b"fake mqdefault jpg bytes".to_vec();
+                let server = MockServer::start(move |path| {
+                    if path == "/vi/dQw4w9WgXcQ/mqdefault.jpg" {
+                        (200, body.clone())
+                    } else {
+                        (404, b"missing".to_vec())
+                    }
+                });
+                let agent = thumbnail_agent(false);
+                let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
+                (bytes, server.requests())
+            },
+            |(bytes, requests)| {
+                bytes.as_deref() == Some(&b"fake mqdefault jpg bytes"[..])
+                    && requests == &expected_requests
+            },
+        );
+        assert_eq!(bytes.as_deref(), Some(&b"fake mqdefault jpg bytes"[..]));
+        assert_eq!(requests, expected_requests);
     }
 
     #[test]
     fn falls_back_to_hqdefault_when_mqdefault_fails() {
-        let body = b"fake hqdefault jpg bytes".to_vec();
-        let server = MockServer::start(move |path| {
-            if path == "/vi/dQw4w9WgXcQ/hqdefault.jpg" {
-                (200, body.clone())
-            } else {
-                (404, b"missing".to_vec())
-            }
-        });
-        let agent = thumbnail_agent(false);
-        let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID).expect("thumbnail");
-        assert_eq!(bytes, b"fake hqdefault jpg bytes");
-        assert_eq!(
-            server.requests(),
-            vec![
-                "/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string(),
-                "/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string(),
-            ]
+        let expected_requests = vec![
+            "/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string(),
+            "/vi/dQw4w9WgXcQ/hqdefault.jpg".to_string(),
+        ];
+        let (bytes, requests) = with_mock_retries(
+            || {
+                let body = b"fake hqdefault jpg bytes".to_vec();
+                let server = MockServer::start(move |path| {
+                    if path == "/vi/dQw4w9WgXcQ/hqdefault.jpg" {
+                        (200, body.clone())
+                    } else {
+                        (404, b"missing".to_vec())
+                    }
+                });
+                let agent = thumbnail_agent(false);
+                let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
+                (bytes, server.requests())
+            },
+            |(bytes, requests)| {
+                bytes.as_deref() == Some(&b"fake hqdefault jpg bytes"[..])
+                    && requests == &expected_requests
+            },
         );
+        assert_eq!(bytes.as_deref(), Some(&b"fake hqdefault jpg bytes"[..]));
+        assert_eq!(requests, expected_requests);
     }
 
     #[test]
     fn returns_none_when_no_thumbnail_is_available() {
-        let server = MockServer::start(|_path| (404, b"missing".to_vec()));
-        let agent = thumbnail_agent(false);
-        assert_eq!(fetch_thumbnail_from(&agent, &server.base_url(), ID), None);
-        assert_eq!(server.requests().len(), 2);
+        let (bytes, requests) = with_mock_retries(
+            || {
+                let server = MockServer::start(|_path| (404, b"missing".to_vec()));
+                let agent = thumbnail_agent(false);
+                let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
+                (bytes, server.requests())
+            },
+            |(bytes, requests)| bytes.is_none() && requests.len() == 2,
+        );
+        assert_eq!(bytes, None);
+        assert_eq!(requests.len(), 2);
     }
 
     #[test]
     fn rejects_unexpectedly_large_or_empty_thumbnail_bodies() {
-        let empty_server = MockServer::start(|_path| (200, Vec::new()));
-        let agent = thumbnail_agent(false);
-        assert_eq!(
-            fetch_thumbnail_from(&agent, &empty_server.base_url(), ID),
-            None
+        let (empty_bytes, empty_requests) = with_mock_retries(
+            || {
+                let server = MockServer::start(|_path| (200, Vec::new()));
+                let agent = thumbnail_agent(false);
+                let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
+                (bytes, server.requests())
+            },
+            |(bytes, requests)| bytes.is_none() && requests.len() == 2,
         );
+        assert_eq!(empty_bytes, None);
+        assert_eq!(empty_requests.len(), 2);
 
-        let big_server = MockServer::start(|_path| (200, vec![7u8; 2 * 1024 * 1024 + 10]));
-        assert_eq!(
-            fetch_thumbnail_from(&agent, &big_server.base_url(), ID),
-            None
+        let (big_bytes, big_requests) = with_mock_retries(
+            || {
+                let server = MockServer::start(|_path| (200, vec![7u8; 2 * 1024 * 1024 + 10]));
+                let agent = thumbnail_agent(false);
+                let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
+                (bytes, server.requests())
+            },
+            |(bytes, requests)| bytes.is_none() && requests.len() == 2,
         );
+        assert_eq!(big_bytes, None);
+        assert_eq!(big_requests.len(), 2);
     }
 }

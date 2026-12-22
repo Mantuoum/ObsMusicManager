@@ -142,7 +142,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             para(k, pv, "OBS Studio 28 and newer include the WebSocket server the app talks to. It only watches the program scene and never touches your scenes, sources or audio except through the helper below."),
             bullet(k, pv, "Enable the server", "In OBS open Tools \u{2192} WebSocket Server Settings, tick \u{201c}Enable WebSocket Server\u{201d} and keep the port at 4455."),
             bullet(k, pv, "Set a password", "Type a password in the same dialog, then enter the host (127.0.0.1), port and password in Settings \u{2192} OBS and press Save OBS settings."),
-            bullet(k, pv, "Reconnects automatically", "If OBS restarts or is closed, music keeps playing and the app reconnects in the background. The status bar shows OBS connected / OBS offline."),
+            bullet(k, pv, "Reconnects automatically", "If OBS restarts or is closed, music keeps playing and the app reconnects in the background. The status bar shows OBS connected \u{00b7} WebSocket {version} when connected (the obs-websocket protocol version, not the OBS Studio version) or OBS offline."),
             bullet(k, pv, "Program scene only", "Studio Mode preview does not trigger playlist changes \u{2014} only the scene actually on air does."),
         ],
     );
@@ -182,7 +182,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         vec![
             bullet(k, pv, "One playlist per scene", "Every OBS scene gets its own playlist automatically \u{2014} just add tracks to it. There is nothing to create, assign or delete. The playlist is always named after its OBS scene. A scene whose playlist is empty stays silent."),
             bullet(k, pv, "Edit the playlist", "The Scene Playlist panel shows the playlist of the selected scene. Choose what happens when the scene becomes active: Fresh track, Resume where it left off, or Restart playlist. Shuffle / Ordered and Paused live in the transport bar; the Pause/Play icon in the transport shows the paused state."),
-            bullet(k, pv, "Add, reorder, remove", "Drag library tracks (or the current multi-selection) onto the Scene Playlist panel to add them, and drag playlist items to reorder them (the \u{2191}/\u{2193} buttons still work). Remove items with \u{00d7}. The same track can live in any number of playlists."),
+            bullet(k, pv, "Add, reorder, remove", "Drag library tracks (or the current multi-selection) onto the Scene Playlist panel to add them, and drag playlist items to reorder them (the \u{2191}/\u{2193} buttons still work). Keyboard users can reorder a selected playlist item with Alt+\u{2191} / Alt+\u{2193} in both List and Box views. Remove items with \u{00d7}. The same track can live in any number of playlists."),
             bullet(k, pv, "Select & clear", "Click an item in Scene Playlist to select/highlight it; click empty space in the panel or press Esc to clear the selection. Clicking empty space in Library or pressing Esc clears the library selection too."),
             bullet(k, pv, "Shuffle & Ordered", "Shuffle uses a bag: every item plays once per cycle, and across a cycle boundary the track just played never comes next (unless it is the only item). Ordered plays the list top to bottom and wraps around."),
             bullet(k, pv, "Pause persists", "A paused playlist stays silent whenever its scene returns, until you unpause it from the transport bar. Switching modes keeps the current track playing."),
@@ -202,7 +202,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             bullet(k, pv, "List and Box views", "Settings \u{2192} Appearance switches the Library and Scene Playlist between List (rows with a small cover) and Box (a cover-card grid). Covers are requested lazily as items become visible."),
             bullet(k, pv, "Item scale", "Settings \u{2192} Appearance has one Item scale selector \u{2014} Small, Mid (default) or Large \u{2014} shared by the Library and Scene Playlist panels: rows, cards, covers, titles, tags and metadata resize together. The change applies immediately and is saved in settings."),
             bullet(k, pv, "Remove tracks", "Delete removes the selected tracks from the library and from every playlist. Audio files on disk are never touched."),
-            bullet(k, pv, "Themes (built-in + custom)", "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes in Settings \u{2192} Appearance. Import a theme JSON file, create a template, reload, or delete a custom theme. Custom themes live in config/themes/*.json using the same palette tokens; the chosen theme is saved in settings.json."),
+            bullet(k, pv, "Themes (built-in + custom)", "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes in Settings \u{2192} Appearance. Import a theme JSON file, create a template, reload, or delete a custom theme from the Custom themes list below the cards (deleting asks for confirmation). Custom themes live in config/themes/*.json using the same palette tokens; the chosen theme is saved in settings.json."),
         ],
     );
 

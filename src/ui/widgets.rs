@@ -167,6 +167,11 @@ ic!(
     r#"<path d="M8 2.6l6 10.6H2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 6.4v2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.2" r="0.8" fill="currentColor"/>"#
 );
 ic!(
+    ERROR,
+    "omm-error",
+    r#"<circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M6.1 6.1l3.8 3.8M9.9 6.1l-3.8 3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+ic!(
     HEADPHONES,
     "omm-headphones",
     r#"<path d="M3 9.4V8a5 5 0 0110 0v1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><rect x="2.2" y="8.8" width="2.8" height="4.4" rx="1.2" fill="currentColor"/><rect x="11" y="8.8" width="2.8" height="4.4" rx="1.2" fill="currentColor"/>"#

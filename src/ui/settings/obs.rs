@@ -41,7 +41,8 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
         if obs.version.is_empty() {
             "Connected to OBS".to_string()
         } else {
-            format!("Connected to OBS {}", obs.version)
+            // `obs.version` is the obs-websocket protocol version, not the OBS Studio version.
+            format!("Connected to OBS (WebSocket {})", obs.version)
         }
     } else {
         "Not connected".to_string()

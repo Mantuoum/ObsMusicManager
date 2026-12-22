@@ -68,8 +68,9 @@ pub struct ImportOutcome {
     /// Unsupported extensions (or a path without an extension), including unsupported
     /// files found inside scanned directories.
     pub unsupported: usize,
-    /// Missing paths, unreadable entries, non-file entries, or directories skipped by
-    /// the depth cap. Plain directory inputs are not counted here: they are expanded.
+    /// Missing paths, unreadable entries, non-file entries, directories skipped by
+    /// the depth cap, or symbolic-link/junction folder inputs. Plain directory inputs
+    /// are not counted here: they are expanded.
     pub not_files: usize,
 }
 
@@ -115,7 +116,8 @@ pub struct LocalScan {
     pub files: Vec<ScannedLocalFile>,
     /// Unsupported extensions (or files without an extension).
     pub unsupported: usize,
-    /// Missing paths, unreadable entries, non-file entries and over-deep folders.
+    /// Missing paths, unreadable entries, non-file entries, over-deep folders and
+    /// symbolic-link/junction folder inputs.
     pub not_files: usize,
     /// Short labels/reasons for up to [`MAX_SKIPPED_EXAMPLES`] skipped paths.
     pub skipped_examples: Vec<String>,
@@ -179,8 +181,12 @@ enum ScanWork {
 /// Recursively expand one directory input using an explicit stack (no recursion).
 fn scan_directory(root: &Path, state: &mut ScanState) {
     // Never follow a symlinked/junction root: a directory input must be a real directory.
+    // Count it as skipped so the user sees why a symlinked folder import added nothing.
     match fs::symlink_metadata(root) {
-        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            state.skip_not_file(root, "symbolic link or junction is not followed");
+            return;
+        }
         Ok(_) => {}
         Err(_) => {
             state.skip_not_file(root, "missing or unreadable");
@@ -267,9 +273,11 @@ fn scan_directory(root: &Path, state: &mut ScanState) {
 /// Scan local audio files and/or directories without mutating a library. Directories
 /// are scanned recursively (nested folders and multiple roots), entries sorted
 /// case-insensitively by file name for a deterministic order. Symbolic links/junctions
-/// to directories are never followed; canonical directory paths already visited during
-/// one traversal are skipped; nesting is capped at [`MAX_SCAN_DEPTH`]. Supported files
-/// carry their probed duration. Runs on a worker thread in the engine.
+/// to directories are never followed: a directory input that is itself a symbolic link
+/// or junction is skipped as not_files with an example, and nested ones are ignored;
+/// canonical directory paths already visited during one traversal are skipped; nesting
+/// is capped at [`MAX_SCAN_DEPTH`]. Supported files carry their probed duration. Runs on
+/// a worker thread in the engine.
 pub fn scan_local_audio(paths: &[PathBuf]) -> LocalScan {
     let mut state = ScanState::default();
     for path in paths {
@@ -1143,21 +1151,52 @@ mod tests {
         );
 
         if created_junction {
-            // A junction root may resolve to its target, but the junction cycle inside it
-            // must never be re-entered.
+            // A junction folder input is reported as skipped, not silently ignored, and
+            // its target is never descended.
+            let scan_j = scan_local_audio(std::slice::from_ref(&junction_link));
+            assert!(
+                scan_j.files.is_empty(),
+                "junction target is never descended"
+            );
+            assert_eq!(scan_j.not_files, 1);
+            assert_eq!(scan_j.skipped(), 1);
+            assert!(
+                scan_j
+                    .skipped_examples
+                    .iter()
+                    .any(|e| e.contains("loop-junction")
+                        && e.contains("symbolic link or junction is not followed")),
+                "{:?}",
+                scan_j.skipped_examples
+            );
             let mut libj = Library::default();
             let outj = import_local_files(&mut libj, std::slice::from_ref(&junction_link));
-            assert!(outj.added <= 1);
+            assert_eq!(outj.added, 0);
             assert_eq!(outj.duplicates, 0);
-            assert_eq!(libj.tracks.len(), outj.added);
+            assert_eq!(outj.not_files, 1);
+            assert!(libj.tracks.is_empty());
         }
 
         if created {
-            // A symlinked directory input is not followed either.
+            // A symlinked directory input is not followed either, and is reported as
+            // skipped with an example instead of failing silently.
+            let scan2 = scan_local_audio(std::slice::from_ref(&loop_link));
+            assert!(
+                scan2.files.is_empty(),
+                "symlinked folder is never descended"
+            );
+            assert_eq!(scan2.not_files, 1);
+            assert_eq!(scan2.skipped(), 1);
+            assert!(
+                scan2.skipped_examples.iter().any(|e| e.contains("loop")
+                    && e.contains("symbolic link or junction is not followed")),
+                "{:?}",
+                scan2.skipped_examples
+            );
             let mut lib2 = Library::default();
             let out2 = import_local_files(&mut lib2, std::slice::from_ref(&loop_link));
             assert_eq!(out2.added, 0);
-            assert_eq!(out2.not_files, 0);
+            assert_eq!(out2.not_files, 1);
             assert!(lib2.tracks.is_empty());
 
             // A symlink pointing at a regular file is still a valid file reference.
@@ -1177,6 +1216,61 @@ mod tests {
         // When the environment cannot create symlinks (Windows without privilege), the
         // plain-directory half above still runs; cycle safety is also enforced by the
         // canonical-path visited set and the depth cap.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder input that is itself a symlink or junction (not just a link found inside
+    /// a scanned folder) must be reported as skipped: `not_files` increments and an
+    /// example explains why, while the target folder is never descended.
+    #[test]
+    fn import_top_level_symlinked_or_junction_folder_is_skipped_and_counted() {
+        let root = temp_dir("symlink-root");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let song = real.join("song.mp3");
+        fs::write(&song, b"tone").unwrap();
+
+        // Symlinks need a privilege on Windows; junctions do not, so try both (the
+        // short-circuit means only one link is created).
+        let link = root.join("linked-folder");
+        let created = try_create_dir_symlink(&real, &link) || try_create_dir_junction(&real, &link);
+        if !created {
+            // Environment cannot create links at all; nothing to exercise here.
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let scan = scan_local_audio(std::slice::from_ref(&link));
+        assert!(
+            scan.files.is_empty(),
+            "linked folder target is not descended"
+        );
+        assert_eq!(scan.not_files, 1);
+        assert_eq!(scan.unsupported, 0);
+        assert_eq!(scan.skipped(), 1);
+        assert!(
+            scan.skipped_examples
+                .iter()
+                .any(|e| e.contains("linked-folder")
+                    && e.contains("symbolic link or junction is not followed")),
+            "{:?}",
+            scan.skipped_examples
+        );
+
+        let mut lib = Library::default();
+        let out = import_local_files(&mut lib, std::slice::from_ref(&link));
+        assert_eq!(out.added, 0);
+        assert_eq!(out.not_files, 1);
+        assert_eq!(out.skipped(), 1);
+        assert!(lib.tracks.is_empty());
+
+        // The real folder beside the link still imports normally.
+        let mut lib_real = Library::default();
+        let out_real = import_local_files(&mut lib_real, std::slice::from_ref(&real));
+        assert_eq!(out_real.added, 1);
+        assert_eq!(out_real.not_files, 0);
+        assert_eq!(lib_real.tracks[0].source, TrackSource::Local { path: song });
+
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -39,6 +39,8 @@ const YT_PLAYLIST_CAP: usize = 300;
 const COVER_SIZE: u32 = 96;
 /// Covers kept in memory; the oldest inserted entry is evicted first.
 const COVER_CACHE_CAP: usize = 64;
+/// Recent transient notices kept for the UI (oldest→newest).
+const MAX_RECENT_NOTICES: usize = 8;
 
 pub(crate) type SnapSlot = Arc<Mutex<Arc<Snapshot>>>;
 
@@ -83,6 +85,10 @@ struct Current {
     base_offset_ms: u64,
     /// Monotonic id of this source; stale source failures are ignored by generation.
     generation: u64,
+    /// Voice token mirrored from the mixer: increments on every `Play` and
+    /// `Transition` sent, so `TrackEnded`/`DeviceError` can be matched to the
+    /// voice the engine currently believes is loaded.
+    voice_token: u64,
 }
 
 /// Which persisted documents need writing.
@@ -116,6 +122,8 @@ pub(crate) struct Engine {
     ytdlp_install: Option<YtdlpInstallView>,
     custom_themes: Vec<CustomTheme>,
     notice: Option<Notice>,
+    /// Bounded history of recent notices, oldest→newest (includes `notice`).
+    recent_notices: VecDeque<Notice>,
 
     // ----- runtime state -----
     /// Monotonic sequence for `notice` (starts at 1).
@@ -133,16 +141,8 @@ pub(crate) struct Engine {
     live_scene: Option<String>,
     /// Voice loaded in the audio worker.
     current: Option<Current>,
-    /// The only `TrackEnded` the engine ever expects without an active voice: the
-    /// mixer emits exactly one right after a `DeviceError` that hit an active voice.
-    /// That end may arrive after a command already started a new voice, so it is
-    /// swallowed before `current` is consulted.
-    ///
-    /// Everything else needs no stale tracking: `Play` replaces an active voice
-    /// silently (no `TrackEnded`), and `Stop` is only sent when the engine is going
-    /// silent (its single `TrackEnded` arrives while `current` is `None` and is
-    /// ignored).
-    stale_ends: u32,
+    /// Next voice token for `Play`/`Transition`; mirrors the mixer's counter.
+    next_voice_token: u64,
     /// Source failure recorded for the current voice (generation, message).
     pending_source_error: Option<(u64, String)>,
     /// Consecutive track failures since the last natural end / user play / scene change.
@@ -308,6 +308,7 @@ impl Engine {
             ytdlp_install: None,
             custom_themes: Vec::new(),
             notice: None,
+            recent_notices: VecDeque::new(),
             notice_seq: 1,
             cover_inflight: HashSet::new(),
             cover_missing: HashSet::new(),
@@ -316,7 +317,7 @@ impl Engine {
             runtimes: HashMap::new(),
             live_scene: None,
             current: None,
-            stale_ends: 0,
+            next_voice_token: 0,
             pending_source_error: None,
             consecutive_failures: 0,
             manual_stopped: false,
@@ -459,6 +460,7 @@ impl Engine {
             ytdlp_install: self.ytdlp_install.clone(),
             custom_themes: self.custom_themes.clone(),
             notice: self.notice.clone(),
+            recent_notices: self.recent_notices.iter().cloned().collect(),
         }
     }
 
@@ -656,11 +658,16 @@ impl Engine {
             NoticeLevel::Error => "error",
         };
         self.log(log_level, message.clone());
-        self.notice = Some(Notice {
+        let notice = Notice {
             seq,
             level,
             message,
-        });
+        };
+        self.recent_notices.push_back(notice.clone());
+        while self.recent_notices.len() > MAX_RECENT_NOTICES {
+            self.recent_notices.pop_front();
+        }
+        self.notice = Some(notice);
     }
 
     // ------------------------------------------------------------------ fades
@@ -898,6 +905,12 @@ impl Engine {
             });
         let rx = source::spawn_stream(input, start_ms, src_tx);
 
+        // Every `Play` or `Transition` sent opens a new engine-tracked voice and
+        // carries the next monotonic token; the mixer assigns the same counter
+        // in command order, so audio events can be matched back to `current`.
+        self.next_voice_token = self.next_voice_token.wrapping_add(1);
+        let voice_token = self.next_voice_token;
+
         if paused {
             // Set the pause gate before Play: the mixer keeps the gate across Play,
             // so the new voice starts frozen without playing a few milliseconds.
@@ -926,6 +939,7 @@ impl Engine {
             track_id,
             base_offset_ms: start_ms,
             generation,
+            voice_token,
         });
         self.playback.state = if paused {
             PlayState::Paused
@@ -1418,15 +1432,15 @@ impl Engine {
     fn cmd_add_youtube_url(&mut self, url: String) {
         let url = url.trim().to_string();
         if url.is_empty() {
-            self.log("warn", "YouTube URL is empty");
+            self.set_notice(NoticeLevel::Warning, "YouTube URL is empty");
             return;
         }
         if self.library.has_youtube_url(&url) {
-            self.log("info", format!("Already in library: {url}"));
+            self.set_notice(NoticeLevel::Info, format!("Already in library: {url}"));
             return;
         }
         if self.pending_jobs.values().any(|u| u == &url) {
-            self.log("info", format!("Already resolving: {url}"));
+            self.set_notice(NoticeLevel::Info, format!("Already resolving: {url}"));
             return;
         }
         let job_id = self.next_job_id;
@@ -1487,7 +1501,7 @@ impl Engine {
                     target
                 };
                 if self.library.has_youtube_url(target) {
-                    self.log("info", format!("Already in library: {target}"));
+                    self.set_notice(NoticeLevel::Info, format!("Already in library: {target}"));
                     return;
                 }
                 match lib_logic::add_youtube_track(
@@ -1504,9 +1518,15 @@ impl Engine {
                             .track(id)
                             .map(|t| t.title.clone())
                             .unwrap_or_else(|| title.clone());
-                        self.log("info", format!("Added YouTube track \"{shown}\""));
+                        self.set_notice(
+                            NoticeLevel::Success,
+                            format!("Added YouTube track \"{shown}\""),
+                        );
                     }
-                    None => self.log("warn", format!("YouTube URL could not be added: {target}")),
+                    None => self.set_notice(
+                        NoticeLevel::Warning,
+                        format!("YouTube URL could not be added: {target}"),
+                    ),
                 }
             }
             Ok(YoutubeInfo::Playlist { title, entries }) => {
@@ -1522,10 +1542,20 @@ impl Engine {
                 } else if total > added {
                     suffix = format!(" ({total} entries, {} skipped)", total - added);
                 }
-                self.log(
-                    "info",
-                    format!("Added {added} tracks from YouTube playlist \"{title}\"{suffix}"),
-                );
+                if added > 0 {
+                    self.set_notice(
+                        NoticeLevel::Success,
+                        format!(
+                            "Added {} from YouTube playlist \"{title}\"{suffix}",
+                            plural(added, "track")
+                        ),
+                    );
+                } else {
+                    self.set_notice(
+                        NoticeLevel::Info,
+                        format!("No new tracks added from YouTube playlist \"{title}\"{suffix}"),
+                    );
+                }
             }
             Err(message) => {
                 // Resolver problems become an error notice (full text) and a log line;
@@ -1638,9 +1668,9 @@ impl Engine {
             .iter()
             .filter(|t| t.group_id == Some(gid))
             .count();
-        self.log(
-            "info",
-            format!("Created group \"{gname}\" ({})", plural(count, "track")),
+        self.set_notice(
+            NoticeLevel::Success,
+            format!("Created group \"{gname}\" with {}", plural(count, "track")),
         );
     }
 
@@ -2178,25 +2208,34 @@ impl Engine {
 
     fn handle_audio_event(&mut self, ev: AudioEvent) {
         match ev {
-            AudioEvent::TrackEnded => self.handle_track_ended(),
+            AudioEvent::TrackEnded { voice_token } => self.handle_track_ended(voice_token),
             AudioEvent::DeviceStarted { name } => {
                 self.audio.device_name = name.clone();
                 self.audio.device_ok = true;
                 self.audio.message = None;
                 self.log("info", format!("Audio output started: {name}"));
             }
-            AudioEvent::DeviceError { message } => {
+            AudioEvent::DeviceError {
+                message,
+                voice_token,
+            } => {
                 self.audio.device_ok = false;
                 self.audio.message = Some(message.clone());
                 self.log("error", format!("Audio device error: {message}"));
                 // A device loss also ends the active voice: the mixer emits
                 // DeviceError and, if a voice was active, exactly one TrackEnded
                 // right after (and then goes idle). Treat that as a stop — not a
-                // track failure and not a reason to retry Play here. Because the
-                // TrackEnded may only be processed after another command already
-                // started a new voice, it is counted and swallowed.
-                if self.current.take().is_some() {
-                    self.stale_ends = self.stale_ends.saturating_add(1);
+                // track failure and not a reason to retry Play here — but only
+                // when the error belongs to the voice the engine currently
+                // tracks. A stale error (a newer Play/Transition already started
+                // another voice) must not touch `current`/playback; its
+                // DeviceStarted/next track events will settle state.
+                let matches_current = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|cur| Some(cur.voice_token) == voice_token);
+                if matches_current {
+                    self.current.take();
                     self.pending_source_error = None;
                     self.clear_playback_track();
                     // Keep playlist_id / scene so a scene change, Next or unpause can
@@ -2228,16 +2267,16 @@ impl Engine {
         }
     }
 
-    fn handle_track_ended(&mut self) {
-        // The one TrackEnded that can arrive without being the end of `current`'s
-        // voice: the mixer's guaranteed end right after a DeviceError that hit an
-        // active voice. Swallow it.
-        if self.stale_ends > 0 {
-            self.stale_ends -= 1;
+    fn handle_track_ended(&mut self, voice_token: u64) {
+        // No active voice (a `Stop` fade finished, a duplicate, or a late event)
+        // or a stale end from a voice that was already replaced: ignore it.
+        let is_current = self
+            .current
+            .as_ref()
+            .is_some_and(|cur| cur.voice_token == voice_token);
+        if !is_current {
             return;
         }
-        // No active voice (a `Stop` fade finished, a duplicate, or a late event):
-        // nothing to advance.
         let Some(cur) = self.current.take() else {
             return;
         };
@@ -2323,7 +2362,7 @@ impl Engine {
                 self.obs.connected = true;
                 self.obs.version = version.clone();
                 self.obs.error = None;
-                self.log("info", format!("Connected to OBS {version}"));
+                self.log("info", format!("Connected to OBS (WebSocket {version})"));
             }
             ObsEvent::Disconnected { reason } => {
                 // While OBS is unreachable the worker retries with backoff and
@@ -2510,6 +2549,7 @@ pub(crate) mod test_support {
                 ytdlp_install: None,
                 custom_themes: Vec::new(),
                 notice: None,
+                recent_notices: VecDeque::new(),
                 notice_seq: 1,
                 cover_inflight: HashSet::new(),
                 cover_missing: HashSet::new(),
@@ -2518,7 +2558,7 @@ pub(crate) mod test_support {
                 runtimes: HashMap::new(),
                 live_scene: None,
                 current: None,
-                stale_ends: 0,
+                next_voice_token: 0,
                 pending_source_error: None,
                 consecutive_failures: 0,
                 manual_stopped: false,

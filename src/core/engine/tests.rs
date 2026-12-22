@@ -97,6 +97,23 @@ fn set_frames(engine: &mut Engine, frames: u64) {
     engine.frames_played.store(frames, Ordering::Relaxed);
 }
 
+/// Emits `AudioEvent::TrackEnded` for the engine's current voice (natural end).
+fn end_voice(engine: &mut Engine) {
+    let voice_token = engine
+        .current
+        .as_ref()
+        .expect("no current voice to end")
+        .voice_token;
+    engine.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded { voice_token }));
+}
+
+/// Emits `AudioEvent::TrackEnded` with a token that matches no current voice.
+fn stale_end(engine: &mut Engine) {
+    engine.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: u64::MAX,
+    }));
+}
+
 /// Extract the kinds of the queued audio commands for compact assertions.
 fn audio_kinds(w: &TestWiring) -> Vec<&'static str> {
     w.audio_cmds()
@@ -334,12 +351,11 @@ fn scene_switch_saves_position_and_resume_continues() {
     // The new track's Transition (crossfade 500 ms) replaces the old voice
     // without a Stop.
     assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
-    assert_eq!(e.stale_ends, 0);
 
     // Replacing a voice emits no TrackEnded in the mixer, so the very next
     // TrackEnded is the new voice's own natural end (playlist 2 has one item,
     // so it repeats it).
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(
         e.playback.track_id,
         Some(102),
@@ -794,7 +810,7 @@ fn ordered_next_prev_stop_and_wrap() {
     assert_eq!(audio_kinds(&w), vec!["stop"]);
 
     // The Stop-induced TrackEnded is swallowed.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    stale_end(&mut e);
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert!(audio_kinds(&w).is_empty());
 
@@ -834,7 +850,7 @@ fn stop_then_toggle_pause_starts_per_on_enter() {
         })
     );
     assert_eq!(audio_kinds(&w), vec!["stop"]);
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stale Stop end
+    stale_end(&mut e); // stale Stop end
 
     // TogglePause on a stopped live playlist: not paused flag, starts per on_enter
     // (Resume → 101 at 10 s).
@@ -921,7 +937,7 @@ fn stop_then_scene_change_and_back_starts_again() {
     e.handle_command(Command::Stop);
     assert_eq!(e.playback.state, PlayState::Stopped);
     let _ = audio_kinds(&w);
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stale
+    stale_end(&mut e); // stale
 
     // Same scene notification doesn't restart.
     e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
@@ -1243,7 +1259,7 @@ fn natural_track_end_advances_and_stale_source_failure_is_ignored() {
     assert!(e.pending_source_error.is_none());
 
     // TrackEnded with no failure → natural end → next track.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.state, PlayState::Playing);
     assert_eq!(e.playback.track_id, Some(102));
     assert!(e.playback.last_error.is_none());
@@ -1254,9 +1270,9 @@ fn natural_track_end_advances_and_stale_source_failure_is_ignored() {
     );
 
     // Natural end keeps wrapping.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.track_id, Some(103));
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.track_id, Some(101));
     assert_eq!(e.consecutive_failures, 0);
 }
@@ -1287,7 +1303,7 @@ fn failure_skips_to_next_then_stops_after_all_failed() {
         },
     });
     assert_eq!(e.pending_source_error.as_ref().map(|(g, _)| *g), Some(gen));
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.consecutive_failures, 1);
     assert_eq!(e.playback.last_error.as_deref(), Some("yt-dlp exploded"));
     assert_eq!(e.playback.state, PlayState::Playing);
@@ -1306,7 +1322,7 @@ fn failure_skips_to_next_then_stops_after_all_failed() {
             message: "decode error".into(),
         },
     });
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.consecutive_failures, 2);
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert_eq!(e.playback.track_id, None);
@@ -1348,12 +1364,12 @@ fn failure_counter_resets_on_natural_end_and_scene_change() {
             message: "boom".into(),
         },
     });
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.consecutive_failures, 1);
     assert_eq!(e.playback.track_id, Some(102));
 
     // 102 ends naturally → counter resets.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.consecutive_failures, 0);
     assert_eq!(e.playback.track_id, Some(101));
     assert_eq!(
@@ -1370,7 +1386,7 @@ fn failure_counter_resets_on_natural_end_and_scene_change() {
             message: "boom2".into(),
         },
     });
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.consecutive_failures, 1);
     e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
         scene: "Other".into(),
@@ -1407,13 +1423,105 @@ fn failure_on_last_remaining_track_stops_when_nothing_playable() {
             message: "gone".into(),
         },
     });
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     // playable_count is now 0 → limit 1 → failure 1 stops with All tracks failed.
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert!(logs_contain(&e, "All tracks failed"));
 }
 
 // ------------------------------------------------------------------ audio device events
+
+#[test]
+fn stale_device_error_and_track_ended_do_not_stop_a_newer_voice() {
+    let dir = TestDir::new("device-race");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    let old_token = e.current.as_ref().unwrap().voice_token;
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    let _ = audio_kinds(&w);
+
+    // Engine issues a new Play (Next) before it drains the old voice's device
+    // failure: `current` moves to the new voice with a fresh token.
+    e.handle_command(Command::Next);
+    assert_eq!(e.playback.track_id, Some(102));
+    let new_token = e.current.as_ref().unwrap().voice_token;
+    assert_ne!(
+        new_token, old_token,
+        "every Play/Transition takes a new token"
+    );
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+
+    // The queued old DeviceError carries the OLD voice token: audio status is
+    // updated/logged, but the new current voice keeps playing in the UI.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::DeviceError {
+        message: "endpoint lost".into(),
+        voice_token: Some(old_token),
+    }));
+    assert!(!e.audio.device_ok);
+    assert_eq!(e.audio.message.as_deref(), Some("endpoint lost"));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.current.as_ref().map(|c| c.voice_token), Some(new_token));
+    assert!(logs_contain(&e, "Audio device error: endpoint lost"));
+    assert!(!logs_contain(
+        &e,
+        "Playback stopped because the audio device failed"
+    ));
+
+    // A `None` token (no voice ever requested) is stale as well.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::DeviceError {
+        message: "no voice".into(),
+        voice_token: None,
+    }));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.current.as_ref().map(|c| c.voice_token), Some(new_token));
+
+    // The old voice's TrackEnded is ignored as stale too.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: old_token,
+    }));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.current.as_ref().map(|c| c.voice_token), Some(new_token));
+    assert!(
+        audio_kinds(&w).is_empty(),
+        "no restart / advance triggered by the stale end"
+    );
+
+    // A DeviceError matching the new voice still stops playback as before.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::DeviceError {
+        message: "new endpoint lost".into(),
+        voice_token: Some(new_token),
+    }));
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.playback.track_id, None);
+    assert_eq!(e.playback.playlist_id, Some(1));
+    assert!(e.current.is_none());
+    assert!(logs_contain(
+        &e,
+        "Playback stopped because the audio device failed"
+    ));
+    // Its TrackEnded (and the old one) are ignored once the voice is gone.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: new_token,
+    }));
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: old_token,
+    }));
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert!(audio_kinds(&w).is_empty());
+}
 
 #[test]
 fn device_started_and_error_update_audio_view() {
@@ -1440,9 +1548,11 @@ fn device_started_and_error_update_audio_view() {
     assert!(logs_contain(&e, "Audio output started"));
 
     // Device loss while a voice is active: stop the voice, do NOT count a failure,
-    // do NOT start the next track. The TrackEnded the worker emits is swallowed.
+    // do NOT start the next track. The following TrackEnded is ignored by token.
+    let active_token = e.current.as_ref().unwrap().voice_token;
     e.handle_internal(InternalEvent::Audio(AudioEvent::DeviceError {
         message: "device removed".into(),
+        voice_token: Some(active_token),
     }));
     assert!(!e.audio.device_ok);
     assert_eq!(e.audio.message.as_deref(), Some("device removed"));
@@ -1451,11 +1561,9 @@ fn device_started_and_error_update_audio_view() {
     assert_eq!(e.playback.playlist_id, Some(1));
     assert_eq!(e.consecutive_failures, 0);
     assert_eq!(e.playback.last_error, None);
-    assert_eq!(e.stale_ends, 1);
     assert!(logs_contain(&e, "Audio device error: device removed"));
 
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
-    assert_eq!(e.stale_ends, 0);
+    stale_end(&mut e);
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert!(
         audio_kinds(&w).is_empty(),
@@ -1475,14 +1583,11 @@ fn device_started_and_error_update_audio_view() {
     // DeviceError with no active voice: just updates the audio view.
     e.handle_command(Command::Stop);
     let _ = audio_kinds(&w);
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stale stop end
+    stale_end(&mut e); // stale stop end
     e.handle_internal(InternalEvent::Audio(AudioEvent::DeviceError {
         message: "gone".into(),
+        voice_token: None,
     }));
-    assert_eq!(
-        e.stale_ends, 0,
-        "no voice was active → no TrackEnded to expect"
-    );
     assert_eq!(e.playback.state, PlayState::Stopped);
 }
 
@@ -1510,7 +1615,6 @@ fn replacing_a_voice_needs_no_stop_and_stale_ends_never_swallow_real_ends() {
 
     e.handle_command(Command::Next);
     assert_eq!(e.playback.track_id, Some(102));
-    assert_eq!(e.stale_ends, 0);
     assert_eq!(
         audio_kinds(&w),
         vec!["resume", "transition"],
@@ -1518,7 +1622,7 @@ fn replacing_a_voice_needs_no_stop_and_stale_ends_never_swallow_real_ends() {
     );
 
     // The very next TrackEnded belongs to the new voice → advances to 103.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.track_id, Some(103));
     let _ = audio_kinds(&w);
 
@@ -1526,12 +1630,11 @@ fn replacing_a_voice_needs_no_stop_and_stale_ends_never_swallow_real_ends() {
     e.handle_command(Command::Next); // 101
     e.handle_command(Command::Next); // 102
     assert_eq!(e.playback.track_id, Some(102));
-    assert_eq!(e.stale_ends, 0);
     assert_eq!(
         audio_kinds(&w),
         vec!["resume", "transition", "resume", "transition"]
     );
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(
         e.playback.track_id,
         Some(103),
@@ -1544,9 +1647,8 @@ fn replacing_a_voice_needs_no_stop_and_stale_ends_never_swallow_real_ends() {
     e.handle_command(Command::Stop);
     assert!(e.current.is_none());
     assert_eq!(audio_kinds(&w), vec!["stop"]);
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // fade-out end
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stray
-    assert_eq!(e.stale_ends, 0);
+    stale_end(&mut e); // fade-out end
+    stale_end(&mut e); // stray
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert_eq!(e.playback.track_id, None);
     assert!(!audio_kinds(&w).contains(&"play"), "nothing restarted");
@@ -1882,7 +1984,7 @@ fn remove_track_of_paused_live_playlist_stays_silent() {
     assert!(e.playlist(1).unwrap().paused, "pause flag persists");
     assert_eq!(audio_kinds(&w), vec!["stop"]);
     // Unpausing now starts the remaining track.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stale from stop
+    stale_end(&mut e); // stale from stop
     e.handle_command(Command::TogglePause);
     assert_eq!(e.playback.state, PlayState::Playing);
     assert_eq!(e.playback.track_id, Some(102));
@@ -2154,6 +2256,10 @@ fn group_commands() {
     assert_eq!(e.library.track(101).unwrap().group_id, Some(gid));
     assert_eq!(e.library.track(102).unwrap().group_id, Some(gid));
     assert!(e.dirty.library);
+    let notice = e.notice.clone().expect("group created notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "Created group \"Lo-fi\" with 2 tracks");
+    assert!(logs_contain(&e, "Created group \"Lo-fi\" with 2 tracks"));
 
     e.dirty.library = false;
     e.handle_command(Command::RenameGroup {
@@ -2209,6 +2315,35 @@ fn group_commands() {
     });
     e.handle_command(Command::DeleteGroup(77));
     assert!(!e.dirty.library);
+}
+
+#[test]
+fn create_group_notice_uses_deduplicated_name_and_plural() {
+    let dir = TestDir::new("group-notice");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    e.handle_command(Command::CreateGroup {
+        name: "Chill".into(),
+        track_ids: vec![101],
+    });
+    let notice = e.notice.clone().expect("first group notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "Created group \"Chill\" with 1 track");
+
+    // Same requested name again: the notice names the stored deduplicated group.
+    e.handle_command(Command::CreateGroup {
+        name: "Chill".into(),
+        track_ids: Vec::new(),
+    });
+    let notice = e.notice.clone().expect("deduplicated group notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "Created group \"Chill 2\" with 0 tracks");
+    assert_eq!(e.library.groups[1].name, "Chill 2");
 }
 
 // ------------------------------------------------------------------ settings & OBS commands
@@ -2421,11 +2556,10 @@ fn changing_output_device_while_playing_resumes_on_new_endpoint() {
         }),
         "a failed reopen can still resume from here"
     );
-    assert_eq!(e.stale_ends, 0, "SetDevice emits no TrackEnded");
 
     // The next TrackEnded is the restarted voice's own end → advances normally.
     set_frames(&mut e, 0); // mixer resets frames_played on Play
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.track_id, Some(102));
     let _ = audio_kinds(&w);
 
@@ -2458,7 +2592,7 @@ fn changing_output_device_while_playing_resumes_on_new_endpoint() {
     // Changing the device while nothing is loaded just sends SetDevice.
     e.handle_command(Command::Stop);
     let _ = audio_kinds(&w);
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // Stop fade end: ignored
+    stale_end(&mut e); // Stop fade end: ignored
     let mut s = e.settings.clone();
     s.output_device = Some("third".into());
     s.output_device_name = "Third".into();
@@ -2530,11 +2664,12 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
     assert!(audio_kinds(&w).is_empty());
 
     e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
-        version: "33.0.3".into(),
+        version: "5.5.0".into(),
     }));
     assert!(e.obs.connected);
-    assert_eq!(e.obs.version, "33.0.3");
+    assert_eq!(e.obs.version, "5.5.0");
     assert!(e.obs.error.is_none());
+    assert!(logs_contain(&e, "Connected to OBS (WebSocket 5.5.0)"));
     e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
         scenes: vec!["Scene 1".into(), "Scene 2".into()],
         current: Some("Scene 1".into()),
@@ -2556,7 +2691,7 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
 
     // Reconnect on the same scene: nothing restarts.
     e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
-        version: "33.0.3".into(),
+        version: "5.5.0".into(),
     }));
     assert!(e.obs.error.is_none());
     e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
@@ -2763,8 +2898,11 @@ fn youtube_video_resolution_adds_track_and_removes_job() {
     assert_eq!(t.channel.as_deref(), Some("Chan"));
     assert_eq!(t.duration_ms, Some(180_000));
     assert!(logs_contain(&e, "Added YouTube track \"My Video\""));
+    let notice = e.notice.clone().expect("added video notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "Added YouTube track \"My Video\"");
 
-    // Resolving the same URL again (still present) → no duplicate, logged.
+    // Resolving the same URL again (still present) → no duplicate, Info notice.
     e.dirty.library = false;
     e.handle_internal(InternalEvent::YoutubeResolved {
         url: "https://www.youtube.com/watch?v=v1".into(),
@@ -2777,6 +2915,48 @@ fn youtube_video_resolution_adds_track_and_removes_job() {
     });
     assert!(!e.dirty.library);
     assert!(logs_contain(&e, "Already in library"));
+    let notice = e.notice.clone().expect("duplicate resolved notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(
+        notice.message,
+        "Already in library: https://www.youtube.com/watch?v=v1"
+    );
+}
+
+#[test]
+fn youtube_duplicate_and_pending_urls_publish_info_notices() {
+    let dir = TestDir::new("yt-duplicate-url");
+    let lib = fixture(dir.path(), 1); // includes YouTube track 200 (https://youtu.be/test200)
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    // URL already in the library → Info notice, no resolve job.
+    let existing = "https://youtu.be/test200";
+    e.handle_command(Command::AddYoutubeUrl(existing.into()));
+    assert!(e.jobs.is_empty());
+    let notice = e.notice.clone().expect("duplicate URL notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.message, format!("Already in library: {existing}"));
+
+    // URL already being resolved → Info notice, no second job.
+    let pending = "https://youtu.be/pending1";
+    e.pending_jobs.insert(9, pending.into());
+    e.handle_command(Command::AddYoutubeUrl(pending.into()));
+    assert_eq!(e.pending_jobs.len(), 1);
+    assert!(e.jobs.is_empty());
+    let notice = e.notice.clone().expect("pending URL notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.message, format!("Already resolving: {pending}"));
+
+    // Empty URL warns via a notice.
+    e.handle_command(Command::AddYoutubeUrl("   ".into()));
+    let notice = e.notice.clone().expect("empty URL notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, "YouTube URL is empty");
 }
 
 #[test]
@@ -2828,6 +3008,89 @@ fn youtube_playlist_resolution_caps_and_skips_duplicates() {
         "Added 299 tracks from YouTube playlist \"My Mix\""
     ));
     assert!(logs_contain(&e, "320 entries, capped at 300"));
+    let notice = e.notice.clone().expect("playlist success notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert!(
+        notice
+            .message
+            .starts_with("Added 299 tracks from YouTube playlist \"My Mix\""),
+        "{}",
+        notice.message
+    );
+}
+
+#[test]
+fn youtube_playlist_notice_pluralizes_one_track_and_reports_zero_new_as_info() {
+    let dir = TestDir::new("yt-playlist-copy");
+    let lib = fixture(dir.path(), 1); // includes YouTube track 200 (https://youtu.be/test200)
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    // One-entry playlist → singular "1 track", Success notice.
+    e.handle_internal(InternalEvent::YoutubeResolved {
+        url: "https://www.youtube.com/playlist?list=SOLO".into(),
+        result: Ok(YoutubeInfo::Playlist {
+            title: "Solo".into(),
+            entries: vec![source::YoutubeEntry {
+                url: "https://youtu.be/solo1".into(),
+                title: "Solo One".into(),
+                channel: None,
+                duration_ms: Some(1000),
+            }],
+        }),
+    });
+    let notice = e.notice.clone().expect("one-track playlist notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(
+        notice.message,
+        "Added 1 track from YouTube playlist \"Solo\""
+    );
+    assert!(logs_contain(
+        &e,
+        "Added 1 track from YouTube playlist \"Solo\""
+    ));
+    assert!(!logs_contain(&e, "Added 1 tracks"));
+
+    // Playlist whose single entry is already in the library → Info, 0 new.
+    e.dirty.library = false;
+    e.handle_internal(InternalEvent::YoutubeResolved {
+        url: "https://www.youtube.com/playlist?list=DUP".into(),
+        result: Ok(YoutubeInfo::Playlist {
+            title: "Dupes".into(),
+            entries: vec![source::YoutubeEntry {
+                url: "https://youtu.be/test200".into(),
+                title: "Track 200".into(),
+                channel: None,
+                duration_ms: None,
+            }],
+        }),
+    });
+    assert!(!e.dirty.library);
+    let notice = e.notice.clone().expect("zero-new playlist notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(
+        notice.message,
+        "No new tracks added from YouTube playlist \"Dupes\" (1 entries, 1 skipped)"
+    );
+
+    // Empty playlist → Info with no suffix.
+    e.handle_internal(InternalEvent::YoutubeResolved {
+        url: "https://www.youtube.com/playlist?list=EMPTY".into(),
+        result: Ok(YoutubeInfo::Playlist {
+            title: "Empty".into(),
+            entries: Vec::new(),
+        }),
+    });
+    let notice = e.notice.clone().expect("empty playlist notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(
+        notice.message,
+        "No new tracks added from YouTube playlist \"Empty\""
+    );
 }
 
 #[test]
@@ -3002,8 +3265,48 @@ fn snapshot_reflects_full_state() {
     assert_eq!(snap.ytdlp_install, None);
     assert!(snap.custom_themes.is_empty());
     assert_eq!(snap.notice, None);
+    assert!(snap.recent_notices.is_empty());
     assert!(!snap.logs.is_empty());
     assert!(snap.logs.len() <= MAX_LOGS);
+}
+
+#[test]
+fn recent_notices_history_keeps_a_burst_in_order_with_latest_notice() {
+    let dir = TestDir::new("notice-history");
+    let lib = fixture(dir.path(), 0);
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    e.set_notice(NoticeLevel::Info, "first burst notice");
+    e.set_notice(NoticeLevel::Success, "second burst notice");
+    assert_eq!(e.notice.as_ref().unwrap().message, "second burst notice");
+
+    let snap = e.snapshot();
+    assert_eq!(snap.recent_notices.len(), 2, "both burst notices retained");
+    assert_eq!(snap.recent_notices[0].seq, 1);
+    assert_eq!(snap.recent_notices[0].level, NoticeLevel::Info);
+    assert_eq!(snap.recent_notices[0].message, "first burst notice");
+    assert_eq!(snap.recent_notices[1].seq, 2);
+    assert_eq!(snap.recent_notices[1].level, NoticeLevel::Success);
+    assert_eq!(snap.recent_notices[1].message, "second burst notice");
+    assert_eq!(snap.notice, Some(snap.recent_notices[1].clone()));
+
+    // Bounded history: only the latest MAX_RECENT_NOTICES remain, oldest first.
+    for i in 2..12 {
+        e.set_notice(NoticeLevel::Info, format!("burst notice {i}"));
+    }
+    let snap = e.snapshot();
+    assert_eq!(snap.recent_notices.len(), MAX_RECENT_NOTICES);
+    assert_eq!(snap.recent_notices.first().unwrap().seq, 5);
+    assert_eq!(snap.recent_notices.last().unwrap().seq, 12);
+    assert!(snap.recent_notices.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(
+        snap.notice,
+        Some(snap.recent_notices.last().unwrap().clone())
+    );
 }
 
 #[test]
@@ -3428,7 +3731,7 @@ fn scene_switch_crossfade_uses_transition_and_fade_out() {
     assert_eq!(e.playback.track_id, Some(101));
     assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
     // Natural track end also uses the track fade.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
     // Switch to another playing scene: Transition replaces the old voice.
@@ -3460,7 +3763,7 @@ fn scene_switch_crossfade_uses_transition_and_fade_out() {
         AudioCommand::FadeOut { duration_ms: 500 }
     ));
     // Its TrackEnded arrives while no voice is loaded → ignored.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    stale_end(&mut e);
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert_eq!(e.playback.track_id, None);
 
@@ -4050,7 +4353,7 @@ fn paused_playlist_track_ended_during_pause_fade_does_not_advance() {
             message: "late error".into(),
         },
     });
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert_eq!(e.playback.track_id, None);
     assert_eq!(e.playback.playlist_id, Some(1));
@@ -4123,7 +4426,7 @@ fn track_fade_applies_to_next_prev_and_natural_advance() {
     );
 
     // Natural advance: fades the next track in.
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+    end_voice(&mut e);
     assert_eq!(e.playback.track_id, Some(102));
     let cmds = w.audio_cmds();
     assert!(
@@ -4155,7 +4458,7 @@ fn track_fade_applies_to_next_prev_and_natural_advance() {
     // Next from stopped uses the track fade too (fade-in of the new voice).
     e.handle_command(Command::Stop);
     let _ = audio_kinds(&w);
-    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stale stop end
+    stale_end(&mut e); // stale stop end
     e.handle_command(Command::Next);
     assert_eq!(e.playback.state, PlayState::Playing);
     let cmds = w.audio_cmds();
@@ -4208,7 +4511,7 @@ fn track_fade_applies_to_next_prev_and_natural_advance() {
         e.handle_command(Command::Next);
         assert_eq!(e.playback.track_id, Some(102));
         assert_eq!(audio_kinds(&w), vec!["resume", "play"], "{tag} Next");
-        e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+        end_voice(&mut e);
         assert_eq!(
             audio_kinds(&w),
             vec!["resume", "play"],

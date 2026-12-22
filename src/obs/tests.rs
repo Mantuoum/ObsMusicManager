@@ -19,7 +19,7 @@ use tungstenite::{Message, WebSocket};
 
 use super::protocol::{
     self, build_identify, build_request, compute_auth, parse_input_list, parse_message,
-    parse_scene_item_sources, parse_scene_names, Incoming,
+    parse_scene_items, parse_scene_names, Incoming,
 };
 use super::{spawn, ObsCommand, ObsConfig, ObsEvent};
 
@@ -240,13 +240,58 @@ fn parses_inputs_and_scene_items() {
     let items = json!({
         "sceneItems": [
             { "sourceName": "Display Capture", "sceneItemId": 1 },
-            { "sourceName": "Scene Music", "sceneItemId": 2 },
+            { "sourceName": "Scene Music", "sceneItemId": 2, "sceneItemEnabled": false },
+            { "sourceName": "Scene Music", "sceneItemId": 7, "sceneItemEnabled": true },
         ]
     });
     assert_eq!(
-        parse_scene_item_sources(&items),
-        vec!["Display Capture", "Scene Music"]
+        parse_scene_items(&items),
+        vec![
+            protocol::SceneItemInfo {
+                source_name: "Display Capture".into(),
+                scene_item_id: 1,
+                enabled: true,
+            },
+            protocol::SceneItemInfo {
+                source_name: "Scene Music".into(),
+                scene_item_id: 2,
+                enabled: false,
+            },
+            protocol::SceneItemInfo {
+                source_name: "Scene Music".into(),
+                scene_item_id: 7,
+                enabled: true,
+            },
+        ]
     );
+}
+
+#[test]
+fn parse_scene_items_defaults_and_malformed_entries() {
+    let data = json!({
+        "sceneItems": [
+            { "sourceName": "No Enabled Field", "sceneItemId": 4 },
+            { "sourceName": "Disabled", "sceneItemId": 5, "sceneItemEnabled": false },
+            { "sceneItemId": 6, "sceneItemEnabled": true },
+            { "sourceName": "No Id", "sceneItemEnabled": true },
+            { "sourceName": "String Id", "sceneItemId": "7", "sceneItemEnabled": true },
+            { "sceneItemId": 8 },
+        ]
+    });
+    let parsed = parse_scene_items(&data);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].source_name, "No Enabled Field");
+    assert_eq!(parsed[0].scene_item_id, 4);
+    assert!(
+        parsed[0].enabled,
+        "missing sceneItemEnabled defaults to true"
+    );
+    assert_eq!(parsed[1].source_name, "Disabled");
+    assert_eq!(parsed[1].scene_item_id, 5);
+    assert!(!parsed[1].enabled);
+
+    assert!(parse_scene_items(&json!({})).is_empty());
+    assert!(parse_scene_items(&json!({ "sceneItems": "nope" })).is_empty());
 }
 
 #[test]
@@ -307,7 +352,43 @@ struct MockState {
     current_scene: String,
     /// Scene name → source names of its items. Duplicates allowed, like real OBS.
     scene_items: HashMap<String, Vec<String>>,
+    /// Scene name → indices (into `scene_items[scene]`) of items OBS reports with
+    /// `sceneItemEnabled: false`.
+    disabled_items: HashMap<String, Vec<usize>>,
+    /// When set, `SetSceneItemEnabled` fails with this code/comment instead of
+    /// updating the item state.
+    set_scene_item_enabled_error: Option<(i64, String)>,
     monitor_types: HashMap<String, String>,
+}
+
+impl MockState {
+    /// Marks the first item named `source` in `scene` as disabled; returns its
+    /// `sceneItemId` (the 1-based index OBS uses).
+    fn disable_item(&mut self, scene: &str, source: &str) -> i64 {
+        let items = self
+            .scene_items
+            .get(scene)
+            .unwrap_or_else(|| panic!("scene {scene} has no items"));
+        let index = items
+            .iter()
+            .position(|item| item == source)
+            .unwrap_or_else(|| panic!("scene {scene} has no item {source}"));
+        self.disable_item_at(scene, index);
+        index as i64 + 1
+    }
+
+    fn disable_item_at(&mut self, scene: &str, index: usize) {
+        let disabled = self.disabled_items.entry(scene.to_owned()).or_default();
+        if !disabled.contains(&index) {
+            disabled.push(index);
+        }
+    }
+
+    fn item_disabled(&self, scene: &str, index: usize) -> bool {
+        self.disabled_items
+            .get(scene)
+            .is_some_and(|disabled| disabled.contains(&index))
+    }
 }
 
 fn mock_state(scenes: &[&str], current: &str) -> MockState {
@@ -779,11 +860,9 @@ fn handle_mock_request(
             if !st.scenes.iter().any(|known| known == &scene) {
                 return MockReply::err(600, "The specified scene does not exist.");
             }
-            let items: Vec<Value> = st
-                .scene_items
-                .get(&scene)
-                .cloned()
-                .unwrap_or_default()
+            let scene_items = st.scene_items.get(&scene).cloned().unwrap_or_default();
+            let disabled = st.disabled_items.get(&scene).cloned().unwrap_or_default();
+            let items: Vec<Value> = scene_items
                 .iter()
                 .enumerate()
                 .map(|(index, source)| {
@@ -792,7 +871,7 @@ fn handle_mock_request(
                         "isGroup": false,
                         "sceneItemId": index as i64 + 1,
                         "sceneItemIndex": index,
-                        "sceneItemEnabled": true,
+                        "sceneItemEnabled": !disabled.contains(&index),
                         "sceneItemLocked": false,
                         "sourceName": source,
                         "sourceType": "Input",
@@ -801,6 +880,34 @@ fn handle_mock_request(
                 })
                 .collect();
             MockReply::ok(Some(json!({ "sceneItems": items })))
+        }
+        "SetSceneItemEnabled" => {
+            if let Some((code, comment)) = st.set_scene_item_enabled_error.clone() {
+                return MockReply::err(code, &comment);
+            }
+            let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
+            let Some(item_count) = st.scene_items.get(&scene).map(Vec::len) else {
+                return MockReply::err(600, "The specified scene does not exist.");
+            };
+            let Some(item_id) = data.get("sceneItemId").and_then(Value::as_i64) else {
+                return MockReply::err(600, "sceneItemId is required.");
+            };
+            let Some(enabled) = data.get("sceneItemEnabled").and_then(Value::as_bool) else {
+                return MockReply::err(600, "sceneItemEnabled is required.");
+            };
+            let Some(index) = item_id.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
+                return MockReply::err(600, "The specified scene item does not exist.");
+            };
+            if index >= item_count {
+                return MockReply::err(600, "The specified scene item does not exist.");
+            }
+            let disabled = st.disabled_items.entry(scene).or_default();
+            if enabled {
+                disabled.retain(|&i| i != index);
+            } else if !disabled.contains(&index) {
+                disabled.push(index);
+            }
+            MockReply::ok(None)
         }
         "CreateSceneItem" => {
             let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
@@ -1259,6 +1366,165 @@ fn setup_updates_device_and_adds_only_missing_scene_items() {
         assert_eq!(create_items[0].1["sceneName"], "Scene 2");
         assert_eq!(create_items[0].1["sourceName"], "Scene Music");
         assert_eq!(create_items[0].1["sceneItemEnabled"], true);
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn setup_reenables_a_disabled_existing_scene_item() {
+    let mut state = mock_state(&["Scene 1", "Scene 2"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("dev".into()),
+    });
+    state.scene_items.insert(
+        "Scene 1".into(),
+        vec!["Display Capture".into(), "Scene Music".into()],
+    );
+    state
+        .scene_items
+        .insert("Scene 2".into(), vec!["Scene Music".into()]);
+    let disabled_id = state.disable_item("Scene 1", "Scene Music");
+    assert_eq!(disabled_id, 2);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        true,
+        "'Scene Music' already exists; it is already in 2 scenes; re-enabled it in 1 scene; select \"CABLE Output\" as the device for 'Scene Music' in OBS (Source Properties) if it is not set yet.",
+    );
+    {
+        let state = mock.state();
+        assert!(
+            !state.item_disabled("Scene 1", 1),
+            "the disabled Scene Music item must be enabled again"
+        );
+        for scene in ["Scene 1", "Scene 2"] {
+            assert_eq!(
+                count_item(&state.scene_items.get(scene), "Scene Music"),
+                1,
+                "scene {scene} should still have exactly one Scene Music item"
+            );
+        }
+        let enables: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(request_type, _)| request_type == "SetSceneItemEnabled")
+            .collect();
+        assert_eq!(enables.len(), 1);
+        assert_eq!(enables[0].1["sceneName"], "Scene 1");
+        assert_eq!(enables[0].1["sceneItemId"], disabled_id);
+        assert_eq!(enables[0].1["sceneItemEnabled"], true);
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "CreateSceneItem"
+                    || request_type == "CreateInput")
+                .count(),
+            0,
+            "re-enabling must not recreate the input or add duplicate scene items"
+        );
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn setup_reenables_every_disabled_copy_in_a_scene() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("dev".into()),
+    });
+    state.scene_items.insert(
+        "Scene 1".into(),
+        vec!["Scene Music".into(), "Scene Music".into()],
+    );
+    state.disable_item_at("Scene 1", 0);
+    state.disable_item_at("Scene 1", 1);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        true,
+        "'Scene Music' already exists; it is already in 1 scene; re-enabled it in 1 scene; select \"CABLE Output\" as the device for 'Scene Music' in OBS (Source Properties) if it is not set yet.",
+    );
+    {
+        let state = mock.state();
+        assert!(!state.item_disabled("Scene 1", 0));
+        assert!(!state.item_disabled("Scene 1", 1));
+        let enables: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(request_type, _)| request_type == "SetSceneItemEnabled")
+            .collect();
+        assert_eq!(enables.len(), 2, "every disabled copy must be enabled");
+        assert_eq!(enables[0].1["sceneItemId"], 1);
+        assert_eq!(enables[1].1["sceneItemId"], 2);
+        assert!(enables
+            .iter()
+            .all(|(_, data)| data["sceneName"] == "Scene 1" && data["sceneItemEnabled"] == true));
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn setup_reports_a_reenable_failure_as_not_ok() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("dev".into()),
+    });
+    state
+        .scene_items
+        .insert("Scene 1".into(), vec!["Scene Music".into()]);
+    state.disable_item_at("Scene 1", 0);
+    state.set_scene_item_enabled_error = Some((608, "scene item is locked".into()));
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SetupSource);
+    events.expect_setup(
+        false,
+        "'Scene Music' already exists; it is in 1 of 1 scenes; could not re-enable it in 1 scene: Scene 1 (scene item is locked (code 608)); select \"CABLE Output\" as the device for 'Scene Music' in OBS (Source Properties) if it is not set yet.",
+    );
+    {
+        let state = mock.state();
+        assert!(
+            state.item_disabled("Scene 1", 0),
+            "the failed enable must leave the mock item disabled"
+        );
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "SetSceneItemEnabled")
+                .count(),
+            1
+        );
     }
 
     obs.send(ObsCommand::Shutdown);

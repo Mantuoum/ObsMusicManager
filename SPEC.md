@@ -17,7 +17,9 @@ and plays the matching scene playlist into **one OBS audio source**.
   size or library size.
 - Background app: runs in the tray; single instance; close-to-tray (`minimize_to_tray`) and
   `start_minimized` (starting with Windows is configured by the user with a shortcut or the
-  Startup folder — no built-in Windows startup entry). Release builds use the Windows GUI
+  Startup folder — no built-in Windows startup entry). Hiding the window to the tray (or
+  starting minimized) trims resident pages with `EmptyWorkingSet` while playback and the
+  engine keep running. Release builds use the Windows GUI
   subsystem (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` in
   `src/main.rs`) so launching the exe opens no console window; debug/headless builds keep the
   console for logs.
@@ -38,6 +40,9 @@ and plays the matching scene playlist into **one OBS audio source**.
 | Streaming a local file or YouTube | ≤ 30 MB, flat over hours | < 2% of one core on average |
 
 Any change that moves a budget upward must be measured and recorded in `plan.md`.
+Current release measurements (round 5, recorded in `README.md`): hidden idle ~3.5 MB private
+working set, window idle ~15.0 MB, streaming ~17.5–17.9 MB window / ~3.9–4.0 MB hidden;
+hidden streaming CPU ~0.5–1.0% (window visible ~2.1% while repainting progress).
 
 ## 2. Stack
 
@@ -69,9 +74,13 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `CoreHandle::send`, reads `CoreHandle::snapshot()` (`Arc<Snapshot>`, a new `Arc` per
   publish). Core never depends on `ui`. UI never performs disk/network/device work. The only
   UI-originated device call is a short-lived worker task (`omm-list-output-devices`) around
-  `audio::list_output_devices()` for the Settings device picker; core resolves the selected
+  `audio::list_output_devices()` for the Settings device picker; the device list loads
+  lazily when Settings → Audio is first opened (or **Refresh devices** is pressed), never in
+  the background at startup. Core resolves the selected
   output device's friendly name on `omm-devices` (`InternalEvent::OutputDeviceResolved`), and
   theme palettes are resolved in memory (single-source built-in palette table in `api.rs`).
+  At startup the UI uses `CoreHandle`'s `Condvar`-based `wait_for_first_snapshot` (bounded,
+  400 ms) instead of busy-polling for the engine's first real publish.
 - The UI thread MUST NOT block on disk, network, yt-dlp, cover decoding or device calls.
 - Core engine thread owns library, playlists, settings, runtime state; uses one crossbeam
   `select!` over commands, internal events and a 250 ms tick; publishes a snapshot after
@@ -94,17 +103,26 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     `settings.output_device_name` only if the selection did not change meanwhile.
   - **yt-dlp resolves (`omm-yt-resolve`), covers (`omm-cover`)** and the yt-dlp installer
     report through their own internal events; the engine never blocks on them.
-- **Notices** (`Snapshot.notice`): the engine publishes transient user-facing results as
-  `Notice { seq, level: NoticeLevel::{Success, Info, Warning, Error}, message }` with a
-  monotonic `seq`. Sources include theme import/reload/delete/template results, local-import
-  completion (Success with pluralized added count and skipped summary; Info
+- **Notices** (`Snapshot.recent_notices`): the engine publishes transient
+  user-facing results as `Notice { seq, level: NoticeLevel::{Success, Info, Warning, Error},
+  message }` with a monotonic `seq`, and the snapshot carries a bounded recent-notices
+  history ordered oldest→newest (latest 8, including the newest; `Snapshot.notice` is kept
+  as that newest entry for compatibility) so a burst inside one poll window is not lost.
+  Sources include theme import/reload/delete/template results, local-import completion
+  (Success with pluralized added count and skipped summary; Info
   `Already in library: N duplicate(s)` when only duplicates were skipped; Error with skipped
   counts and example paths when nothing was added for other reasons; Info when nothing
-  supported was found) and YouTube resolve failures (Error with the full resolver message).
-  The UI polls `Snapshot.notice` and shows each new `seq` once as a toast matching the
-  level; failures remain in the log too. Log and toast counts use pluralized copy
-  (`Imported 1 track`, `2 duplicates`, `1 unsupported file`, `Updated durations for 1 local
-  track`).
+  supported was found), YouTube add outcomes (Info `Already in library: <url>` /
+  `Already resolving: <url>` for a duplicate or already-resolving URL and
+  `No new tracks added from YouTube playlist "…"` for a playlist that adds no new videos;
+  Success `Added YouTube track "…"` / `Added N tracks from YouTube playlist "…"`; Error
+  with the full resolver message on failure) and playlist/group actions (pluralized, e.g.
+  `Added 1 track from YouTube playlist "…"`).
+  The UI reads the history (`unseen_notices`), shows each new `seq` once as a toast matching
+  the level, and queues toasts instead of overwriting a visible one (bounded queue that
+  keeps higher-severity toasts over lower ones); failures remain in the log too. Log
+  and toast counts use pluralized copy (`Imported 1 track`, `2 duplicates`, `1 unsupported
+  file`, `Updated durations for 1 local track`, `Added 1 track`).
 - Decoder → mixer channel is bounded (8 chunks × 1024 frames); the decoder blocks when
   full; the mixer pulls at device pace. Back-pressure is the memory bound.
 - **Audio semantics** (`src/audio/mod.rs` doc comment is authoritative): one audible voice;
@@ -114,7 +132,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   voice; `frames_played` counts frames actually rendered by the current voice (reset on
   `Play` and when a `Transition`'s new voice starts; frozen while held paused);
   `DeviceStarted { name }` names the device in use; device failure emits `DeviceError` and
-  `TrackEnded` if a voice was active, then idles until the next `Play`/`SetDevice`.
+  `TrackEnded` if a voice was active, then idles until the next `Play`/`SetDevice`. Audio
+  events carry a voice token (`TrackEnded { voice_token }`, `DeviceError { message,
+  voice_token }`) so a device failure or stale `TrackEnded` from an older device/voice can
+  never stop a newer voice that started meanwhile.
   - Pause gate: output = `voice * volume * envelope * gate`; the gate is independent of
     volume and voice fades. `SetPaused(bool)` sets it to `0`/`1` instantly and cancels any
     gate fade. `FadePause { duration_ms }` ramps the gate linearly to `0` over `duration_ms`
@@ -177,8 +198,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `StreamMsg::{Chunk, End}`; failure sends `SourceEvent::Failed` then `End`; dropping the
   receiver stops the thread. `start_ms` skips decoded frames (resume/seek).
 - OBS worker (`src/obs/`): `Connect(config)` starts a retry loop (0.5→8 s backoff) until a
-  new `Connect`/`Disconnect`/`Shutdown`; emits `Connected`, `Disconnected`, `Scenes`,
-  `CurrentScene`, `SetupResult`. Never logs the password.
+  new `Connect`/`Disconnect`/`Shutdown`; emits `Connected` (carrying the obs-websocket
+  version from the WebSocket Hello frame, not the OBS Studio version), `Disconnected`,
+  `Scenes`, `CurrentScene`, `SetupResult`. Never logs the password.
 - **Covers** (`src/covers/`): blocking `load_cover(track, cache_dir, size)` on worker
   threads only (local embedded art via `lofty` or folder/stem files; YouTube thumbnail
   `i.ytimg.com/vi/<id>/mqdefault.jpg`), 96×96 RGBA, disk cache `config/covers/`, bounded
@@ -201,7 +223,7 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   and failures appear once as a toast via the generic `Snapshot.notice`
   (`Notice { seq, level, message }`, levels Success/Info/Warning/Error) and in the log.
   The UI resolves palettes in memory (`theme::resolve_palette`) and never reads
-  or writes theme files.
+  or writes theme files; deleting a custom theme from the UI is confirmed first (§8).
 - **yt-dlp installer** (`src/source/ytdlp.rs` → `install_ytdlp`): `Command::InstallYtdlp`
   downloads the official Windows `yt-dlp.exe` from
   `https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe` (blocking, worker
@@ -261,8 +283,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   auto-created by the engine when the scene is discovered (`name` = trimmed scene;
   `Shuffle`; `on_enter` = `Settings.default_on_enter`; empty; `paused: false`). There is no
   create/delete/assign/unassign/unbind state and no UI for them. An empty playlist plays
-  silence. Playlist names always equal their OBS scene and are read-only (no rename; the
-  legacy `RenamePlaylist` command is ignored and logged); `mode`, `on_enter`, `paused` and
+  silence. Playlist names always equal their OBS scene and are read-only — there is no
+  rename path and no rename command; `mode`, `on_enter`, `paused` and
   items remain editable. A playlist whose scene is currently missing from OBS is kept and
   shown as missing.
 - **Playlist normalization / migration** on load (`normalize_playlists`): duplicate ids —
@@ -393,11 +415,13 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   from the last live scene. Duplicate `Scenes`/`CurrentScene` reports for the same scene are
   ignored.
 - **Manual transport** (`Next`, `Prev`, `Stop`, `TogglePause`, `Seek`): explicit user play
-  intent (Next/Prev/Seek/unpause) clears `paused` for the active playlist. `Next` while
+  intent — `Next`, `Prev`, and `TogglePause` (resume, or Play when the playlist is stopped/
+  silent while paused) — clears `paused` for the active playlist. `Stop` and `Seek` preserve
+  `paused`. `Next` while
   stopped starts the playlist; `Prev` restarts the current track when past 3 s, otherwise
   steps back. `Next`/`Prev` use the track fade unless the current voice is held paused
   (then immediate). `Seek` restarts the current source immediately at the offset,
-  preserving paused state.
+  preserving paused state (it never sets or clears `paused`).
 - **Library edits** while playing: removing the playing track stops it and advances/stops
   (advancing with the track fade when enabled); adding/removing/moving other items never
   interrupts the current track.
@@ -407,9 +431,19 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - `AddYoutubeUrl(url)`: runs `yt-dlp` on a worker thread (UI stays responsive; shows a job).
   - Single video URL → one `youtube` track with resolved title, channel, duration.
   - Playlist URL → `--flat-playlist` expansion into one track per video at add time (cap
-    300), duplicates skipped (exact URL), summary logged.
+    300), duplicates skipped (exact URL), summary logged with pluralized copy (e.g. `Added 1
+    track from YouTube playlist "…"`).
+  - Added tracks/playlists publish a Success notice (`Added YouTube track "…"` / `Added N
+    tracks from YouTube playlist "…"`); a duplicate URL or already-resolving URL
+    (`Already in library: <url>` / `Already resolving: <url>`) and a playlist that adds no
+    new videos (`No new tracks added from YouTube playlist "…"`) publish an Info notice.
+    The UI no longer pre-announces "queued" before the engine's result.
   - Errors surface as an Error notice/toast with the full resolver message and a log line; no
     panic, no blocking of the engine.
+  - Metadata/dump-JSON calls (`resolve_youtube`, `resolve_stream`) are bounded by a timeout
+    (`run_bounded`/`run_dump_json_timeout`); on expiry the `yt-dlp` child is killed and the
+    call returns a readable timeout error (`yt-dlp did not respond within <N>s`) instead of
+    hanging a resolve job or playback.
 - **yt-dlp auto-install**: Settings → YouTube offers a button (core `Command::InstallYtdlp`)
   that downloads the official Windows `yt-dlp.exe` release from
   `https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe` into
@@ -421,8 +455,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - **yt-dlp lookup order**: `settings.ytdlp_path` (auto-install writes
   `config/tools/yt-dlp.exe` here) → `<exe dir>/yt-dlp.exe` → `yt-dlp` on PATH.
 - Playback: resolve a direct audio URL at play time (URLs expire) and stream it with Range
-  requests. Format MUST be AAC/MP4 (`bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/…`) because
-  the build has no Opus decoder. If direct-URL streaming cannot work reliably, piping
+  requests. Format MUST be AAC/MP4 only because the build has no Opus decoder: the selector is
+  `bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]` with **no `/best`
+  fallback**. If a video offers only Opus/WebM, the resolve fails with the clear error
+  `No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)` instead
+  of handing an undecodable stream to the decoder. If direct-URL streaming cannot work reliably, piping
   `yt-dlp -o -` stdout through a non-seekable `MediaSource` is acceptable; memory stays flat.
 - **Covers**: YouTube tracks use the video thumbnail
   `https://i.ytimg.com/vi/<video id>/mqdefault.jpg`, fetched lazily on request and cached
@@ -434,9 +471,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - "Set up OBS source" (`SetupSource`) is idempotent: ensure a `wasapi_input_capture` input
   named `settings.obs_source_name` exists (create it if absent) with `device_id` set to the
   `CABLE Output` capture endpoint id (from `audio::find_capture_device`), set its monitor
-  type to `OBS_MONITORING_TYPE_NONE`, and add it as an enabled scene item to **every**
-  scene (OBS only mixes sources present in the active scene). Existing items and "already
-  exists" errors are treated as success. Result message goes to `obs.setup_message` + log.
+  type to `OBS_MONITORING_TYPE_NONE`, and make sure it is an **enabled** scene item in
+  **every** scene (OBS only mixes sources present in the active scene). An existing item
+  that is disabled is re-enabled with `SetSceneItemEnabled`; the result summary reports
+  added, re-enabled and already-present counts and any failures. "Already exists" errors are
+  treated as success. Result message goes to `obs.setup_message` + log.
+- `Connected { version }` carries the **obs-websocket** version from the WebSocket Hello
+  frame (not the OBS Studio version): the status bar shows `OBS connected · WebSocket
+  {version}`, Settings → OBS shows `Connected to OBS (WebSocket {version})`, and the Log
+  records `Connected to OBS (WebSocket {version})`. The demo log fixture reads
+  `Connected to OBS (WebSocket 5.5.0)`.
 - OBS config change (host/port/password/source name) triggers a fresh `Connect`.
 - Scene discovery (`Scenes` / `CurrentScene` events) drives playlist auto-creation: every
   discovered scene gets its one playlist (§4, §5).
@@ -448,8 +492,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `config/themes/*.json` using the same palette token template (§4). The built-in palette
   hex table is single-source in `api::BUILTIN_PALETTES`/`builtin_palette` and consumed by
   both the UI resolver and the custom-theme template (Graphite). `muted` and `faint` meet
-  >= 4.5:1 WCAG AA contrast on `panel`/`panel_deep`/`bg` (and cards; Latte card-faint is
-  ~4.05:1 but readable) and keep the text > muted > faint hierarchy (unit-tested). The
+  >= 4.5:1 WCAG AA contrast on `bg`, `panel`, `panel_deep`, `card` and `card_hover` for every
+  built-in palette including Latte, keeping the text > muted > faint hierarchy (unit-tested;
+  the card/hover surfaces are checked for all palettes, not skipped for light ones). The
+  light semantic inks (`accent_text`, `purple_text`, `amber_text`, `red_text`) also meet AA
+  on light surfaces. Latte tokens: `text #3A3D52`, `muted #414459`, `faint #484B62`. The
   selected theme id persists in `settings.theme`; an unknown or deleted selection falls
   back to Graphite and resets the setting.
 - **Spacing and layout tokens (MUST).** All spacing, padding, gaps, corner radii and
@@ -479,7 +526,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   focuses it), theme cards (Enter/Space), Playback scene-entry radio rows (Enter/Space;
   arrows move between choices), Library/Playlist rows and cards (Enter/Space selects),
   scene cards, group collapse toggles, the transport error chip (Enter/Space opens the Log),
-  toast close and titlebar caption buttons. Shared helper `widgets::key_activate` /
+  toast close and titlebar caption buttons. A focused Scene Playlist item can be reordered
+  from the keyboard with Alt+↑ / Alt+↓ in both List and Box views (List rows additionally
+  have Move up / Move down buttons). Shared helper `widgets::key_activate` /
   `is_activate_key`; focus-visible styling comes from the kit.
 - Custom titlebar/top bar (`Heights::TOP_BAR`) with a full-width 1 px bottom divider
   (`Heights::DIVIDER`): `File` menu → Settings, Help, Keyboard shortcuts, Exit; `Docks`
@@ -502,8 +551,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   skipped; local durations probed from metadata with the Symphonia fallback); Add URL (inline YouTube URL field); groups
   as collapsible sections with rename/delete + an Ungrouped section; "New group" from
   selection; multi-select (click, Ctrl+click, Shift+click range); bulk selection footer with
-  **Add selected (N)**, **New group**, **Remove** (bulk actions, no per-item add/remove
-  menu); kind tag (YT/FILE, or `?` for missing), duration, and a shared **playing/selected
+  **Add to {Scene}** (primary, when the selected scene has a playlist), **Add to…** (menu of
+  every scene's playlist), **New group**, and **Delete** (removes the selected tracks from
+  the library after a confirmation; files on disk are untouched) — bulk actions, no per-item
+  add/remove menu; kind tag (YT/FILE, or `?` for missing), duration, and a shared **playing/selected
   highlight** (playing rows/cards get the accent wash + soft accent border; selection gets
   the accent border; selection wins). No tiny indicator glyph or indicator column; the
   transport Play/Pause icon shows playback state. Library List highlights the playing row
@@ -527,8 +578,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   (accent border) — clicking blank space or pressing `Esc` clears the selection, and
   selection clears when the selected scene changes; playing items use the shared highlight
   (accent wash + soft border; selection wins) with no tiny indicator glyph; remove item;
-  reorder by dragging rows/cards up/down or with ↑/↓ buttons; "Add selected (N)" from the
-  library; drop target for library drags; LIVE badge when it is the active scene's playlist.
+  reorder by dragging rows/cards up/down, with the List rows' Move up / Move down (↑/↓)
+  buttons, or from the keyboard with Alt+↑ / Alt+↓ on a focused item (List and Box);
+  "Add selected (N)" from the library lives in this panel's footer; drop target for library
+  drags; LIVE badge when it is the active scene's playlist.
   No paused badge (the transport play/pause icon conveys state). Mode (Shuffle/Ordered) and
   Play/Pause live in the transport bar only and are NOT duplicated here (no separate paused
   toggle). No create/delete/assign/unbind/rename controls.
@@ -554,10 +607,14 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   the Log on click or Enter/Space.
 - **Toasts**: transient notifications float at the top-right below the titlebar,
   responsive up to 560 px wide, wrapping long text without overflowing at 960 px, dismissed
-  by click or the close button. Kinds: Success 3.2 s, Info 4.5 s, Warning 8 s, Error 9.5 s
-  with distinct colors/icons; errors use the full message text. Engine notices
-  (`Snapshot.notice`) are shown once per `seq` with the matching kind. Demo scenes include
-  `demo-toast-error` / `demo-toast-warning`.
+  by click or the close button. Kinds: Success 3.2 s (check icon, accent), Info 4.5 s
+  (music-note icon, purple), Warning 8 s (triangle icon, amber), Error 9.5 s (a **distinct
+  error glyph** separate from Warning's triangle, red border/fill) — each kind has its own
+  icon, tone and fill; errors use the full message text. Engine notices
+  (`Snapshot.recent_notices`, latest 8, oldest→newest, includes `Snapshot.notice`) are shown
+  once per `seq` (`unseen_notices`) with the matching kind; the UI queues toasts (bounded,
+  higher severity kept over lower) so a burst does not overwrite a visible toast. Demo
+  scenes include `demo-toast-error` / `demo-toast-warning`.
 - **Keyboard shortcuts**: all app shortcuts are configurable in the File → Keyboard
   shortcuts screen (separate from F1 Help): a working Play/Pause button, one row per
   action with its current binding and a **Change** button that records the next key
@@ -598,31 +655,41 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   selection.
 - **Status bar** (`Heights::STATUS`): OBS status, current scene, audio device + health,
   active jobs, last log line prefixed `Last log:` (or `No log lines yet`), Log button
-  (dialog titled "Log" with the last ~200 lines, full lines wrap), Settings button. The
+  (dialog titled "Log" with the last ~200 lines, full lines wrap), Settings button. While
+  connected the OBS status reads `OBS connected · WebSocket {version}` — the obs-websocket
+  version from the Hello frame, not the OBS Studio version. The
   status button, dialog title and Help all call it the Log.
 - **Settings**: tabs OBS (host, port, masked password, source name, status, Reconnect,
   Refresh scenes — disabled while OBS is offline, Set up OBS source + result, setup hints),
-  Audio (output device picker from the worker-loaded `audio::list_output_devices()` + Windows
-  default, refresh, volume, routing note), Playback (default on-enter as interactive radio
+  Audio (output device picker loaded lazily when the Audio tab opens or **Refresh devices** is
+  pressed, via the worker `audio::list_output_devices()` + Windows default, volume, routing
+  note), Playback (default on-enter as interactive radio
   rows — click or Enter/Space; arrow keys move between choices; Cut/Crossfade + shared
   duration slider 0–2000 ms, default 500 ms; **Play / Pause** crossfade switch and **Track
   changes** crossfade switch, both default on; 0 ms disables fades / scene switches cut
   immediately), YouTube (yt-dlp path field, auto-install button + progress/result),
   Appearance (theme cards for the five built-ins plus custom themes, each showing a single
-  display title — no id subtitle; custom cards include a delete button; selected theme check;
+  display title — no id subtitle; all theme cards are equal height (fixed `Heights::BUTTON_SM`
+  title row); custom themes are also listed in a **Custom themes** list below the cards with
+  a separate delete control **outside** the theme card (no nested delete button inside the
+  `role=button` card); clicking delete opens a confirmation dialog (`Delete theme?` /
+  **Delete theme**) whose confirm sends `DeleteCustomTheme` for `config/themes/{id}.json`;
+  selected theme check;
   **Import theme…** JSON file dialog, **New theme template** (creates
   `config/themes/custom-theme.json` if absent), **Reload** (picks up hand edits); Library
   view List/Box, Playlist view List/Box; a single **Item scale** segmented control
   (`settings-item-scale`, label "Item scale", choices **Small / Mid / Large**, default Mid;
   factors 0.85 / 1.0 / 1.25) that scales item rows/cards/covers/titles/tags/metadata in
   both panels together, applying immediately and persisting to `settings.item_scale`;
-  tray/start toggles), About (version, repo, grouped credits). Changes apply via
+  tray/start toggles), About (version, repo, one credits card with grouped sections). Changes apply via
   `UpdateSettings`/`SetVolume` (and theme commands / `InstallYtdlp` for the download).
-- **Credits / licenses (About)**: grouped cards by category — UI, Audio, Networking/data,
-  External tools — each component with a license pill; the license sentence states that
+- **Credits / licenses (About)**: **one** credits card with grouped sections inside it —
+  User interface, Audio, Networking & data, External tools (not bundled) — each component
+  with a license pill; the license sentence states that
   license identifiers and dependency notices are listed in `THIRD_PARTY_NOTICES.md` and full
   license texts live in each package's repository (the file is a summary table, not bundled
-  license texts) and stays in sync with `Cargo.lock`.
+  license texts) and stays in sync with `Cargo.lock`. (The app version/repo card sits above
+  the credits card.)
 - **Help/Guide**: OBS WebSocket setup, cable routing + OBS Monitor instructions, adding
   music (files + folders + drag/drop + YouTube/yt-dlp, auto-install, durations/seek),
   one playlist per scene & scene/pause/track crossfades, groups/multi-select, selection
@@ -663,7 +730,17 @@ engine notices/toasts (duplicate-only imports report Info with pluralized counts
 GUI-subsystem release builds, WCAG AA palette contrast, keyboard activation/focus across
 custom controls, canonical shortcut binding parsing/alias comparison, Library List
 playing highlights with shared track surfaces, fixed-height Box cards, and viewport-driven
-per-panel cover LRU loading (`CoverVisibility` + `on_unmount`). Feature work follows the
+per-panel cover LRU loading (`CoverVisibility` + `on_unmount`). Review round 5 (after the
+blind Critic review) delivered: hidden-idle memory via `EmptyWorkingSet` trim + lazy
+Settings → Audio device enumeration (measured ~3.5 MB hidden, ~15 MB window idle,
+~17.5–17.9 MB streaming), obs-websocket version wording, live-playlist-only playing
+highlight, YouTube duplicate/outcome notices + clear AAC/MP4-only failure + resolve
+timeout, `SetupSource` disabled-item re-enable, theme deletion moved outside equal-height
+cards with a confirmation dialog, Box/list Alt+↑/↓ keyboard reorder, all-surface WCAG AA
+palette/light-ink contrast, track-id-reuse cover invalidation, voice-token audio-event
+race protection, bounded `recent_notices` history + queued toasts + distinct Error icon,
+Condvar-based first-snapshot wait, top-level symlink-folder skip reporting, pluralized
+playlist notices, and docs/screenshot refresh. Feature work follows the
 playbook in that file.
 
 ## 10. Settled decisions (do not re-litigate)
@@ -671,30 +748,32 @@ playbook in that file.
 | Decision | Detail |
 | --- | --- |
 | Audio transport | VB-Cable for the MVP; native OBS source plugin afterwards (F-01) behind the audio sink |
-| One playlist per scene | Every OBS scene always has exactly one auto-created exclusive playlist (name = trimmed scene, never renamed; Shuffle, default on-enter, empty, not paused); no create/delete/assign/unbind/rename UI; empty = silence; legacy unbound playlists dropped on load; legacy `RenamePlaylist` ignored/logged; normalization sets name = scene |
+| OBS link & setup | `Connected` version is the **obs-websocket** version from the WebSocket Hello frame (not the OBS Studio version): status bar `OBS connected · WebSocket {version}`, Settings → OBS and Log `Connected to OBS (WebSocket {version})`, demo log `Connected to OBS (WebSocket 5.5.0)`; `SetupSource` ensures `Scene Music` is an **enabled** scene item in every scene, re-enabling an existing disabled item with `SetSceneItemEnabled` and reporting added/re-enabled/present counts + failures |
+| One playlist per scene | Every OBS scene always has exactly one auto-created exclusive playlist (name = trimmed scene, never renamed; no rename path or command; Shuffle, default on-enter, empty, not paused); no create/delete/assign/unbind/rename UI; empty = silence; legacy unbound playlists dropped on load; normalization sets name = scene |
 | On scene enter | Per-playlist option with all three choices; default = fresh track |
-| Paused playlist | Stays paused across scene switches until the user unpauses; held voice silent (not consumed), pause/resume never emits `TrackEnded` |
+| Paused playlist | Stays paused across scene switches until the user unpauses; `Next`/`Prev` and unpause/Play clear `paused`, while `Stop` and `Seek` preserve it; held voice silent (not consumed), pause/resume never emits `TrackEnded` |
 | Scene-switch transition | `Crossfade` default 500 ms (range 0–2000 ms) with `Cut` option; sequential fade old out then new in; scene-switch choice applies to OBS scene switches; held paused outgoing voice is cut/dropped silently; duration shared with pause/track crossfades |
 | Pause & track crossfades | Round 3: `pause_crossfade` and `track_crossfade` toggles default on, share `scene_transition_ms` (default 500); pause fades out / resume fades in via gate fades; Next/Prev and playing-track removal fade old out then new in; a natural end only fades the next track in (the old voice already ended); Seek, device changes, failed-track skips and held-paused replacements stay instant; 0 ms or off = instant; sequential only |
 | Mode & pause controls | Shuffle/Ordered toggle and Play/Pause (pause/resume — no separate paused toggle) live in the transport bar only (no paused badge — the play/pause icon conveys state); transport bottom row centers prev/play/stop/next |
 | Group select | Multi-select **and** Discord-style library groups, both in MVP |
-| YouTube URLs | Single videos and playlist URLs (playlists expand at add time); yt-dlp auto-installs from Settings → YouTube into `config/tools/yt-dlp.exe`, never bundled |
+| YouTube URLs | Single videos and playlist URLs (playlists expand at add time; pluralized notices, e.g. `Added 1 track from YouTube playlist "…"`); duplicate/already-resolving URLs and 0-new playlists publish Info notices, added tracks/playlists Success (UI does not pre-announce "queued"), failures Error; format MUST be AAC/MP4 only (`bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]`, **no `/best` fallback**; Opus/WebM-only sources fail with `No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)`); yt-dlp dump-JSON/resolve calls are bounded by a timeout, killed on expiry with a readable timeout error; yt-dlp auto-installs from Settings → YouTube into `config/tools/yt-dlp.exe`, never bundled |
 | Covers | Lazy track art in Library and Scene Playlist (List small, Box large), local embedded/folder art or YouTube thumbnail; cached under `config/covers/{hash16}-{size}.rgba` (source-only hash prefix shared by sizes; read from cache first; persists across restarts; corrupt regenerates); `RemoveTrack` deletes a source's cached files when no remaining track shares the prefix; bounded memory caches (core ~64 oldest-first, UI viewport-driven LRU of 64 requested/pixel entries; per-panel `CoverVisibility { library, playlist }` updated by `.on_visible` / `.on_unmount`, wanted covers = visible selected-playlist items ∩ current playlist first then visible library display order, stale ids pruned; core re-emits cached covers on `RequestCover`); placeholder when missing |
 | List vs Box views | `library_view` and `playlist_view` (`List` default, `Box` cover cards), toggled in Settings → Appearance, persisted; Box cards use centered covers, a fixed two-line title area, max 2 title lines, equal row heights and consistently aligned remove buttons; playing/selected items share the `track_widgets::track_surface` highlight (selection wins; no tiny indicator glyph) |
 | Item scaling | Round 4 (F-25): one universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, schema v4 `#[serde(default)]`; factors 0.85 / 1.0 / 1.25), shared by both panels; edited in Settings → Appearance via one segmented control (`settings-item-scale`, label "Item scale", choices Small / Mid / Large), applied immediately and persisted; scales item rows/cards, covers, titles, format tags, metadata/durations, pill heights, padding and gaps in Library and Scene Playlist (List & Box) together via `theme::ItemMetrics`; transport/panel chrome unchanged; demo scenes `demo-scaled` (Large), `demo-box-scaled` (Large), `demo-scaled-small` (Small) |
 | Storage schema | Schema v4 (`{ "version": 4, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1–v3 files load with defaults for new fields; a file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
-| Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) surfaces theme actions, import outcomes (Success with counts; Info `Already in library: N duplicates` when only duplicates skipped; Error for unsupported/missing when nothing added; Info when nothing supported found), and YouTube resolve failures as toasts once per `seq`, matching toast kind, with pluralized copy; failures also logged; local durations probed by `local_audio_duration_ms` (`lofty` tags first, then Symphonia `source::probe_file_duration_ms` fallback for containers such as `.mkv`; no audio decoded) so all supported local formats are seekable |
-| Packaging & accessibility | Release exe uses Windows GUI subsystem (`windows_subsystem = "windows"` under `not(debug_assertions)`, no console window); debug/headless keeps console logging. Built-in palettes single-source in `api::BUILTIN_PALETTES` (`muted`/`faint` >= 4.5:1 WCAG AA on bg/panel/panel_deep, hierarchy preserved; Latte card-faint ~4.05:1 noted); keyboard activation via `widgets::key_activate` on Settings tabs (Enter/Space + arrow navigation), theme cards, Playback radio rows (Enter/Space + arrows), Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons; Transport subtitle `Scene: <name>`/`No active scene playlist`; status ticker `Last log:`; Log naming unified; Refresh scenes disabled offline; Play disabled when the active playlist has no tracks; selection clears on scene change; stale Show group resets to All with fallback empty states; truthful About license wording (notices table, full texts in package repositories) |
+| Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`, timeout-bounded) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) plus a bounded `Snapshot.recent_notices` history (latest 8, oldest→newest) surfaces theme actions, import outcomes (Success with counts; Info `Already in library: N duplicates` when only duplicates skipped; Error for unsupported/missing when nothing added; Info when nothing supported found), YouTube add outcomes (Info for duplicate/already-resolving/0-new playlist; Success for added tracks/playlists; Error for resolve failures) and pluralized playlist/group notices as toasts once per `seq`, matching toast kind, queued in the UI so bursts are not lost; failures also logged; audio events carry a voice token so device errors cannot stop a newer voice; local durations probed by `local_audio_duration_ms` (`lofty` tags first, then Symphonia `source::probe_file_duration_ms` fallback for containers such as `.mkv`; no audio decoded) so all supported local formats are seekable |
+| Packaging & accessibility | Release exe uses Windows GUI subsystem (`windows_subsystem = "windows"` under `not(debug_assertions)`, no console window); debug/headless keeps console logging. Built-in palettes single-source in `api::BUILTIN_PALETTES` (`muted`/`faint` >= 4.5:1 WCAG AA on bg/panel/panel_deep/card/card_hover for every built-in palette including Latte, hierarchy preserved, light semantic inks `accent_text`/`purple_text`/`amber_text`/`red_text` AA on light surfaces; Latte `text #3A3D52`, `muted #414459`, `faint #484B62`); keyboard activation via `widgets::key_activate` on Settings tabs (Enter/Space + arrow navigation), theme cards, Playback radio rows (Enter/Space + arrows), Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons, plus Alt+↑ / Alt+↓ keyboard reorder of a focused Scene Playlist item in List and Box; Transport subtitle `Scene: <name>`/`No active scene playlist`; status ticker `Last log:`; Log naming unified; Refresh scenes disabled offline; Play disabled when the active playlist has no tracks; selection clears on scene change; stale Show group resets to All with fallback empty states; truthful About license wording (notices table, full texts in package repositories) |
+| Startup & background footprint | The audio output-device list loads lazily only when Settings → Audio is opened or **Refresh devices** is pressed (never at startup in the background); UI startup uses `CoreHandle::wait_for_first_snapshot` (`Condvar`-based, bounded 400 ms) instead of busy-polling; hiding to the tray or starting minimized calls `EmptyWorkingSet` to trim resident pages while playback and the engine keep running |
 | Pane fullscreen | Click a pane to select it, `~` (default binding = unshifted backquote key labelled `~`, configurable) or Docks → Fullscreen selected pane toggles maximize/restore; no per-pane maximize button; minimum pane width 220 px |
 | Configurable shortcuts | File → Keyboard shortcuts (default F2) edits every non-media binding (Play/Pause, Global Play/Pause + enabled toggle, Prev, Next, Stop, Fullscreen, Settings, Help, Keyboard shortcuts, Quit) with recording, canonical binding parsing via `api::canonical_shortcut_binding` (modifier/key aliases resolved, modifiers ordered, lowercase) used by storage normalization, UI shortcuts and conflict checks, validation via shared `ShortcutSettings::enabled_conflict` comparing canonical forms (Esc reserved; conflicts/invalid/unmodified-global rejected), Global Enabled also rejected with inline error when its binding is empty or conflicts with an enabled local action; Reset to defaults; global shortcut runtime-registered via Rune `register_shortcut`/`unregister_shortcut` (headless skips OS hooks); hardware media keys Play/Pause/Next/Previous fixed |
-| Custom themes | Built-in five palettes plus user themes in `config/themes/{id}.json` using the same 16-token template (`name` optional, `light`, hex colours; SoundDeck-compatible); id = file stem lowercased `[a-z0-9_-]+`, built-in ids reserved, 256 KB guard, atomic writes; built-in palette hex single-source in `api::BUILTIN_PALETTES`/`builtin_palette` (template uses Graphite); core owns all theme disk I/O (load/import/delete/template/reload); invalid files skipped with warnings; unknown/deleted selection falls back to Graphite and resets the setting; UI resolves palettes in memory only; built-in `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on surfaces |
+| Custom themes | Built-in five palettes plus user themes in `config/themes/{id}.json` using the same 16-token template (`name` optional, `light`, hex colours; SoundDeck-compatible); id = file stem lowercased `[a-z0-9_-]+`, built-in ids reserved, 256 KB guard, atomic writes; built-in palette hex single-source in `api::BUILTIN_PALETTES`/`builtin_palette` (template uses Graphite); core owns all theme disk I/O (load/import/delete/template/reload); custom themes also appear in a **Custom themes** list below the cards with a separate delete control outside the theme card (all cards equal height via a `Heights::BUTTON_SM` title row, no nested button inside a `role=button` card); clicking delete confirms via `Delete theme?` / **Delete theme** before sending `DeleteCustomTheme` for `config/themes/{id}.json`; invalid files skipped with warnings; unknown/deleted selection falls back to Graphite and resets the setting; UI resolves palettes in memory only; built-in `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on `bg`/`panel`/`panel_deep`/`card`/`card_hover` (all palettes incl. Latte) |
 | Local imports | Import files, Import folder, and drag/drop files or folders anywhere on the window; directories scanned recursively on `omm-import` (multiple roots, deterministic order, symlink/junction loops skipped, depth cap 32, unreadable skipped); local durations probed by `local_audio_duration_ms` (`lofty` tags + Symphonia container probe fallback for e.g. `.mkv`) on import (`Track.duration_ms` real, seek slider works for all supported formats) and missing durations backfilled at startup by `omm-durations`; only the original path is stored — never copied/moved; supported `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv` (no Opus); duplicates skipped and counts logged; completion/failure surfaced as a generic `Snapshot.notice` toast (Success with pluralized added/skipped counts; Info `Already in library: N duplicates` when only duplicates were skipped; Error with skipped counts and example paths when nothing added for unsupported/missing reasons; Info when nothing supported found) |
-| Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s / Info 4.5 s / Warning 8 s / Error 9.5 s with distinct colours/icons and full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) drives theme, import and YouTube resolve outcome toasts once per `seq`; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; log dialog wraps full lines; status ticker prefixed `Last log:`; transport subtitle labelled `Scene: X` or `No active scene playlist`; Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
+| Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s (check icon/accent) / Info 4.5 s (music-note icon/purple) / Warning 8 s (triangle/amber) / Error 9.5 s (distinct error glyph, separate from Warning's triangle; red border/fill) with full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) plus bounded `Snapshot.recent_notices` history (latest 8) drives theme, import, YouTube and playlist/group outcome toasts once per `seq`, queued in the UI rather than overwriting a visible toast; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; log dialog wraps full lines; status ticker prefixed `Last log:`; transport subtitle labelled `Scene: X` or `No active scene playlist`; Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
 | UI spacing & scaling | All spacing/padding/gaps/radii/control heights come from `src/ui/theme.rs` tokens (`Space`, `Radius`, `Heights`, `Widths`); no raw numbers outside the tokens; item panels scale through `theme::ItemMetrics` (shared `ui/track_widgets.rs` primitives; one shared `item_scale` preset Small/Mid/Large, schema v4) |
 | Volume layering | Master volume now; per-scene × per-track multipliers planned as F-24 (effective = master × scene × track, each 0..=1, default 1) |
 | UI layout | 4 variants offered (`OMM_UI_LAYOUT`); **V2 — Scenes first picked as default** (v1 = original sketch stays available) |
 | Name | `ObsMusicManager` working title (final name later) |
 | Repo | Public GitHub `Mantuoum/ObsMusicManager`, `master`; commit & push completed units; MVP done only when pushed |
 | Secrets | Never in the repo: credentials only in runtime `config/settings.json`; `.gitignore` covers `/config/`, `/target/`, `/dist/`, logs; `plan.md`/`context.md` are local-only; never commit `yt-dlp.exe` or `config/covers/` |
-| Licensing | Every OSS dependency and external tool listed with license in `THIRD_PARTY_NOTICES.md` + grouped in-app About view (UI, Audio, Networking/data, External tools) (F-23); includes `image` (MIT OR Apache-2.0), `lofty` (MIT OR Apache-2.0), yt-dlp (Unlicense/public domain); build-time only: `winres` (MIT), `toml` (MIT/Apache-2.0); icon artwork is original (generator uses Python + Pillow, dev-time only); the About copy states the notices file lists identifiers/notices and full license texts live in each package's repository (the notices file is a summary table, not bundled texts) |
+| Licensing | Every OSS dependency and external tool listed with license in `THIRD_PARTY_NOTICES.md` + an in-app About credits **card** with grouped sections (User interface, Audio, Networking & data, External tools (not bundled)) and license pills (F-23); includes `image` (MIT OR Apache-2.0), `lofty` (MIT OR Apache-2.0), yt-dlp (Unlicense/public domain); build-time only: `winres` (MIT), `toml` (MIT/Apache-2.0); icon artwork is original (generator uses Python + Pillow, dev-time only); the About copy states the notices file lists identifiers/notices and full license texts live in each package's repository (the notices file is a summary table, not bundled texts) |
 | Feature playbook | Written spec → core logic + tests → commands/events → UI + headless snapshot → docs → gates + memory check (`docs/BACKLOG.md`) |

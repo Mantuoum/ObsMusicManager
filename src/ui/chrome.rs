@@ -6,10 +6,10 @@ use rune_kit::shell::WindowTitlebar;
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem};
 
 use super::theme::{Heights, Pal, Radius, Space, Widths};
-use super::widgets::{self, BACK, CHECK, CLOSE, MAXIMIZE, MINIMIZE, MUSIC, WARNING};
+use super::widgets::{self, BACK, CHECK, CLOSE, ERROR, MAXIMIZE, MINIMIZE, MUSIC, WARNING};
 use super::{
-    close_overlays, reset_docks, shortcut_display, sync_drafts, toggle_menu, toggle_pane_maximize,
-    AppState, Confirm, Screen, SettingsTab, ToastKind, TOP_BAR_H,
+    close_overlays, dismiss_toast, reset_docks, shortcut_display, sync_drafts, toggle_menu,
+    toggle_pane_maximize, AppState, Confirm, Screen, SettingsTab, ToastKind, TOP_BAR_H,
 };
 use crate::api::{Command, ShortcutAction, Snapshot};
 
@@ -240,7 +240,7 @@ pub(super) fn toast_overlay(s: &AppState, k: &Kit, p: &Pal, cx: &Cx<AppState>) -
         ToastKind::Success => (&CHECK, p.accent, 1.0, p.card),
         ToastKind::Info => (&MUSIC, p.purple, 1.0, p.card),
         ToastKind::Warning => (&WARNING, p.amber, 1.0, p.card.mix(p.amber, 0.08)),
-        ToastKind::Error => (&WARNING, p.red, 1.5, p.card.mix(p.red, 0.16)),
+        ToastKind::Error => (&ERROR, p.red, 1.5, p.card.mix(p.red, 0.16)),
     };
     let close_button = el()
         .key("toast-close")
@@ -253,10 +253,10 @@ pub(super) fn toast_overlay(s: &AppState, k: &Kit, p: &Pal, cx: &Cx<AppState>) -
         .hover(p.hover())
         .press(p.press())
         .cursor(Cursor::Pointer)
-        .on_press(|s: &mut AppState| s.toast = None)
+        .on_press(|s: &mut AppState, tx: &mut Tx| dismiss_toast(s, tx))
         .child(icon(&CLOSE, 12.0).color(p.muted));
-    let close_button = widgets::key_activate(close_button, |s: &mut AppState, _tx: &mut Tx| {
-        s.toast = None;
+    let close_button = widgets::key_activate(close_button, |s: &mut AppState, tx: &mut Tx| {
+        dismiss_toast(s, tx);
     });
     Some(
         row()
@@ -273,7 +273,7 @@ pub(super) fn toast_overlay(s: &AppState, k: &Kit, p: &Pal, cx: &Cx<AppState>) -
             .items_start()
             .gap(Space::MD)
             .cursor(Cursor::Pointer)
-            .on_press(|s: &mut AppState| s.toast = None)
+            .on_press(|s: &mut AppState, tx: &mut Tx| dismiss_toast(s, tx))
             .child(icon(glyph, 16.0).color(tone).shrink_by(0.0))
             .child(
                 text(t.message.clone())
@@ -288,7 +288,8 @@ pub(super) fn toast_overlay(s: &AppState, k: &Kit, p: &Pal, cx: &Cx<AppState>) -
     )
 }
 
-/// Pending destructive-action confirmation (remove tracks / delete group) as a kit `Dialog`.
+/// Pending destructive-action confirmation (remove tracks / delete group / delete theme) as a
+/// kit `Dialog`.
 pub(super) fn confirm_dialog(
     snap: &Snapshot,
     confirm: Confirm,
@@ -336,6 +337,14 @@ pub(super) fn confirm_dialog(
                 "Delete group",
             )
         }
+        Confirm::DeleteTheme { id, name } => (
+            "confirm-delete-theme",
+            "Delete theme?".to_string(),
+            format!(
+                "Delete the custom theme \"{name}\"? Its file config/themes/{id}.json will be removed from disk."
+            ),
+            "Delete theme",
+        ),
     };
     let (key, title, desc, ok_label) = tracked;
     let action = confirm.clone();
@@ -361,6 +370,9 @@ pub(super) fn confirm_dialog(
                             }
                         }
                         Confirm::DeleteGroup(gid) => s.send(Command::DeleteGroup(*gid)),
+                        Confirm::DeleteTheme { id, .. } => {
+                            s.send(Command::DeleteCustomTheme { id: id.clone() })
+                        }
                     }
                     s.confirm = None;
                 })

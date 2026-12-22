@@ -387,7 +387,8 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
         if obs.version.is_empty() {
             "OBS connected".to_string()
         } else {
-            format!("OBS connected {}", obs.version)
+            // `obs.version` is the obs-websocket protocol version, not the OBS Studio version.
+            format!("OBS connected \u{00b7} WebSocket {}", obs.version)
         }
     } else {
         "OBS offline".to_string()

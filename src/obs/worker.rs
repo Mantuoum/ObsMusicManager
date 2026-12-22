@@ -84,7 +84,8 @@ struct SessionFlags {
 
 struct Session {
     ws: WebSocket<TcpStream>,
-    /// obs-websocket version from the Hello message ("5.5.0"), reported as `Connected.version`.
+    /// obs-websocket protocol version from the Hello message (`obsWebSocketVersion`,
+    /// e.g. "5.5.0") — not the OBS Studio version. Reported as `Connected.version`.
     hello_version: String,
     next_request_id: u64,
 }
@@ -309,6 +310,8 @@ impl Worker {
     /// Runs an identified session until it ends. Returns the exit reason and
     /// whether the session ever got a working snapshot (used to reset backoff).
     fn run_session(&mut self, session: &mut Session, config: &ObsConfig) -> (SessionExit, bool) {
+        // `hello_version` is the obs-websocket protocol version from Hello, not the
+        // OBS Studio version; the core/UI label it accordingly.
         self.emit(ObsEvent::Connected {
             version: session.hello_version.clone(),
         });
@@ -801,30 +804,71 @@ impl Worker {
         // --- 5. Make sure the source is an enabled scene item in every scene ---
         // Real OBS does NOT refuse duplicate scene items, so check GetSceneItemList
         // first; "already exists" errors are still tolerated for other servers.
+        // An existing item can be disabled (the user unchecked it in OBS), in which
+        // case it produces no audio in that scene: re-enable every disabled copy with
+        // SetSceneItemEnabled before counting the scene as covered.
         let mut added = 0usize;
         let mut present = 0usize;
+        let mut reenabled = 0usize;
         let mut failed: Vec<String> = Vec::new();
+        let mut reenable_failed: Vec<String> = Vec::new();
 
         for scene in &scenes {
             if created_scene.as_deref() == Some(scene.as_str()) {
-                // CreateInput already added it to this scene.
+                // CreateInput already added it as an enabled item in this scene.
                 present += 1;
                 continue;
             }
-            let already_there = match self.call(
+            let items = match self.call(
                 session,
                 flags,
                 "GetSceneItemList",
                 Some(json!({ "sceneName": scene })),
             ) {
-                CallResult::Ok(response) => protocol::parse_scene_item_sources(&response.data)
-                    .iter()
-                    .any(|source| source == name),
-                CallResult::Failed(_) | CallResult::Timeout => false,
+                CallResult::Ok(response) => protocol::parse_scene_items(&response.data),
+                CallResult::Failed(_) | CallResult::Timeout => Vec::new(),
                 CallResult::Exit(exit) => return Err(exit),
             };
-            if already_there {
+            let matching: Vec<_> = items
+                .iter()
+                .filter(|item| item.source_name == name)
+                .collect();
+            if !matching.is_empty() {
                 present += 1;
+                let mut scene_reenabled = false;
+                let mut scene_error: Option<String> = None;
+                for item in matching.iter().filter(|item| !item.enabled) {
+                    let data = json!({
+                        "sceneName": scene,
+                        "sceneItemId": item.scene_item_id,
+                        "sceneItemEnabled": true,
+                    });
+                    match self.call(session, flags, "SetSceneItemEnabled", Some(data)) {
+                        CallResult::Ok(_) => scene_reenabled = true,
+                        CallResult::Failed(response)
+                            if response.status.code == protocol::REQUEST_UNKNOWN_TYPE =>
+                        {
+                            scene_error.get_or_insert_with(|| {
+                                "this OBS WebSocket version lacks SetSceneItemEnabled".to_owned()
+                            });
+                        }
+                        CallResult::Failed(response) => {
+                            scene_error.get_or_insert_with(|| response.error_text());
+                        }
+                        CallResult::Timeout => {
+                            scene_error.get_or_insert_with(|| {
+                                "OBS did not answer SetSceneItemEnabled in time".to_owned()
+                            });
+                        }
+                        CallResult::Exit(exit) => return Err(exit),
+                    }
+                }
+                if scene_reenabled {
+                    reenabled += 1;
+                }
+                if let Some(reason) = scene_error {
+                    reenable_failed.push(format!("{scene} ({reason})"));
+                }
                 continue;
             }
 
@@ -871,24 +915,44 @@ impl Worker {
         if let Some(error) = &device_error {
             parts.push(format!("could not set the capture device ({error})"));
         }
-        if failed.is_empty() {
+        if failed.is_empty() && reenable_failed.is_empty() {
+            let reenabled_note = if reenabled > 0 {
+                Some(format!("re-enabled it in {}", scene_count(reenabled)))
+            } else {
+                None
+            };
             if created || added == total {
                 parts.push(format!("added it to {}", scene_count(total)));
             } else if added == 0 {
-                parts.push(format!("it is already in {}", scene_count(total)));
+                if let Some(note) = reenabled_note {
+                    parts.push(format!("it is already in {}; {note}", scene_count(total)));
+                } else {
+                    parts.push(format!("it is already in {}", scene_count(total)));
+                }
             } else {
                 let unit = if added == 1 { "scene" } else { "scenes" };
-                parts.push(format!(
-                    "added it to {added} more {unit} (now in all {total})"
-                ));
+                let base = format!("added it to {added} more {unit} (now in all {total})");
+                match reenabled_note {
+                    Some(note) => parts.push(format!("{base}; {note}")),
+                    None => parts.push(base),
+                }
             }
         } else {
             parts.push(format!("it is in {present} of {total} scenes"));
-            parts.push(format!(
-                "could not add it to {}: {}",
-                failed.len(),
-                failed.join(", ")
-            ));
+            if !failed.is_empty() {
+                parts.push(format!(
+                    "could not add it to {}: {}",
+                    failed.len(),
+                    failed.join(", ")
+                ));
+            }
+            if !reenable_failed.is_empty() {
+                parts.push(format!(
+                    "could not re-enable it in {}: {}",
+                    scene_count(reenable_failed.len()),
+                    reenable_failed.join(", ")
+                ));
+            }
         }
         if want_device.is_none() {
             parts.push(format!(
@@ -896,7 +960,7 @@ impl Worker {
             ));
         }
 
-        let ok = failed.is_empty() && device_error.is_none();
+        let ok = failed.is_empty() && reenable_failed.is_empty() && device_error.is_none();
         let message = format!("{}.", parts.join("; "));
         Ok(if ok { Ok(message) } else { Err(message) })
     }

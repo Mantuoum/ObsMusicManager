@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,9 +17,16 @@ use ureq::Agent;
 
 use super::{exe_dir, YoutubeEntry, YoutubeInfo};
 
-/// Format selector: prefer AAC/M4A audio (Symphonia here has no Opus decoder),
-/// then a plain MP4, then whatever is best.
-pub const AUDIO_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4]/best";
+/// Format selector: AAC/MP4 only (Symphonia here has no Opus decoder). Every candidate
+/// is constrained to an M4A/MP4 AAC stream; there is deliberately no unconstrained
+/// `/best` fallback that could select Opus/WebM.
+pub const AUDIO_FORMAT: &str =
+    "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]";
+
+/// Clear error when the AAC/MP4-only selector matches nothing (e.g. a video that only
+/// offers Opus/WebM audio).
+const FORMAT_UNAVAILABLE_MESSAGE: &str =
+    "No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)";
 
 /// Playlists expand to at most this many entries in the MVP.
 pub const MAX_PLAYLIST_ENTRIES: usize = 300;
@@ -38,6 +45,9 @@ const DOWNLOAD_READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_GLOBAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `yt-dlp --version` prints one line and exits; never let verification hang.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Metadata/`--dump-single-json` calls (resolve job, playback) must answer within this
+/// long so a hung yt-dlp cannot pin a worker or playback thread forever.
+const DUMP_JSON_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A directly streamable audio URL plus the request headers yt-dlp recommends.
@@ -181,13 +191,9 @@ fn download_to_file(agent: &Agent, url: &str, dest: &Path) -> Result<u64, String
 
 /// Runs `path --version` and returns the trimmed version string.
 fn ytdlp_version(path: &Path) -> Result<String, String> {
-    let child = base_command(path)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| spawn_failure(path, &err))?;
-    let output = wait_child_timeout(child, VERSION_TIMEOUT)?;
+    let mut cmd = base_command(path);
+    cmd.arg("--version");
+    let output = run_bounded(cmd, path, VERSION_TIMEOUT)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(match clean_ytdlp_error(&stderr) {
@@ -213,20 +219,47 @@ fn verify_ytdlp_exe(path: &Path) -> Result<String, String> {
     ytdlp_version(path)
 }
 
-/// Waits for `child` to exit, killing it after `timeout`, then returns its captured output.
-fn wait_child_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {
+/// Spawns `cmd` with stdin closed and stdout/stderr piped, then waits at most `timeout`
+/// for it to exit. `program` only feeds the readable message when spawning fails.
+fn run_bounded(mut cmd: Command, program: &Path, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().map_err(|err| spawn_failure(program, &err))?;
+    wait_child_timeout(child, timeout)
+}
+
+/// Reads a pipe to EOF, or returns an empty buffer when the pipe was not captured.
+fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buf);
+    }
+    buf
+}
+
+/// `yt-dlp did not respond within <timeout>`; whole seconds read as `60s`, short test
+/// timeouts as `200ms`.
+fn timeout_error(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("yt-dlp did not respond within {}s", timeout.as_secs())
+    } else {
+        format!("yt-dlp did not respond within {}ms", timeout.as_millis())
+    }
+}
+
+/// Polls `child` until it exits or `timeout` elapses. On timeout (or a wait error) the
+/// child is killed and reaped before the error is returned.
+fn wait_exit_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "yt-dlp did not respond within {} seconds",
-                        timeout.as_secs()
-                    ));
+                    return Err(timeout_error(timeout));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -237,9 +270,30 @@ fn wait_child_timeout(mut child: Child, timeout: Duration) -> Result<Output, Str
             }
         }
     }
-    child
-        .wait_with_output()
-        .map_err(|err| format!("Could not read yt-dlp output: {err}"))
+}
+
+/// Waits for `child` to exit, killing it after `timeout`, and returns its captured
+/// output. Stdout and stderr are drained concurrently on reader threads because JSON
+/// output can be much larger than an OS pipe buffer — reading only after exit could
+/// deadlock the child. The child is always reaped and both readers joined before
+/// returning (including on timeout), so no thread or handle is leaked.
+fn wait_child_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || read_pipe(stdout_pipe));
+    let stderr_reader = std::thread::spawn(move || read_pipe(stderr_pipe));
+
+    let status = wait_exit_timeout(&mut child, timeout);
+    // Whether the child exited or was killed and reaped, its pipe write ends are now
+    // closed, so both readers reach EOF. Join them even on failure.
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let status = status?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Download + verify + atomically install, with the verification hook injectable for tests.
@@ -397,23 +451,47 @@ fn spawn_failure(ytdlp: &Path, err: &io::Error) -> String {
 }
 
 /// Runs `yt-dlp --no-warnings --skip-download --dump-single-json <extra> -- <url>`
-/// and parses the JSON from stdout.
+/// bounded by `DUMP_JSON_TIMEOUT` and parses the JSON from stdout.
 fn run_dump_json(ytdlp: &Path, extra: &[&str], url: &str) -> Result<Value, String> {
+    run_dump_json_timeout(ytdlp, extra, url, DUMP_JSON_TIMEOUT)
+}
+
+/// `run_dump_json` with an injectable timeout (tests use a short deadline).
+fn run_dump_json_timeout(
+    ytdlp: &Path,
+    extra: &[&str],
+    url: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     let mut cmd = base_command(ytdlp);
     cmd.args(["--no-warnings", "--skip-download", "--dump-single-json"]);
     cmd.args(extra);
     cmd.arg("--").arg(url);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = cmd.output().map_err(|err| spawn_failure(ytdlp, &err))?;
+    let output = run_bounded(cmd, ytdlp, timeout)?;
+    interpret_dump_json(output)
+}
+
+/// Formats a non-zero `--dump-single-json` exit into a readable error. yt-dlp reports
+/// `Requested format is not available` when the AAC/MP4-only selector matches nothing
+/// (e.g. an Opus/WebM-only video), which is surfaced as a clear message.
+fn dump_json_error(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match clean_ytdlp_error(&stderr) {
+        Some(line) if line.contains("Requested format is not available") => {
+            FORMAT_UNAVAILABLE_MESSAGE.to_string()
+        }
+        Some(line) => format!("yt-dlp: {line}"),
+        None => match output.status.code() {
+            Some(code) => format!("yt-dlp failed with exit code {code}"),
+            None => "yt-dlp was terminated".to_string(),
+        },
+    }
+}
+
+/// Turns a finished `--dump-single-json` process into parsed JSON or a readable error.
+fn interpret_dump_json(output: Output) -> Result<Value, String> {
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(match clean_ytdlp_error(&stderr) {
-            Some(line) => format!("yt-dlp: {line}"),
-            None => match output.status.code() {
-                Some(code) => format!("yt-dlp failed with exit code {code}"),
-                None => "yt-dlp was terminated".to_string(),
-            },
-        });
+        return Err(dump_json_error(&output));
     }
     serde_json::from_slice::<Value>(&output.stdout).map_err(|err| {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -441,7 +519,8 @@ fn duration_ms(value: &Value) -> Option<u64> {
     Some((seconds * 1000.0).round() as u64)
 }
 
-/// Blocking: resolve a YouTube video or playlist URL with yt-dlp.
+/// Blocking: resolve a YouTube video or playlist URL with yt-dlp (bounded by
+/// `DUMP_JSON_TIMEOUT`).
 pub fn resolve_youtube(url: &str, ytdlp: &str) -> Result<YoutubeInfo, String> {
     let url = url.trim();
     if url.is_empty() {
@@ -564,11 +643,34 @@ fn select_stream_url(value: &Value) -> Option<String> {
     None
 }
 
+/// True when a yt-dlp format description is plainly one this build cannot decode
+/// (Opus/Vorbis in WebM/Ogg, or no audio at all). Missing or unknown fields are allowed.
+fn clearly_non_aac(value: &Value) -> bool {
+    if let Some(ext) = text_field(value, "ext") {
+        let ext = ext.to_ascii_lowercase();
+        if matches!(ext.as_str(), "webm" | "opus" | "ogg" | "weba") {
+            return true;
+        }
+    }
+    if let Some(acodec) = text_field(value, "acodec") {
+        let acodec = acodec.to_ascii_lowercase();
+        if acodec == "none" || acodec.starts_with("opus") || acodec.starts_with("vorbis") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Interprets `yt-dlp -J --no-playlist -f <AUDIO_FORMAT>` output.
 ///
-/// `Ok(None)` means the video resolved but exposes no plain HTTP(S) audio URL
-/// (e.g. only HLS/DASH manifests), so the caller should pipe yt-dlp's download.
+/// `None` means the video resolved but exposes no plain HTTP(S) audio URL
+/// (e.g. only HLS/DASH manifests), so the caller should pipe yt-dlp's download. A
+/// result whose selected format is plainly non-AAC (e.g. Opus/WebM) is also rejected
+/// here rather than handed to the decoder, which has no Opus support.
 pub fn parse_stream_info(value: &Value) -> Option<ResolvedStream> {
+    if clearly_non_aac(value) {
+        return None;
+    }
     let url = select_stream_url(value)?;
     let protocol = value
         .get("protocol")
@@ -590,9 +692,21 @@ pub fn parse_stream_info(value: &Value) -> Option<ResolvedStream> {
     Some(ResolvedStream { url, headers })
 }
 
-/// Blocking: get a direct HTTP(S) audio stream URL for `url` (video only).
+/// Turns a `--dump-single-json -f <AUDIO_FORMAT>` result into a direct stream. A result
+/// whose selected format is plainly non-AAC (e.g. Opus/WebM) is an error rather than a
+/// silent fallback, because the decoder here has no Opus support.
+fn interpret_stream_info(value: &Value) -> Result<Option<ResolvedStream>, String> {
+    if clearly_non_aac(value) {
+        return Err(FORMAT_UNAVAILABLE_MESSAGE.to_string());
+    }
+    Ok(parse_stream_info(value))
+}
+
+/// Blocking: get a direct HTTP(S) audio stream URL for `url` (video only). Bounded by
+/// `DUMP_JSON_TIMEOUT` so a hung yt-dlp cannot pin the playback thread.
 ///
-/// - `Err(msg)`: yt-dlp failed (missing binary, unavailable video, network error).
+/// - `Err(msg)`: yt-dlp failed (missing binary, unavailable video, network error,
+///   timeout, or no AAC/MP4 audio stream such as an Opus/WebM-only video).
 /// - `Ok(None)`: resolved, but no directly streamable HTTP(S) audio URL.
 pub fn resolve_stream(url: &str, ytdlp: &Path) -> Result<Option<ResolvedStream>, String> {
     let url = url.trim();
@@ -600,7 +714,7 @@ pub fn resolve_stream(url: &str, ytdlp: &Path) -> Result<Option<ResolvedStream>,
         return Err("No YouTube URL given".into());
     }
     let value = run_dump_json(ytdlp, &["--no-playlist", "-f", AUDIO_FORMAT], url)?;
-    Ok(parse_stream_info(&value))
+    interpret_stream_info(&value)
 }
 
 /// A running `yt-dlp -f <AUDIO_FORMAT> -o - <url>` download, read from stdout.
@@ -877,6 +991,122 @@ mod tests {
         assert!(parse_info(&json!({ "_type": "url" }), "https://x").is_err());
     }
 
+    #[test]
+    fn single_entry_playlist_parses() {
+        let value = json!({
+            "_type": "playlist",
+            "title": "One Song",
+            "entries": [{ "id": "onlyone1234", "title": "Solo" }]
+        });
+        match parse_info(&value, "https://www.youtube.com/playlist?list=PLone").unwrap() {
+            YoutubeInfo::Playlist { title, entries } => {
+                assert_eq!(title, "One Song");
+                assert_eq!(entries.len(), 1);
+                assert_eq!(
+                    entries[0].url,
+                    "https://www.youtube.com/watch?v=onlyone1234"
+                );
+            }
+            other => panic!("expected playlist, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audio_format_only_selects_aac_mp4_candidates() {
+        assert_eq!(
+            AUDIO_FORMAT,
+            "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]"
+        );
+        for selector in AUDIO_FORMAT.split('/').map(str::trim) {
+            assert_ne!(selector, "best", "unconstrained /best fallback");
+            assert_ne!(selector, "bestaudio", "unconstrained /bestaudio fallback");
+            assert!(selector.contains('['), "selector {selector} has no filter");
+            assert!(
+                selector.contains("m4a") || selector.contains("mp4a"),
+                "selector {selector} is not AAC/MP4 constrained"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: u32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatusExt::from_raw(code)
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatusExt::from_raw(code)
+    }
+
+    fn output_with(status: ExitStatus, stdout: &[u8], stderr: &[u8]) -> Output {
+        Output {
+            status,
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        }
+    }
+
+    #[test]
+    fn format_unavailable_error_is_reported_clearly() {
+        let output = output_with(
+            exit_status(1),
+            b"",
+            b"ERROR: [youtube] abc123: Requested format is not available. Use --list-formats for a list of available formats\n",
+        );
+        let err = interpret_dump_json(output).unwrap_err();
+        assert_eq!(err, FORMAT_UNAVAILABLE_MESSAGE);
+        assert!(err.contains("AAC/MP4"), "{err}");
+        assert!(err.contains("Opus/WebM"), "{err}");
+    }
+
+    #[test]
+    fn other_ytdlp_failures_stay_readable() {
+        let output = output_with(
+            exit_status(1),
+            b"",
+            b"\x1b[0;31mERROR:\x1b[0m [youtube] xyz: Video unavailable\n",
+        );
+        let err = interpret_dump_json(output).unwrap_err();
+        assert_eq!(err, "yt-dlp: [youtube] xyz: Video unavailable");
+
+        let silent = output_with(exit_status(2), b"", b"");
+        let err = interpret_dump_json(silent).unwrap_err();
+        assert_eq!(err, "yt-dlp failed with exit code 2");
+    }
+
+    #[test]
+    fn non_aac_streams_are_rejected() {
+        let opus = json!({
+            "url": "https://rr1.googlevideo.com/videoplayback?x=1",
+            "protocol": "https",
+            "ext": "webm",
+            "acodec": "opus"
+        });
+        assert_eq!(parse_stream_info(&opus), None);
+        let err = interpret_stream_info(&opus).unwrap_err();
+        assert_eq!(err, FORMAT_UNAVAILABLE_MESSAGE);
+
+        let webpage_opus = json!({
+            "url": "https://rr1.googlevideo.com/videoplayback?x=1",
+            "protocol": "https",
+            "acodec": "opus"
+        });
+        assert_eq!(parse_stream_info(&webpage_opus), None);
+
+        let aac = json!({
+            "url": "https://rr1.googlevideo.com/videoplayback?x=1",
+            "protocol": "https",
+            "ext": "m4a",
+            "acodec": "mp4a.40.2"
+        });
+        let stream = interpret_stream_info(&aac)
+            .expect("AAC is accepted")
+            .expect("direct stream");
+        assert_eq!(stream.url, "https://rr1.googlevideo.com/videoplayback?x=1");
+    }
+
     // -----------------------------------------------------------------------
     // yt-dlp auto-install (local mock HTTP server; no GitHub access)
     // -----------------------------------------------------------------------
@@ -995,18 +1225,53 @@ mod tests {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
+    const INSTALL_ATTEMPTS: usize = 4;
+    const INSTALL_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+    /// True when `err` is a transient loopback socket failure (not an HTTP status,
+    /// empty-body or verification error) that can occasionally occur under a heavily
+    /// loaded parallel test run.
+    fn is_transient_socket_error(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        [
+            "os error 10053",
+            "os error 10054",
+            "os error 10060",
+            "connection reset",
+            "connection aborted",
+            "connection refused",
+            "established connection was aborted",
+            "forcibly closed",
+            "broken pipe",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    /// Runs `attempt` (which starts a fresh mock server per call) up to
+    /// `INSTALL_ATTEMPTS` times, retrying only when the returned error is a transient
+    /// socket error. Non-transient outcomes and the last attempt are returned as-is so
+    /// the caller's assertions fail loudly on a real regression.
+    fn retry_transient_install<T>(
+        mut attempt: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
+        for tries in 1..=INSTALL_ATTEMPTS {
+            let outcome = attempt();
+            let transient = matches!(&outcome, Err(err) if is_transient_socket_error(err));
+            if !transient || tries == INSTALL_ATTEMPTS {
+                return outcome;
+            }
+            std::thread::sleep(INSTALL_RETRY_DELAY);
+        }
+        unreachable!("the last attempt always returns")
+    }
+
     #[test]
     fn install_downloads_verifies_and_replaces_the_exe() {
         let dir = crate::source::testutil::TempDir::new("ytdlp-install-ok");
         let payload = stub_payload(70_000);
-        let server = MockServer::start(200, payload.clone());
         let dest = ytdlp_dest_path(dir.path());
         let tmp = ytdlp_tmp_path(dir.path());
-        // Pretend an older install was already present; it must be replaced.
-        fs::write(&dest, b"old version").unwrap();
-        fs::write(&tmp, b"stale temp").unwrap();
-
-        let agent = download_agent(false);
         let verify = |path: &Path| -> Result<String, String> {
             let bytes = fs::read(path).map_err(|err| err.to_string())?;
             if bytes == payload {
@@ -1015,18 +1280,25 @@ mod tests {
                 Err("unexpected bytes".into())
             }
         };
-        let installed = install_ytdlp_with(
-            &agent,
-            &server.url("/release/yt-dlp.exe"),
-            dir.path(),
-            &verify,
-        )
+        let (installed, requests) = retry_transient_install(|| {
+            // Pretend an older install was already present; it must be replaced.
+            fs::write(&dest, b"old version").unwrap();
+            fs::write(&tmp, b"stale temp").unwrap();
+            let server = MockServer::start(200, payload.clone());
+            let agent = download_agent(false);
+            let installed = install_ytdlp_with(
+                &agent,
+                &server.url("/release/yt-dlp.exe"),
+                dir.path(),
+                &verify,
+            )?;
+            Ok((installed, server.requests()))
+        })
         .expect("install succeeds");
 
         assert_eq!(installed, dest);
         assert_eq!(fs::read(&dest).unwrap(), payload);
         assert!(!tmp.exists(), "temp file must be gone after install");
-        let requests = server.requests();
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(
             requests[0].starts_with("GET /release/yt-dlp.exe HTTP/1.1"),
@@ -1037,13 +1309,15 @@ mod tests {
     #[test]
     fn install_reports_http_status_and_cleans_up() {
         let dir = crate::source::testutil::TempDir::new("ytdlp-install-404");
-        let server = MockServer::start(404, b"not found".to_vec());
-        let agent = download_agent(false);
-        let verify = |_: &Path| -> Result<String, String> {
-            panic!("verification must not run when the download fails")
-        };
-        let err = install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
-            .expect_err("HTTP 404 must fail");
+        let err = retry_transient_install(|| {
+            let server = MockServer::start(404, b"not found".to_vec());
+            let agent = download_agent(false);
+            let verify = |_: &Path| -> Result<String, String> {
+                panic!("verification must not run when the download fails")
+            };
+            install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
+        })
+        .expect_err("HTTP 404 must fail");
         assert!(err.contains("404"), "{err}");
         assert!(err.contains("HTTP"), "{err}");
         assert!(!ytdlp_dest_path(dir.path()).exists());
@@ -1053,12 +1327,15 @@ mod tests {
     #[test]
     fn install_rejects_an_empty_download() {
         let dir = crate::source::testutil::TempDir::new("ytdlp-install-empty");
-        let server = MockServer::start(200, Vec::new());
-        let agent = download_agent(false);
-        let verify =
-            |_: &Path| -> Result<String, String> { panic!("verification must not run on empty") };
-        let err = install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
-            .expect_err("empty body must fail");
+        let err = retry_transient_install(|| {
+            let server = MockServer::start(200, Vec::new());
+            let agent = download_agent(false);
+            let verify = |_: &Path| -> Result<String, String> {
+                panic!("verification must not run on empty")
+            };
+            install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
+        })
+        .expect_err("empty body must fail");
         assert!(err.contains("empty"), "{err}");
         assert!(!ytdlp_dest_path(dir.path()).exists());
         assert!(!ytdlp_tmp_path(dir.path()).exists());
@@ -1067,12 +1344,15 @@ mod tests {
     #[test]
     fn failed_verification_leaves_no_temp_or_destination() {
         let dir = crate::source::testutil::TempDir::new("ytdlp-install-verify");
-        let server = MockServer::start(200, stub_payload(1_000));
-        let agent = download_agent(false);
-        let verify =
-            |_: &Path| -> Result<String, String> { Err("yt-dlp --version failed: boom".into()) };
-        let err = install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
-            .expect_err("failed verification must fail the install");
+        let err = retry_transient_install(|| {
+            let server = MockServer::start(200, stub_payload(1_000));
+            let agent = download_agent(false);
+            let verify = |_: &Path| -> Result<String, String> {
+                Err("yt-dlp --version failed: boom".into())
+            };
+            install_ytdlp_with(&agent, &server.url("/yt-dlp.exe"), dir.path(), &verify)
+        })
+        .expect_err("failed verification must fail the install");
         assert!(err.contains("boom"), "{err}");
         assert!(!ytdlp_dest_path(dir.path()).exists());
         assert!(!ytdlp_tmp_path(dir.path()).exists());
@@ -1091,6 +1371,71 @@ mod tests {
         fs::write(&fake, b"this is not an executable").unwrap();
         let err = verify_ytdlp_exe(&fake).expect_err("a text file is not yt-dlp");
         assert!(err.contains("yt-dlp"), "{err}");
+    }
+
+    /// A command that would run far longer than the test deadline.
+    fn sleeping_command() -> Command {
+        if cfg!(windows) {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        }
+    }
+
+    /// A command that writes well over an OS pipe buffer (4 KB) to stdout.
+    fn large_output_command() -> Command {
+        if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/C",
+                "for /L %i in (1,1,800) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -n 800",
+            ]);
+            cmd
+        }
+    }
+
+    #[test]
+    fn bounded_command_times_out_a_sleeping_child() {
+        let start = Instant::now();
+        let err = run_bounded(
+            sleeping_command(),
+            Path::new("sleeping-child"),
+            Duration::from_millis(200),
+        )
+        .expect_err("a sleeping child must time out");
+        assert_eq!(err, "yt-dlp did not respond within 200ms");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timeout returned too late: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn bounded_command_drains_large_output_without_deadlocking() {
+        let output = run_bounded(
+            large_output_command(),
+            Path::new("large-output-child"),
+            Duration::from_secs(10),
+        )
+        .expect("large output must be drained concurrently, not deadlock");
+        assert!(output.status.success(), "child failed: {:?}", output.status);
+        assert!(
+            output.stdout.len() > 8192,
+            "stdout was not fully captured: {} bytes",
+            output.stdout.len()
+        );
     }
 
     #[test]

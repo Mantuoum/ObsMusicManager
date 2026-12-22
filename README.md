@@ -5,7 +5,7 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 4. The behaviour contract is [`SPEC.md`](SPEC.md);
+**Status:** MVP, review round 5. The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
 ## Build & run
@@ -30,8 +30,9 @@ debug builds keep the console for logs. The first build compiles Rune from git a
    password if you like).
 2. **App:** open Settings → OBS, enter the host/port/password, **Save OBS settings**, then press
    **Set up OBS source**. The app creates (or reuses) an Audio Input Capture source named
-   *Scene Music* on the `CABLE Output` device, turns its monitoring off, and adds it to every scene
-   so music keeps playing across scene switches.
+   *Scene Music* on the `CABLE Output` device, turns its monitoring off, and makes sure it is an
+   **enabled** scene item in every scene (an existing *Scene Music* item that was disabled in a
+   scene is re-enabled) so music keeps playing across scene switches.
 3. **Library:** *Import* local audio files, *Import folder* for a whole folder (scanned
    recursively on a worker thread), or drag files/folders onto the window. Only the path
    reference is stored in `config/library.json` — files are never copied or moved, and
@@ -44,11 +45,17 @@ debug builds keep the console for logs. The first build compiles Rune from git a
    and failures appear as toasts with pluralized counts and example paths when nothing could
    be added; a selection containing only already-imported duplicates shows an Info
    "Already in library: N duplicates" toast instead of an error. Failed YouTube resolves
-   also show an error toast. You can also *Add URL* for YouTube videos or playlists. Organize
-   tracks into groups, select one or more tracks, and add them to a scene's playlist with
-   **Add selected** or by dragging them onto the Scene Playlist panel.
+   also show an error toast; a duplicate or already-resolving URL, and a playlist that adds
+   no new videos, show an Info toast, while added tracks/playlists show Success. You can also
+   *Add URL* for YouTube videos or playlists; only AAC/MP4 audio is requested, so a video
+   that offers only Opus/WebM audio fails to resolve with a clear "No AAC/MP4 audio stream
+   is available…" error. Organize tracks into
+   groups, select one or more tracks, and add them to a scene's playlist with the selection
+   footer's **Add to {Scene}** (the selected scene's playlist) or **Add to…** (a menu of
+   every scene's playlist), or by dragging them onto the Scene Playlist panel.
 4. **Scenes:** every OBS scene gets its own playlist automatically (an empty playlist plays
-   silence). The playlist is always named after its scene and cannot be renamed. In the
+   silence). The playlist is always named after its scene and cannot be renamed (there is no
+   rename path or command). In the
    Scenes panel pick the scene to edit (default = the live scene), add tracks, and choose
    what happens when the scene becomes active (fresh track, resume, restart). Shuffle/Ordered
    and Play/Pause live in the transport bar.
@@ -144,8 +151,9 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 - **Custom themes:** Settings → Appearance lists the five built-in palettes plus custom
   themes from `config/themes/*.json`. Use **Import theme…** to add a JSON file, **New theme
   template** to create `config/themes/custom-theme.json` from Graphite, **Reload** to pick
-  up hand edits without restarting, and the delete button on a custom card to remove it. A
-  custom theme uses the same template as the built-ins — `name` (optional), `light`, and 16
+  up hand edits without restarting, and the delete control in the **Custom themes** list
+  below the cards (kept outside the theme cards, so all cards stay equal height) to remove
+  a custom theme after confirming **Delete theme?** A custom theme uses the same template as the built-ins — `name` (optional), `light`, and 16
   `#RRGGBB` tokens: `bg`, `panel`, `panel_deep`, `card`, `card_hover`, `field`, `border`,
   `border_soft`, `text`, `muted`, `faint`, `accent`, `accent_soft`, `purple`, `amber`,
   `red`. The file name (lowercase letters, digits, `-`, `_`) becomes the theme id; built-in
@@ -154,14 +162,22 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 
 ![Settings — Appearance with built-in and custom themes](docs/screenshots/settings-appearance.png)
 
-- **Playlist editing:** drag rows/cards up and down (or use ↑/↓) to reorder; drag a track/card
-  (or the selection) from Library onto Scene Playlist to add it. Clicking an item highlights
-  it; clicking blank space or pressing `Esc` clears the selection.
+- **Playlist editing:** drag rows/cards up and down to reorder; List rows also have
+  **Move up** / **Move down** buttons, and in either view you can focus an item and press
+  `Alt+↑` / `Alt+↓` to move it. Drag a track/card (or the selection) from Library onto Scene
+  Playlist to add it. Clicking an item highlights it; clicking blank space or pressing `Esc`
+  clears the selection.
 - **Custom titlebar & status:** the titlebar has a full-width 1 px bottom divider; the OBS
   connection status lives in the status bar only (not duplicated in the Scenes panel), and
-  the Scenes cards show just the track count (`♪ Empty` / `♪ N tracks`). Toasts appear at the
-  top-right below the titlebar, wrap long messages, and dismiss on click or the close button;
-  a playback error chip shows "Playback error" (full text in its tooltip) and opens the Log.
+  the Scenes cards show just the track count (`♪ Empty` / `♪ N tracks`). While connected the
+  status bar reads `OBS connected · WebSocket {version}`, Settings → OBS shows
+  `Connected to OBS (WebSocket {version})`, and the Log records the same line — that version
+  is the obs-websocket version from OBS's Hello frame, not the OBS Studio version. Toasts
+  appear at the top-right below the titlebar, wrap long messages, and dismiss on click or the
+  close button; each kind has its own icon, tone and fill (Success check, Info music note,
+  Warning triangle, Error a distinct error glyph) and bursts queue instead of overwriting a
+  visible toast; errors use the full message text. A playback error chip shows "Playback
+  error" (full text in its tooltip) and opens the Log.
 
 ![Settings — Playback with interactive scene-entry choices and crossfade controls](docs/screenshots/settings-playback.png)
 
@@ -171,36 +187,46 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   control. This works for Settings tabs, theme cards, Playback scene-entry choices,
   Library/Playlist rows and cards, scene cards, group toggles, the playback error chip, toast
   close and titlebar caption buttons. In Settings, arrow keys move between tabs; on the
-  Playback scene-entry radio rows, arrow keys move between Fresh / Resume / Restart.
-- **Readable contrast:** all built-in palettes keep `muted` and `faint` text at WCAG AA
-  (≥ 4.5:1) on the main surfaces while preserving the text → muted → faint hierarchy. The
-  Library List view now highlights the playing row the same way as Scene Playlist (accent
+  Playback scene-entry radio rows, arrow keys move between Fresh / Resume / Restart. A
+  focused Scene Playlist item (List or Box) moves with `Alt+↑` / `Alt+↓`.
+- **Readable contrast:** all five built-in palettes (including the light Latte palette) keep
+  `muted` and `faint` text at WCAG AA (≥ 4.5:1) on `bg`, `panel`, `panel_deep`, `card` and
+  `card_hover` while preserving the text → muted → faint hierarchy; the light semantic inks
+  (`accent_text`, `purple_text`, `amber_text`, `red_text`) also meet AA on light surfaces.
+  The Library List view highlights the playing row the same way as Scene Playlist (accent
   wash + soft border; selection gets the accent border).
 - **Playback feedback:** the transport subtitle is labelled (`Scene: <name>`, or
   `No active scene playlist`), the status bar prefixes the last log line with `Last log:`,
   and the Log is consistently called "Log" in the status bar, dialog and Help.
 
-### Resource usage (measured on the dev PC, release build, review round 3)
+### Resource usage (measured on the dev PC, release build, review round 5)
 
 | State | Private working set | Private bytes (commit) | Notes |
 | --- | --- | --- | --- |
-| Window open + streaming a local file | ~18.0 MB | 22.3–22.4 MB | live probe; CPU measured while capture probe active |
-| Hidden in tray + still streaming | ~18.0 MB | 22.3–22.4 MB | live probe; no webview; playback continues |
-| CPU while streaming | ~1.6% of one core | — | measured during the hidden live-probe window with the cable capture active (probe-inclusive ~1.8%) |
+| Window open, idle (OBS offline) | ~15.0 MB | ~19.1 MB | fresh temp config, empty library |
+| Hidden in tray, idle | ~3.5 MB | ~19.7 MB | trimmed with `EmptyWorkingSet`; stable across repeated samples |
+| Window open + streaming a local file | ~17.5–17.9 MB | ~21.7–22.3 MB | mock OBS on an alternate port; 48 kHz stereo WAV; CPU ~2.1% while visible |
+| Hidden in tray + still streaming | ~3.9–4.0 MB | ~21.9–22.4 MB | playback continues; CPU ~0.5–1.0% of one core |
 
-Measured with `temp\live_probe.py` on the release exe (CPU-first, mock OBS, temp config loaded
-from v1 fixture files and migrated correctly): cable output was AUDIBLE on Scene A, SILENT on
-Scene B, then AUDIBLE again on Scene A. Total working set was 64.8–65.2 MB including shared
-system DLLs. These numbers predate the round-4 UI item/widget changes, which do not change the
-audio buffers or streaming memory model.
+Measured with a local mock OBS server on an alternate port (OBS's 4455 was untouched) and a
+40 s 48 kHz stereo WAV; volume was set to 0 so no tone played while OBS was running. Private
+working set is the `\Process(obs-music-manager)\Working Set - Private` counter; private bytes
+is `GetProcessMemoryInfo` PrivateUsage. These numbers replace the earlier round-3 figures,
+which predated the round-4/5 UI changes, lazy device enumeration and the tray trim.
 
-**Budget note:** the SPEC §1.1 hidden-idle target is ≤ 12 MB private working set; the measured
-~18 MB private working set (22.3–22.4 MB private bytes) is still above that target and is a
-known gap. The window-idle target (≤ 20 MB) and streaming target (≤ 30 MB flat) are met at
-these measured values.
+**Budget note:** all three SPEC §1.1 memory budgets are met: hidden idle ~3.5 MB (≤ 12 MB),
+window idle ~15.0 MB (≤ 20 MB), and streaming ~17.5–17.9 MB window / ~3.9–4.0 MB hidden
+(≤ 30 MB flat). Hidden streaming CPU was ~0.5–1.0% of one core (under the <2% target);
+window-visible streaming sampled ~2.1% while repainting progress with the window open.
 
 The UI defaults to Rune's CPU painter for the lowest memory (set `RUNE_CPU_FIRST=auto` or
 `0` to use the GPU renderer instead: ~54 MB private working set on this PC).
+
+Memory is also kept down by loading less work at startup: the audio output-device list is
+enumerated lazily (only when Settings → Audio is opened or **Refresh devices** is pressed),
+the UI waits on the core's `wait_for_first_snapshot` signal instead of polling, and hiding the window
+to the tray or starting minimized trims resident pages with `EmptyWorkingSet` while playback
+and the engine keep running.
 
 ### Tests
 
@@ -210,7 +236,7 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: **425 library tests passed** (5 ignored live YouTube) + doc tests
+Current verified counts: **453 library tests passed** (5 ignored live YouTube) + doc tests
 (0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
@@ -228,7 +254,7 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
   music fades out and stays silent. Play/Pause and track changes also crossfade by default
   (each switchable in Settings → Playback).
 - **One playlist per scene**, created automatically for every OBS scene and always named after
-  the scene (no rename); one track can sit in several scene playlists.
+  the scene (there is no rename path or command); one track can sit in several scene playlists.
 - **Library.** Every imported track lives here, even when it is in no playlist. Import audio
   files or whole folders (scanned recursively on a worker thread) with the buttons or by
   dragging files/folders onto the window; local files are referenced by path, never copied
@@ -249,7 +275,7 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
   screen-share audio, recordings, etc.). The only way to hear it locally is OBS's own audio
   monitoring for that source.
 - **Tiny footprint.** Rust, no webview, no Electron. Low memory and CPU (see Resource usage
-  for the measured figures and the remaining hidden-idle budget gap).
+  for the measured figures; all three SPEC memory budgets are met).
 - **OBS-style workspace.** Panels are docks: rearranged by dragging, click a pane then press `~`
   (or the configured fullscreen shortcut) to fill the workspace, and **Reset docks** restores
   the default layout.
@@ -264,15 +290,20 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
   Hardware media Play/Pause, Next and Previous keys are fixed. `Esc` closes overlays/screens
   and clears selection.
 - **YouTube without manual setup.** Settings → YouTube downloads the official Windows `yt-dlp.exe`
-  into `config/tools/` and verifies it; yt-dlp is never bundled in the repo.
+  into `config/tools/` and verifies it; yt-dlp is never bundled in the repo. YouTube playback
+  requests AAC/MP4 audio only (Symphonia has no Opus decoder, and there is no `/best` fallback):
+  a video that offers only Opus/WebM fails to resolve with a clear "No AAC/MP4 audio stream
+  is available…" error. yt-dlp metadata calls are time-limited, so a stalled resolve is killed
+  with a readable error (`yt-dlp did not respond within <N>s`) instead of hanging.
 
 ## Credits & licenses
 
 Every third-party component and external tool is listed with its license in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and in the app under Settings → About, grouped
-into UI, Audio, Networking/data and External tools cards with license pills. The notices file is
-a package/license summary generated from `Cargo.lock`; full license texts live in each package's
-repository and are not bundled. yt-dlp is downloaded
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and in the app under Settings → About, in one
+credits card with grouped sections for User interface, Audio, Networking & data and External
+tools, each entry with a license pill. The notices file is a package/license summary generated
+from `Cargo.lock`; full license texts live in each package's repository and are not bundled.
+yt-dlp is downloaded
 on demand from its official GitHub release (public domain / Unlicense) and is not bundled. The
 application icon (`assets/icon.png`, `assets/app.ico`) is original artwork generated by
 `assets/make_icon.py`; the Windows executable embeds it together with version metadata via the

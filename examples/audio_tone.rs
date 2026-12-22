@@ -52,11 +52,11 @@ fn main() {
     while Instant::now() < deadline && !ended {
         match handle.events.recv_timeout(Duration::from_millis(100)) {
             Ok(AudioEvent::DeviceStarted { name }) => println!("Device started: {name}"),
-            Ok(AudioEvent::DeviceError { message }) => {
+            Ok(AudioEvent::DeviceError { message, .. }) => {
                 eprintln!("Device error: {message}");
                 break;
             }
-            Ok(AudioEvent::TrackEnded) => {
+            Ok(AudioEvent::TrackEnded { .. }) => {
                 println!("TrackEnded at {} ms", handle.position_ms());
                 ended = true;
             }

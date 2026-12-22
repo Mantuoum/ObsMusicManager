@@ -5,7 +5,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 
 use super::super::theme::{self, Heights, Pal, Radius, Space, Widths, THEMES};
 use super::super::widgets::{self, *};
-use super::super::{apply_theme, toast_error, toast_info, AppState};
+use super::super::{apply_theme, toast_error, toast_info, AppState, Confirm};
 use super::common::{card, divider, heading_style, section_title, toggle_row};
 use crate::api::{Command, ItemScale, ItemView};
 
@@ -45,18 +45,11 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
     let st = &snap.settings;
     let mut entries: Vec<_> = THEMES
         .iter()
-        .map(|(id, label)| {
-            (
-                (*id).to_string(),
-                (*label).to_string(),
-                theme::palette(id),
-                false,
-            )
-        })
+        .map(|(id, label)| ((*id).to_string(), (*label).to_string(), theme::palette(id)))
         .collect();
     for t in &snap.custom_themes {
         if let Some(pal) = theme::custom_palette(t) {
-            entries.push((t.id.clone(), t.palette.display_name(&t.id), pal, true));
+            entries.push((t.id.clone(), t.palette.display_name(&t.id), pal));
         }
     }
 
@@ -66,7 +59,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         .gap(Space::LG)
         .flex_wrap()
         .items_start();
-    for (id, label, tp, is_custom) in entries {
+    for (id, label, tp) in entries {
         let active = s.theme_name.eq_ignore_ascii_case(&id);
         let preview = row()
             .w_full()
@@ -96,8 +89,10 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             .child(dot(tp.amber, 9.0))
             .child(dot(tp.red, 9.0));
 
-        let mut title_row = row()
+        // Every theme card has the same title-row height (built-in and custom alike).
+        let title_row = row()
             .w_full()
+            .h(Heights::BUTTON_SM)
             .min_w(0.0)
             .gap(Space::XS)
             .center_y()
@@ -114,17 +109,6 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             } else {
                 el()
             });
-        if is_custom {
-            let del_id = id.clone();
-            title_row = title_row.child(
-                icon_btn(&widgets::TRASH, &format!("Delete custom theme {label}"))
-                    .on_press(move |s: &mut AppState| {
-                        s.send(Command::DeleteCustomTheme { id: del_id.clone() });
-                    })
-                    .build(k)
-                    .key(format!("theme-delete-{id}")),
-            );
-        }
 
         let choose_id = id.clone();
         let key_id = id.clone();
@@ -156,6 +140,64 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             move |s: &mut AppState, _tx: &mut Tx| choose_theme(s, key_id.clone()),
         ));
     }
+
+    // Custom themes are listed below the cards with a sibling delete control (never nested
+    // inside a card button) so selecting a theme and deleting one are separate, unambiguous
+    // actions; deletion goes through a confirmation dialog.
+    let mut custom_rows = col().key("theme-custom-rows").w_full().gap(Space::XS);
+    for t in &snap.custom_themes {
+        let label = t.palette.display_name(&t.id);
+        let del_id = t.id.clone();
+        let del_name = label.clone();
+        custom_rows = custom_rows.child(
+            row()
+                .key(format!("theme-custom-row-{}", t.id))
+                .w_full()
+                .min_w(0.0)
+                .h(Heights::ROW)
+                .px(Space::MD)
+                .gap(Space::MD)
+                .center_y()
+                .radius(Radius::MD)
+                .fill(p.card)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(label.clone())
+                        .font(k.ty.ui_medium)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    icon_btn(&widgets::TRASH, &format!("Delete custom theme {label}"))
+                        .on_press(move |s: &mut AppState| {
+                            s.confirm = Some(Confirm::DeleteTheme {
+                                id: del_id.clone(),
+                                name: del_name.clone(),
+                            });
+                        })
+                        .build(k)
+                        .key(format!("theme-delete-{}", t.id)),
+                ),
+        );
+    }
+    let custom_themes = col()
+        .key("theme-custom-themes")
+        .w_full()
+        .gap(Space::SM)
+        .child(
+            text("Custom themes")
+                .font(k.ty.small_medium)
+                .color(p.muted),
+        )
+        .child(custom_rows)
+        .child(
+            text("Deleting a custom theme asks for confirmation and removes its file from config/themes.")
+                .font(k.ty.small)
+                .color(p.muted)
+                .wrap(),
+        );
 
     let theme_controls = row()
         .key("theme-actions")
@@ -274,23 +316,26 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         .build(k)
         .key("set-start-minimized");
 
+    let mut theme_card = card(p)
+        .key("appearance-theme-card")
+        .child(section_title(
+            k,
+            p,
+            "Theme",
+            "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes. The choice is saved in settings and applies to every screen immediately. Custom themes live in config/themes/*.json using the same palette tokens (name, light, bg, panel, panel_deep, card, card_hover, field, border, border_soft, text, muted, faint, accent, accent_soft, purple, amber, red); import a JSON file, start from the template, or reload without restarting.",
+        ))
+        .child(swatches);
+    if !snap.custom_themes.is_empty() {
+        theme_card = theme_card.child(custom_themes);
+    }
+    theme_card = theme_card.child(theme_controls);
+
     col()
         .key("settings-appearance")
         .w_full()
         .gap(Space::XL)
         .child(text("Appearance").font(heading_style(k)).color(p.text))
-        .child(
-            card(p)
-                .key("appearance-theme-card")
-                .child(section_title(
-                    k,
-                    p,
-                    "Theme",
-                    "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes. The choice is saved in settings and applies to every screen immediately. Custom themes live in config/themes/*.json using the same palette tokens (name, light, bg, panel, panel_deep, card, card_hover, field, border, border_soft, text, muted, faint, accent, accent_soft, purple, amber, red); import a JSON file, start from the template, or reload without restarting.",
-                ))
-                .child(swatches)
-                .child(theme_controls),
-        )
+        .child(theme_card)
         .child(
             card(p)
                 .key("appearance-views-card")

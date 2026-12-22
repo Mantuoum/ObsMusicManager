@@ -5,12 +5,15 @@
 //!   out of `ObsHandle::events` and are drained by the core.
 //! - `ObsCommand::Connect(config)` asks the worker to (re)connect with that config and
 //!   keep retrying with backoff until a new Connect / Disconnect / Shutdown.
-//! - On connect: emit Connected, then Scenes { scenes, current } from `GetSceneList`
-//!   and `GetCurrentProgramScene`. Forward `CurrentProgramSceneChanged` as CurrentScene.
-//!   Re-fetch scenes on `SceneListChanged` / `CurrentSceneCollectionChanged`.
+//! - On connect: emit Connected (its `version` is the obs-websocket protocol version
+//!   from Hello, not the OBS Studio version), then Scenes { scenes, current } from
+//!   `GetSceneList` and `GetCurrentProgramScene`. Forward `CurrentProgramSceneChanged`
+//!   as CurrentScene. Re-fetch scenes on `SceneListChanged` /
+//!   `CurrentSceneCollectionChanged`.
 //! - `ObsCommand::SetupSource`: ensure a `wasapi_input_capture` input named
 //!   `config.source_name` exists (creating it if needed using `capture_device_id`),
-//!   monitor type NONE, and add it as an enabled scene item to every scene.
+//!   monitor type NONE, and add it as an enabled scene item to every scene (an
+//!   existing disabled item is re-enabled with `SetSceneItemEnabled`).
 //!   Emit SetupResult { ok, message }.
 //!
 //! Implementation notes:

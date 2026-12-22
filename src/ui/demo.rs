@@ -214,6 +214,14 @@ fn scene_demo_confirm(s: &mut AppState) {
     open_confirm_remove(s);
 }
 
+fn scene_demo_confirm_delete_theme(s: &mut AppState) {
+    scene_demo_custom_theme(s);
+    s.confirm = Some(Confirm::DeleteTheme {
+        id: "ocean-custom".into(),
+        name: "Ocean Custom".into(),
+    });
+}
+
 fn jobs_fixture() -> Vec<JobView> {
     vec![
         JobView {
@@ -364,6 +372,7 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-toast-warning", scene_demo_toast_warning),
     ("demo-log", scene_demo_log),
     ("demo-confirm", scene_demo_confirm),
+    ("demo-confirm-delete-theme", scene_demo_confirm_delete_theme),
     ("demo-jobs", scene_demo_jobs),
     ("demo-offline", scene_demo_offline),
     ("demo-settings", |s| {

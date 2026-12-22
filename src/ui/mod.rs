@@ -46,8 +46,8 @@ use rune_kit::shell::{
 use rune_kit::Kit;
 
 use crate::api::{
-    Command, CustomTheme, GroupId, NoticeLevel, Playlist, PlaylistId, Settings, ShortcutAction,
-    Snapshot, TrackId,
+    normalized_path, Command, CustomTheme, GroupId, Library, Notice, NoticeLevel, Playlist,
+    PlaylistId, Settings, ShortcutAction, Snapshot, Track, TrackId, TrackSource,
 };
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
@@ -136,6 +136,7 @@ pub enum DeviceList {
 pub enum Confirm {
     RemoveTracks(Vec<TrackId>),
     DeleteGroup(GroupId),
+    DeleteTheme { id: String, name: String },
 }
 
 /// Severity of a transient toast notification.
@@ -200,6 +201,104 @@ pub struct ToastState {
     pub expires_at: f64,
 }
 
+/// One toast waiting behind the visible one: message, severity and how long to show it once
+/// it becomes visible.
+#[derive(Clone, Debug)]
+struct QueuedToast {
+    message: String,
+    kind: ToastKind,
+    secs: f64,
+}
+
+/// Maximum number of toasts waiting behind the visible one. When the queue is full a new toast
+/// only replaces the oldest queued toast of the lowest severity if it is strictly more severe;
+/// otherwise the new toast is dropped, so errors are never lost behind success/info toasts.
+const TOAST_QUEUE_MAX: usize = 5;
+
+/// Higher = kept over lower-severity toasts when the toast queue is full.
+fn toast_severity(kind: ToastKind) -> u8 {
+    match kind {
+        ToastKind::Success => 0,
+        ToastKind::Info => 1,
+        ToastKind::Warning => 2,
+        ToastKind::Error => 3,
+    }
+}
+
+/// Advances the visible/pending toast state at time `now`: clears the visible toast once it has
+/// expired and promotes the next queued toast (with a fresh expiry from `now`). Returns true
+/// when visible state changed. A pinned toast (frozen demo snapshots: `expires_at` = infinity)
+/// never expires.
+fn advance_toast(
+    toast: &mut Option<ToastState>,
+    queue: &mut VecDeque<QueuedToast>,
+    now: f64,
+) -> bool {
+    let mut changed = false;
+    if toast.as_ref().is_some_and(|t| now >= t.expires_at) {
+        *toast = None;
+        changed = true;
+    }
+    if toast.is_none() {
+        if let Some(next) = queue.pop_front() {
+            *toast = Some(ToastState {
+                message: next.message,
+                kind: next.kind,
+                expires_at: now + next.secs,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Shows a toast immediately when none is visible, otherwise queues it behind the visible one
+/// (bounded; see [`TOAST_QUEUE_MAX`]).
+fn queue_toast(
+    toast: &mut Option<ToastState>,
+    queue: &mut VecDeque<QueuedToast>,
+    kind: ToastKind,
+    secs: f64,
+    message: String,
+    now: f64,
+) {
+    advance_toast(toast, queue, now);
+    if toast.is_none() {
+        *toast = Some(ToastState {
+            message,
+            kind,
+            expires_at: now + secs,
+        });
+        return;
+    }
+    let queued = QueuedToast {
+        message,
+        kind,
+        secs,
+    };
+    if queue.len() < TOAST_QUEUE_MAX {
+        queue.push_back(queued);
+        return;
+    }
+    let victim = queue
+        .iter()
+        .enumerate()
+        .min_by_key(|(i, t)| (toast_severity(t.kind), *i))
+        .map(|(i, t)| (i, t.kind));
+    if let Some((idx, victim_kind)) = victim {
+        if toast_severity(kind) > toast_severity(victim_kind) {
+            queue.remove(idx);
+            queue.push_back(queued);
+        }
+    }
+}
+
+/// Dismisses the visible toast (click/close) and promotes the next queued toast immediately.
+pub(super) fn dismiss_toast(s: &mut AppState, tx: &mut Tx) {
+    s.toast = None;
+    advance_toast(&mut s.toast, &mut s.toast_queue, tx.clock());
+}
+
 pub struct AppState {
     pub handle: CoreHandle,
     pub app: AppHandle<AppState>,
@@ -225,6 +324,8 @@ pub struct AppState {
     pub confirm: Option<Confirm>,
     pub log_open: bool,
     pub toast: Option<ToastState>,
+    /// Toasts waiting for the visible one to expire or be dismissed, in arrival order.
+    toast_queue: VecDeque<QueuedToast>,
     /// The action whose shortcut is currently being recorded on the Keyboard shortcuts screen.
     pub recording_shortcut: Option<ShortcutAction>,
     /// Human-readable shortcut validation or global-registration error shown on the shortcuts screen.
@@ -258,6 +359,9 @@ pub struct AppState {
     /// Track ids whose cover row/card is currently visible in the viewport (`on_visible` /
     /// `on_unmount`), tracked per panel so a shared track stays wanted while either shows it.
     pub cover_visible: CoverVisibility,
+    /// `TrackId -> source identity` (`cover_source_key`) for every cached cover, so a track id
+    /// reused for a different source (ids are max+1) drops the old track's pixels/request.
+    pub(super) cover_keys: HashMap<TrackId, String>,
     /// Least-recently-used order of cover ids (front = oldest, back = newest).
     pub cover_lru: VecDeque<TrackId>,
     /// Headless snapshot fixture (`--scene demo*`): keeps the demo `Snapshot` instead of
@@ -311,6 +415,7 @@ impl AppState {
             confirm: None,
             log_open: false,
             toast: None,
+            toast_queue: VecDeque::new(),
             recording_shortcut: None,
             shortcut_error: None,
             devices: DeviceList::Unloaded,
@@ -332,6 +437,7 @@ impl AppState {
             cover_pixels: HashMap::new(),
             cover_requested: BTreeSet::new(),
             cover_visible: CoverVisibility::default(),
+            cover_keys: HashMap::new(),
             cover_lru: VecDeque::new(),
             demo_frozen: false,
             tray,
@@ -691,11 +797,14 @@ fn sync_drafts(s: &mut AppState) {
 }
 
 fn push_toast(s: &mut AppState, tx: &mut Tx, kind: ToastKind, secs: f64, msg: impl Into<String>) {
-    s.toast = Some(ToastState {
-        message: msg.into(),
+    queue_toast(
+        &mut s.toast,
+        &mut s.toast_queue,
         kind,
-        expires_at: tx.clock() + secs,
-    });
+        secs,
+        msg.into(),
+        tx.clock(),
+    );
 }
 
 /// Short success confirmation (3.2 s, accent).
@@ -798,11 +907,13 @@ impl TrayShared {
         self.refresh_menu();
     }
 
-    /// Hide the main window to the tray (playback keeps running).
+    /// Hide the main window to the tray (playback keeps running). Resident working-set pages
+    /// are trimmed once the window is gone so hidden-idle memory stays low.
     pub fn hide(&self) {
         self.visible.store(false, Ordering::Relaxed);
         self.app.hide();
         self.refresh_menu();
+        trim_working_set();
     }
 
     /// Send a core command from the tray and wake the UI poll so it refreshes quickly.
@@ -898,17 +1009,29 @@ fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
 }
 
 /// The core engine loads `settings.json` on its own thread right after `spawn_core` returns, so
-/// the first snapshot this UI sees can still be the empty default. Wait (bounded) for the engine's
-/// first real publish before deciding whether to start hidden in the tray.
+/// the first snapshot this UI sees can still be the empty default. Wait (bounded) on the core's
+/// first-publish signal before deciding whether to start hidden in the tray.
 fn startup_settings(handle: &CoreHandle) -> Settings {
-    let initial = handle.snapshot();
-    let deadline = std::time::Instant::now() + Duration::from_millis(400);
-    loop {
-        let snap = handle.snapshot();
-        if !Arc::ptr_eq(&snap, &initial) || std::time::Instant::now() >= deadline {
-            return snap.settings.clone();
+    handle
+        .wait_for_first_snapshot(Duration::from_millis(400))
+        .settings
+        .clone()
+}
+
+/// Trims resident working-set pages that can be paged out (`EmptyWorkingSet`) while the window
+/// is hidden to the tray. Playback, decoding, the engine and OBS keep running normally; released
+/// pages are simply faulted back in on demand when the window or audio needs them. Cheap,
+/// best-effort, and errors are ignored.
+fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no closing and
+        // `EmptyWorkingSet` only trims this process's own working set.
+        unsafe {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -996,6 +1119,10 @@ pub fn run(handle: CoreHandle) {
         .on_ready(move |_| {
             if !headless {
                 install_tray(&ready_tray);
+            }
+            // "Start minimized" created the window hidden: trim its resident pages once.
+            if !ready_tray.visible.load(Ordering::Relaxed) {
+                trim_working_set();
             }
         })
         .init(move || {
@@ -1088,18 +1215,18 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         }
 
         // Engine notices (theme import/reload/delete/template, import/YouTube failures, ...):
-        // shown once per new sequence number, with the toast style matching the level.
-        if let Some(notice) = s.last_snapshot.notice.clone() {
-            if notice.seq > s.last_notice_seq {
-                s.last_notice_seq = notice.seq;
-                match &notice.level {
-                    NoticeLevel::Success => toast(s, tx, notice.message),
-                    NoticeLevel::Info => toast_info(s, tx, notice.message),
-                    NoticeLevel::Warning => toast_warn(s, tx, notice.message),
-                    NoticeLevel::Error => toast_error(s, tx, notice.message),
-                }
-                changed = true;
+        // shown once per new sequence number, oldest first from the engine's bounded history so
+        // several notices published between two polls are all shown (never only the latest).
+        let notices = unseen_notices(&s.last_snapshot, s.last_notice_seq);
+        for notice in notices {
+            s.last_notice_seq = s.last_notice_seq.max(notice.seq);
+            match notice.level {
+                NoticeLevel::Success => toast(s, tx, notice.message),
+                NoticeLevel::Info => toast_info(s, tx, notice.message),
+                NoticeLevel::Warning => toast_warn(s, tx, notice.message),
+                NoticeLevel::Error => toast_error(s, tx, notice.message),
             }
+            changed = true;
         }
 
         fix_selected_scene(s);
@@ -1176,21 +1303,36 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    if matches!(s.devices, DeviceList::Unloaded) {
-        spawn_devices(s);
-        changed = true;
-    }
+    // Output devices load lazily when Settings → Audio is first shown (`activate_tab`) or the
+    // Refresh devices button is pressed; nothing at startup enumerates WASAPI endpoints.
 
-    if let Some(t) = &s.toast {
-        if now >= t.expires_at {
-            s.toast = None;
-            changed = true;
-        }
+    if advance_toast(&mut s.toast, &mut s.toast_queue, now) {
+        changed = true;
     }
 
     // Keep polling for new snapshots (the core publishes every 250 ms while playing).
     tx.wake_after(Duration::from_millis(200));
     changed
+}
+
+/// Notices not yet shown, oldest first. Reads the engine's bounded `recent_notices` history so
+/// notices published between two UI polls are not lost, and falls back to the single `notice`
+/// field for snapshots/demos that only set it.
+fn unseen_notices(snap: &Snapshot, last_seq: u64) -> Vec<Notice> {
+    let mut out: Vec<Notice> = Vec::new();
+    let mut newest = last_seq;
+    for notice in &snap.recent_notices {
+        if notice.seq > last_seq {
+            newest = newest.max(notice.seq);
+            out.push(notice.clone());
+        }
+    }
+    if let Some(notice) = &snap.notice {
+        if notice.seq > newest {
+            out.push(notice.clone());
+        }
+    }
+    out
 }
 
 /// Maximum number of cover images kept in memory and requested from the core.
@@ -1326,12 +1468,69 @@ fn evict_covers(
     evicted
 }
 
+/// Source identity of a track for the UI cover cache. Track ids are reusable (the core picks
+/// `max + 1`), so cached pixels/requests are only valid while the id still maps to the same
+/// source path or URL. No filesystem or network access: just a normalized string.
+fn cover_source_key(track: &Track) -> String {
+    match &track.source {
+        TrackSource::Local { path } => format!("local:{}", normalized_path(path)),
+        TrackSource::Youtube { url } => format!("youtube:{}", url.trim()),
+    }
+}
+
+/// Updates `keys` against the current library. When an existing track id now maps to a
+/// different source, its cached cover pixels, pending request and LRU entry are dropped (and the
+/// id is returned so a delivered cover from the old track is not accepted this tick). Keys for
+/// ids that left the library are pruned. Returns the ids invalidated by source reuse.
+fn sync_cover_keys(
+    library: &Library,
+    keys: &mut HashMap<TrackId, String>,
+    pixels: &mut HashMap<TrackId, Pixels>,
+    requested: &mut BTreeSet<TrackId>,
+    lru: &mut VecDeque<TrackId>,
+) -> BTreeSet<TrackId> {
+    let mut invalidated = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    for track in &library.tracks {
+        live.insert(track.id);
+        let key = cover_source_key(track);
+        match keys.get(&track.id) {
+            Some(prev) if *prev == key => {}
+            Some(_) => {
+                pixels.remove(&track.id);
+                requested.remove(&track.id);
+                lru.retain(|id| *id != track.id);
+                invalidated.insert(track.id);
+                keys.insert(track.id, key);
+            }
+            None => {
+                keys.insert(track.id, key);
+            }
+        }
+    }
+    keys.retain(|id, _| live.contains(id));
+    invalidated
+}
+
 /// Converts covers delivered in the snapshot into GPU-ready `Pixels` (bounded LRU), touches
 /// wanted covers and prunes entries for tracks that left the library. Does not send commands
 /// (safe for frozen demo snapshots). Returns true when visible cover state changed.
 pub(super) fn sync_covers(s: &mut AppState) -> bool {
     let mut changed = false;
     let snapshot = Arc::clone(&s.last_snapshot);
+    // Invalidate cached covers whose track id now refers to a different source before
+    // converting delivered covers; a stale delivery for such an id is ignored this tick and the
+    // fresh cover is requested by `request_missing_covers` right after.
+    let reused = sync_cover_keys(
+        &snapshot.library,
+        &mut s.cover_keys,
+        &mut s.cover_pixels,
+        &mut s.cover_requested,
+        &mut s.cover_lru,
+    );
+    if !reused.is_empty() {
+        changed = true;
+    }
     let (playlist_items, wanted) = wanted_covers_now(s);
     let wanted_set: BTreeSet<TrackId> = wanted.iter().copied().collect();
     // In a live session only convert covers that are currently wanted; frozen demo fixtures
@@ -1339,6 +1538,9 @@ pub(super) fn sync_covers(s: &mut AppState) -> bool {
     let filter_delivery = !s.demo_frozen && !wanted_set.is_empty();
 
     for (id, cover) in &snapshot.covers {
+        if reused.contains(id) {
+            continue;
+        }
         if s.cover_pixels.contains_key(id) {
             if wanted_set.contains(id) {
                 lru_touch(&mut s.cover_lru, *id);
@@ -1390,26 +1592,48 @@ pub(super) fn sync_covers(s: &mut AppState) -> bool {
     changed
 }
 
-/// Requests covers for the currently wanted (viewport-visible) tracks, making room by evicting
-/// least-recently-used off-screen entries. `wanted` is already capped at `COVER_LIMIT`.
-fn request_missing_covers(s: &mut AppState) {
-    let (_, wanted) = wanted_covers_now(s);
+/// Applies the cover-request plan for `wanted` (already capped at `COVER_LIMIT`): marks each
+/// not-yet-cached id as requested, making room by evicting least-recently-used off-screen
+/// entries, and returns the ids the core must be asked for. Pure (no commands) so it is testable.
+fn plan_cover_requests(
+    pixels: &mut HashMap<TrackId, Pixels>,
+    requested: &mut BTreeSet<TrackId>,
+    lru: &mut VecDeque<TrackId>,
+    wanted: &[TrackId],
+) -> Vec<TrackId> {
     let wanted_set: BTreeSet<TrackId> = wanted.iter().copied().collect();
-    for id in wanted {
-        if s.cover_pixels.contains_key(&id) || s.cover_requested.contains(&id) {
-            lru_touch(&mut s.cover_lru, id);
+    let mut send = Vec::new();
+    for &id in wanted {
+        if pixels.contains_key(&id) || requested.contains(&id) {
+            lru_touch(lru, id);
             continue;
         }
         evict_covers(
-            &mut s.cover_pixels,
-            &mut s.cover_requested,
-            &mut s.cover_lru,
+            pixels,
+            requested,
+            lru,
             &wanted_set,
             COVER_LIMIT,
             COVER_LIMIT,
         );
-        s.cover_requested.insert(id);
-        lru_touch(&mut s.cover_lru, id);
+        requested.insert(id);
+        lru_touch(lru, id);
+        send.push(id);
+    }
+    send
+}
+
+/// Requests covers for the currently wanted (viewport-visible) tracks, making room by evicting
+/// least-recently-used off-screen entries. `wanted` is already capped at `COVER_LIMIT`.
+fn request_missing_covers(s: &mut AppState) {
+    let (_, wanted) = wanted_covers_now(s);
+    let send = plan_cover_requests(
+        &mut s.cover_pixels,
+        &mut s.cover_requested,
+        &mut s.cover_lru,
+        &wanted,
+    );
+    for id in send {
         s.send(Command::RequestCover(id));
     }
 }
@@ -2060,5 +2284,215 @@ mod tests {
             assert_eq!(lru.len(), union.len(), "LRU holds every cached id once");
         }
         assert_eq!(requested_once.len(), 128, "every track was requested");
+    }
+
+    #[test]
+    fn toast_queue_shows_each_quick_push_in_order() {
+        let mut toast: Option<ToastState> = None;
+        let mut queue: VecDeque<QueuedToast> = VecDeque::new();
+        queue_toast(
+            &mut toast,
+            &mut queue,
+            ToastKind::Info,
+            4.5,
+            "first".into(),
+            10.0,
+        );
+        queue_toast(
+            &mut toast,
+            &mut queue,
+            ToastKind::Error,
+            9.5,
+            "second".into(),
+            10.1,
+        );
+        // The first toast stays visible; the second waits in the queue instead of overwriting it.
+        assert_eq!(toast.as_ref().unwrap().message, "first");
+        assert_eq!(queue.len(), 1);
+        assert!(!advance_toast(&mut toast, &mut queue, 14.0));
+        assert!(advance_toast(&mut toast, &mut queue, 14.6));
+        let t = toast.as_ref().unwrap();
+        assert_eq!(t.message, "second");
+        assert_eq!(t.kind, ToastKind::Error);
+        assert!((t.expires_at - 24.1).abs() < 1e-9);
+        assert!(queue.is_empty());
+        // Once the queued toast expires too the visible toast clears.
+        assert!(advance_toast(&mut toast, &mut queue, 24.2));
+        assert!(toast.is_none());
+        assert!(!advance_toast(&mut toast, &mut queue, 30.0));
+    }
+
+    #[test]
+    fn toast_queue_is_bounded_and_prefers_errors() {
+        let mut toast: Option<ToastState> = None;
+        let mut queue: VecDeque<QueuedToast> = VecDeque::new();
+        queue_toast(
+            &mut toast,
+            &mut queue,
+            ToastKind::Info,
+            4.0,
+            "visible".into(),
+            0.0,
+        );
+        for i in 0..TOAST_QUEUE_MAX {
+            queue_toast(
+                &mut toast,
+                &mut queue,
+                ToastKind::Warning,
+                8.0,
+                format!("warn {i}"),
+                0.0,
+            );
+        }
+        assert_eq!(queue.len(), TOAST_QUEUE_MAX);
+        // A more severe toast replaces the oldest lowest-severity queued one ("warn 0").
+        queue_toast(
+            &mut toast,
+            &mut queue,
+            ToastKind::Error,
+            9.5,
+            "boom".into(),
+            0.0,
+        );
+        assert_eq!(queue.len(), TOAST_QUEUE_MAX);
+        assert!(queue.iter().any(|t| t.message == "boom"));
+        assert!(!queue.iter().any(|t| t.message == "warn 0"));
+        // Lower-severity toasts are dropped while the queue is full of higher severities.
+        queue_toast(
+            &mut toast,
+            &mut queue,
+            ToastKind::Success,
+            3.2,
+            "ok".into(),
+            0.0,
+        );
+        queue_toast(
+            &mut toast,
+            &mut queue,
+            ToastKind::Info,
+            4.5,
+            "late info".into(),
+            0.0,
+        );
+        assert_eq!(queue.len(), TOAST_QUEUE_MAX);
+        assert!(!queue.iter().any(|t| t.message == "ok"));
+        assert!(!queue.iter().any(|t| t.message == "late info"));
+    }
+
+    #[test]
+    fn unseen_notices_reads_history_oldest_first_and_falls_back_to_notice() {
+        let n = |seq, level, msg: &str| Notice {
+            seq,
+            level,
+            message: msg.into(),
+        };
+        let mut snap = Snapshot {
+            recent_notices: vec![n(3, NoticeLevel::Info, "a"), n(4, NoticeLevel::Error, "b")],
+            notice: Some(n(4, NoticeLevel::Error, "b")),
+            ..Default::default()
+        };
+        let got = unseen_notices(&snap, 2);
+        assert_eq!(got.iter().map(|n| n.seq).collect::<Vec<_>>(), vec![3, 4]);
+        assert!(unseen_notices(&snap, 4).is_empty());
+        // Only notices newer than the last shown seq are returned.
+        snap.recent_notices.push(n(5, NoticeLevel::Success, "c"));
+        snap.notice = Some(n(5, NoticeLevel::Success, "c"));
+        let got = unseen_notices(&snap, 4);
+        assert_eq!(got.iter().map(|n| n.seq).collect::<Vec<_>>(), vec![5]);
+        // Fallback for demos/tests/snapshots that only set the single `notice` field.
+        let mut only_latest = Snapshot {
+            notice: Some(n(7, NoticeLevel::Warning, "w")),
+            ..Default::default()
+        };
+        let got = unseen_notices(&only_latest, 6);
+        assert_eq!(got.iter().map(|n| n.seq).collect::<Vec<_>>(), vec![7]);
+        assert!(unseen_notices(&only_latest, 7).is_empty());
+        // If the ring only carries older entries, a newer single `notice` is still shown.
+        only_latest.recent_notices = vec![n(5, NoticeLevel::Info, "old")];
+        let got = unseen_notices(&only_latest, 6);
+        assert_eq!(got.iter().map(|n| n.seq).collect::<Vec<_>>(), vec![7]);
+    }
+
+    fn local_track(id: TrackId, path: &str) -> Track {
+        Track {
+            id,
+            source: TrackSource::Local {
+                path: PathBuf::from(path),
+            },
+            title: "Track".into(),
+            channel: None,
+            duration_ms: None,
+            group_id: None,
+        }
+    }
+
+    #[test]
+    fn reused_track_id_for_new_source_drops_stale_cover_and_requests_it() {
+        let lib = |path: &str| Library {
+            tracks: vec![local_track(1, path)],
+            groups: Vec::new(),
+        };
+        let mut keys: HashMap<TrackId, String> = HashMap::new();
+        let mut pixels = cover_pixels(1);
+        let mut requested: BTreeSet<TrackId> = [1].into_iter().collect();
+        let mut lru: VecDeque<TrackId> = VecDeque::from([1]);
+        // First sight of id 1 (local path A): the cached cover state is kept.
+        let inv = sync_cover_keys(
+            &lib("D:/Music/a.mp3"),
+            &mut keys,
+            &mut pixels,
+            &mut requested,
+            &mut lru,
+        );
+        assert!(inv.is_empty());
+        assert_eq!(
+            plan_cover_requests(&mut pixels, &mut requested, &mut lru, &[1]),
+            Vec::<TrackId>::new()
+        );
+        assert!(pixels.contains_key(&1));
+        // Same source on the next poll: nothing invalidated.
+        let inv = sync_cover_keys(
+            &lib("D:/Music/a.mp3"),
+            &mut keys,
+            &mut pixels,
+            &mut requested,
+            &mut lru,
+        );
+        assert!(inv.is_empty());
+        assert!(pixels.contains_key(&1));
+        // Id 1 is now reused for a different local file: stale pixels/request/LRU are dropped
+        // and reported as invalidated for this tick.
+        let inv = sync_cover_keys(
+            &lib("D:/Music/b.mp3"),
+            &mut keys,
+            &mut pixels,
+            &mut requested,
+            &mut lru,
+        );
+        assert_eq!(inv.into_iter().collect::<Vec<_>>(), vec![1]);
+        assert!(!pixels.contains_key(&1));
+        assert!(!requested.contains(&1));
+        assert!(!lru.contains(&1));
+        assert_eq!(
+            keys.get(&1).map(String::as_str),
+            Some("local:d:/music/b.mp3")
+        );
+        // The new cover is requested again instead of being suppressed by the stale entry.
+        assert_eq!(
+            plan_cover_requests(&mut pixels, &mut requested, &mut lru, &[1]),
+            vec![1]
+        );
+        assert!(requested.contains(&1));
+        assert!(!pixels.contains_key(&1));
+        // Keys for tracks that left the library are pruned.
+        let inv = sync_cover_keys(
+            &Library::default(),
+            &mut keys,
+            &mut pixels,
+            &mut requested,
+            &mut lru,
+        );
+        assert!(inv.is_empty());
+        assert!(keys.is_empty());
     }
 }

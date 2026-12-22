@@ -73,6 +73,8 @@ pub struct AuthChallenge {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
+    /// The obs-websocket protocol version (`obsWebSocketVersion`, e.g. "5.5.0"),
+    /// not the OBS Studio version.
     pub obs_web_socket_version: String,
     pub rpc_version: u64,
     pub authentication: Option<AuthChallenge>,
@@ -349,17 +351,37 @@ pub fn parse_input_list(data: &Value) -> Vec<InputInfo> {
         .unwrap_or_default()
 }
 
-/// Source names of the scene items in a scene (`GetSceneItemList`'s `responseData`).
-pub fn parse_scene_item_sources(data: &Value) -> Vec<String> {
+/// One scene item from `GetSceneItemList`'s `responseData`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneItemInfo {
+    pub source_name: String,
+    pub scene_item_id: i64,
+    /// `sceneItemEnabled`; defaults to `true` when OBS omits the field.
+    pub enabled: bool,
+}
+
+/// Scene items from `GetSceneItemList`'s `responseData`.
+///
+/// Entries without a string `sourceName` or a numeric `sceneItemId` are skipped:
+/// without an id an item can neither be addressed nor re-enabled, and without a
+/// name it cannot be recognized. A missing `sceneItemEnabled` counts as enabled.
+pub fn parse_scene_items(data: &Value) -> Vec<SceneItemInfo> {
     data.get("sceneItems")
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .filter_map(|item| {
-                    item.get("sourceName")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
+                    let source_name = item.get("sourceName").and_then(Value::as_str)?;
+                    let scene_item_id = item.get("sceneItemId").and_then(Value::as_i64)?;
+                    Some(SceneItemInfo {
+                        source_name: source_name.to_owned(),
+                        scene_item_id,
+                        enabled: item
+                            .get("sceneItemEnabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                    })
                 })
                 .collect()
         })

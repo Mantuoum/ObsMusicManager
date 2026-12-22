@@ -17,8 +17,8 @@ use super::theme::{Heights, ItemMetrics, Pal, Radius, Space};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
 use super::{
-    note_cover_visible, panel_header, playlist_for_scene, toast, toast_error, toast_info,
-    toast_warn, toggle_select, AppState, Confirm, CoverPanel, LibraryFilter, PanelId,
+    note_cover_visible, panel_header, playlist_for_scene, toast_error, toast_info, toast_warn,
+    toggle_select, AppState, Confirm, CoverPanel, LibraryFilter, PanelId,
 };
 use crate::api::{Command, Group, GroupId, ItemView, PlayState, Track, TrackId};
 use crate::core::library::SUPPORTED_EXTENSIONS;
@@ -177,11 +177,6 @@ fn submit_url(s: &mut AppState, tx: &mut Tx) {
     s.send(Command::AddYoutubeUrl(url));
     s.url_input_open = false;
     s.url_input = TextEdit::new("");
-    toast_info(
-        s,
-        tx,
-        "YouTube URL queued \u{2014} yt-dlp resolves it in the background",
-    );
 }
 
 fn submit_new_group(s: &mut AppState, tx: &mut Tx) {
@@ -195,21 +190,12 @@ fn submit_new_group(s: &mut AppState, tx: &mut Tx) {
         toast_warn(s, tx, "Select at least one track to put in the group");
         return;
     }
-    let n = ids.len();
     s.send(Command::CreateGroup {
-        name: name.clone(),
+        name,
         track_ids: ids,
     });
     s.group_create_open = false;
     s.group_input = TextEdit::new("");
-    toast(
-        s,
-        tx,
-        format!(
-            "Created group \u{201c}{name}\u{201d} with {}",
-            plural(n, "track")
-        ),
-    );
 }
 
 fn commit_rename_group(s: &mut AppState, tx: &mut Tx) {
@@ -314,6 +300,16 @@ fn track_help(t: &Track) -> String {
 fn is_playing(s: &AppState, id: TrackId) -> bool {
     let pb = &s.snap().playback;
     pb.track_id == Some(id) && pb.state != PlayState::Stopped
+}
+
+/// Assistive-technology label for a track row/card: appends `(playing)` so screen readers
+/// announce the currently playing track alongside its selection state.
+pub(super) fn a11y_playing_label(title: &str, playing: bool) -> String {
+    if playing {
+        format!("{title} (playing)")
+    } else {
+        title.to_string()
+    }
 }
 
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
@@ -1016,6 +1012,7 @@ fn track_row(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
     let label = drag_label(s, selected, &t.title);
     let (fill, border_w, border) = track_surface(selected, playing, false, p);
     let title = t.title.clone();
+    let a11y_label = a11y_playing_label(&title, playing);
     let duration = t
         .duration_ms
         .map(format_ms)
@@ -1029,7 +1026,7 @@ fn track_row(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         .fill(fill)
         .border(border_w, border)
         .role("option")
-        .label(title.clone())
+        .label(a11y_label)
         .a11y_selected(selected)
         .help(help)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
@@ -1099,6 +1096,7 @@ fn track_card(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         m.inner_gap,
     );
     let title = t.title.clone();
+    let a11y_label = a11y_playing_label(&title, playing);
 
     let card = col()
         .key(format!("lib-card-{}", t.id))
@@ -1113,7 +1111,7 @@ fn track_card(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         .cursor(Cursor::Pointer)
         .focusable(true)
         .role("option")
-        .label(title.clone())
+        .label(a11y_label)
         .a11y_selected(selected)
         .help(help)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
@@ -1156,4 +1154,18 @@ fn track_card(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         let mods = tx.mods();
         s.select_track(id, mods);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a11y_label_announces_playing_only_when_playing() {
+        assert_eq!(a11y_playing_label("Neon Skyline", false), "Neon Skyline");
+        assert_eq!(
+            a11y_playing_label("Neon Skyline", true),
+            "Neon Skyline (playing)"
+        );
+    }
 }

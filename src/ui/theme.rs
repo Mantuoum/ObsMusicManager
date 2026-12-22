@@ -302,6 +302,13 @@ pub fn resolve_palette(name: &str, custom: &[CustomTheme]) -> Pal {
         .unwrap_or_else(|| palette(&n))
 }
 
+/// Derived light-theme ink colours, darkened so each clears WCAG AA (>= 4.5:1) on every light
+/// surface (`bg`, `panel`, `panel_deep`, `card`, `card_hover`) of the built-in light palette.
+const LIGHT_ACCENT_TEXT: &str = "#004C86";
+const LIGHT_PURPLE_TEXT: &str = "#5A1AB0";
+const LIGHT_AMBER_TEXT: &str = "#6F3E00";
+const LIGHT_RED_TEXT: &str = "#9A0A26";
+
 impl Pal {
     /// Translucent hover overlay for rows and buttons.
     pub fn hover(&self) -> Color {
@@ -318,10 +325,10 @@ impl Pal {
         self.accent.alpha(if self.light { 0.16 } else { 0.2 })
     }
 
-    /// Accent ink that stays readable as text on `bg`/`panel` in both light and dark palettes.
+    /// Accent ink that stays readable as text on every surface in both light and dark palettes.
     pub fn accent_text(&self) -> Color {
         if self.light {
-            hexc("#0063AE")
+            hexc(LIGHT_ACCENT_TEXT)
         } else {
             self.accent
         }
@@ -330,7 +337,7 @@ impl Pal {
     /// Purple ink readable on the palette's surfaces.
     pub fn purple_text(&self) -> Color {
         if self.light {
-            hexc("#6B21C8")
+            hexc(LIGHT_PURPLE_TEXT)
         } else {
             self.purple
         }
@@ -339,7 +346,7 @@ impl Pal {
     /// Amber ink readable on the palette's surfaces.
     pub fn amber_text(&self) -> Color {
         if self.light {
-            hexc("#955600")
+            hexc(LIGHT_AMBER_TEXT)
         } else {
             self.amber
         }
@@ -348,7 +355,7 @@ impl Pal {
     /// Danger ink readable on the palette's surfaces.
     pub fn red_text(&self) -> Color {
         if self.light {
-            hexc("#B00E2E")
+            hexc(LIGHT_RED_TEXT)
         } else {
             self.red
         }
@@ -647,6 +654,65 @@ mod tests {
         assert!(k.radius.sm < k.radius.md);
         assert!(k.radius.md < k.radius.lg);
         assert!(k.radius.lg < k.radius.xl);
+    }
+
+    #[test]
+    fn light_derived_inks_meet_wcag_aa_on_every_light_surface() {
+        fn channel(v: u8) -> f64 {
+            let c = v as f64 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(hex: &str) -> f64 {
+            let h = hex.trim_start_matches('#');
+            let r = u8::from_str_radix(&h[0..2], 16).unwrap();
+            let g = u8::from_str_radix(&h[2..4], 16).unwrap();
+            let b = u8::from_str_radix(&h[4..6], 16).unwrap();
+            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        }
+        fn contrast(a: &str, b: &str) -> f64 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        let bp = builtin_palette("latte").expect("API defines latte");
+        assert!(bp.light);
+        let p = palette("latte");
+        assert_eq!(p.accent_text(), hex(LIGHT_ACCENT_TEXT).unwrap());
+        assert_eq!(p.purple_text(), hex(LIGHT_PURPLE_TEXT).unwrap());
+        assert_eq!(p.amber_text(), hex(LIGHT_AMBER_TEXT).unwrap());
+        assert_eq!(p.red_text(), hex(LIGHT_RED_TEXT).unwrap());
+        let surfaces = [
+            ("bg", bp.bg),
+            ("panel", bp.panel),
+            ("panel_deep", bp.panel_deep),
+            ("card", bp.card),
+            ("card_hover", bp.card_hover),
+        ];
+        let inks = [
+            ("accent_text", LIGHT_ACCENT_TEXT),
+            ("purple_text", LIGHT_PURPLE_TEXT),
+            ("amber_text", LIGHT_AMBER_TEXT),
+            ("red_text", LIGHT_RED_TEXT),
+        ];
+        for (ink_name, ink) in inks {
+            for (surface_name, surface) in surfaces {
+                let ratio = contrast(ink, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{ink_name} {ink} on {surface_name} {surface} is {ratio:.2}:1 (need >= 4.5:1)"
+                );
+            }
+        }
+        // Dark palettes keep using their own accent/status tokens unchanged.
+        let dark = palette("graphite");
+        assert_eq!(dark.accent_text(), dark.accent);
+        assert_eq!(dark.purple_text(), dark.purple);
+        assert_eq!(dark.amber_text(), dark.amber);
+        assert_eq!(dark.red_text(), dark.red);
     }
 
     #[test]
