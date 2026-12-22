@@ -5,12 +5,18 @@ follows, and the spec for F-24 (per-track + per-scene volume). The behaviour con
 what exists today is [`../SPEC.md`](../SPEC.md); the current work list is the local
 (gitignored) `plan.md`.
 
-Items F-11 (library groups), F-16 (YouTube playlist expansion) and F-02 (scene-switch
-crossfade transition) were promoted into the MVP on 2026-12-21/22 and are specified in
-`SPEC.md`. F-03 (global hotkeys + media keys) was **partially delivered** in the MVP:
-global `Ctrl+Alt+P` play/pause while hidden to tray and the media Play/Pause/Next/Previous
-keys work; user-configurable bindings stay backlog. F-09 was expanded into **F-24**
-(per-track + per-scene volume; spec in §4 below) and is not implemented yet.
+Items F-11 (library groups), F-16 (YouTube playlist expansion) and F-02 (crossfade
+transitions) were promoted into the MVP on 2026-12-21/22 and are specified in `SPEC.md`.
+Review round 3 extended F-02 with Play/Pause and track-change crossfade switches; only
+gapless/pre-open track chaining remains future. F-03 (global hotkeys + media keys) is
+**delivered** in the MVP (review round 3): every non-media app shortcut is configurable in
+File → Keyboard shortcuts (including the runtime-registered global Play/Pause, default
+`Ctrl+Alt+P`, with an enable switch) and the hardware media Play/Pause/Next/Previous keys
+work and remain fixed. F-14 (themes) is **delivered** in the MVP (review round 3): the
+five built-in palettes plus custom themes loaded from `config/themes/{id}.json` using the
+same token template (import/template/reload/delete in Settings → Appearance). F-09 was
+expanded into **F-24** (per-track + per-scene volume; spec in §4 below) and is not
+implemented yet.
 
 ---
 
@@ -22,8 +28,8 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | ID | Feature | Value | Size | Notes / dependencies |
 | --- | --- | --- | --- | --- |
 | F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | `AudioSink` impl over localhost pipe; C/C++ `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
-| F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) | — | See `SPEC.md` §3, §5, §8, §10. Gapless pre-open chaining between tracks is still not implemented; pick it up as a new item if wanted |
-| F-03 | **Global hotkeys + media keys** (partially in MVP) | Next/prev/pause without focusing the window | S | **In MVP:** global `Ctrl+Alt+P` play/pause while hidden to tray + media Play/Pause/Next/Previous keys. **Backlog:** user-configurable global bindings (next/prev/stop/seek and custom combos) in Settings, all via Rune `App::shortcuts`; the Keyboard shortcuts screen already lists the fixed set |
+| F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22; extended review round 3): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) plus Play/Pause and track-change crossfade switches (both default on, sharing that duration) | — | See `SPEC.md` §3, §5, §8, §10. Remaining unimplemented: gapless/pre-open chaining between tracks; pick it up as a new item if wanted |
+| F-03 | ~~Global hotkeys + media keys~~ | Delivered in MVP review round 3 | — | All app shortcuts configurable in File → Keyboard shortcuts: Play/Pause, global Play/Pause + enabled switch (default `Ctrl+Alt+P`), previous, next, stop, fullscreen, settings, help, open Keyboard shortcuts screen (default `F2`), quit; recording with Esc-cancel and conflict/invalid/unmodified-global validation, Reset to defaults, runtime Rune `register_shortcut`/`unregister_shortcut`; fixed hardware media Play/Pause/Next/Previous keys. See `SPEC.md` §2, §3, §8, §10 |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
 | F-05 | Playlist import/export (M3U/M3U8 + JSON) | Move setups between PCs, import existing libraries | S | Map paths to library tracks; unresolved entries reported |
 | F-06 | Duplicate detection / relink | Adding an existing file or moved files | S | Normalized path; relink dialog per track |
@@ -34,7 +40,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | F-11 | ~~Library groups / collections~~ | Promoted into the MVP (settled 2026-12-21) | — | See `SPEC.md` §4 and §8 (library groups) |
 | F-12 | **Streamer.bot integration** | React to streams, drive music from Streamer.bot | M | Spec in §2 |
 | F-13 | Local control API (HTTP/WS) | Base for Streamer.bot, Stream Deck, scripts, widgets | S | Spec in §2; F-12 builds on it |
-| F-14 | Themes: import palette JSON themes, light variants | User themes | S | Map palette tokens to Rune `Kit`/theme; the five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) are the reference format |
+| F-14 | ~~Themes: import palette JSON themes, light variants~~ | Delivered in MVP review round 3 | — | Five built-in palettes plus custom themes in `config/themes/{id}.json` using the same palette token template (`name`, `light`, 16 hex colours; SoundDeck-compatible); core-owned import/template/reload/delete; see `SPEC.md` §4, §8, §10 |
 | F-15 | OBS source self-check | Warn when cable or `Scene Music` source is missing/detached | S | Re-check on OBS connect and scene collection change |
 | F-16 | ~~YouTube playlist URLs expand on add~~ | Promoted into the MVP (settled 2026-12-21) | — | See `SPEC.md` §6 (YouTube playlists) |
 | F-17 | Network/buffer tuning | YouTube start latency vs stability | S | Buffer size + yt-dlp args in Settings |
@@ -224,9 +230,9 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 - `library.json`: `Track.volume: f32` (`#[serde(default = "default_one")]`, clamp
   `0.0..=1.0` in `normalize`).
 - `playlists.json`: `Playlist.volume: f32` (same default/clamp).
-- Schema bump for both files whose shape changes (current **v2 → v3**); v2 files load with
-  `volume = 1.0`. No new runtime state. `Snapshot` exposes each track's and playlist's
-  volume plus the active effective gain for display.
+- Schema bump for both files whose shape changes (current schema is **v3**, so the bump
+  will be **v4**); v3 files load with `volume = 1.0`. No new runtime state. `Snapshot`
+  exposes each track's and playlist's volume plus the active effective gain for display.
 
 ### 4.3 Commands / events
 
@@ -260,7 +266,7 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 
 ### 4.6 Done when
 
-- [ ] schema bump + v2 → v3 load test (missing fields default 1.0, out-of-range clamps)
+- [ ] schema bump + v3 → v4 load test (missing fields default 1.0, out-of-range clamps)
 - [ ] pure core tests for effective gain (master × scene × track, clamping, zero, finite)
 - [ ] mixer test: per-voice gain applies on top of master, ramps without a click, never
       emits `TrackEnded`

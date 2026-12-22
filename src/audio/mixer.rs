@@ -170,6 +170,20 @@ fn start_fade(voice: &mut Voice, frames: u32) {
     });
 }
 
+/// Active linear output pause-gate fade (0 = pause, 1 = full level). The gate
+/// is independent of the voice fade envelopes and of volume.
+#[derive(Clone, Copy)]
+struct GateFade {
+    /// Frames still to render at a non-target level (0 = fade complete).
+    remaining: u32,
+    /// Fade length in frames (denominator; never 0).
+    total: u32,
+    /// Gate level where the fade started.
+    start: f32,
+    /// Gate level the fade runs toward (0.0 pause, 1.0 resume).
+    target: f32,
+}
+
 /// Pure mixer state machine. `render` writes one chunk of interleaved stereo
 /// samples and never touches a device, so tests drive it directly.
 pub(crate) struct MixerCore {
@@ -179,6 +193,12 @@ pub(crate) struct MixerCore {
     /// Only ever present while `voice` is too.
     pending: Option<Voice>,
     paused: bool,
+    /// Output pause gate (0.0..=1.0): multiplies every rendered sample,
+    /// independent of volume and voice fade envelopes. 0.0 while held paused,
+    /// 1.0 when playing normally, intermediate values only while fading.
+    gate_current: f32,
+    /// Active gate fade toward pause (0.0) or resume (1.0); `None` otherwise.
+    gate_fade: Option<GateFade>,
     gain_target: f32,
     gain_current: f32,
     frames_played: Arc<AtomicU64>,
@@ -191,6 +211,8 @@ impl MixerCore {
             voice: None,
             pending: None,
             paused: false,
+            gate_current: 1.0,
+            gate_fade: None,
             gain_target: 1.0,
             gain_current: 1.0,
             frames_played,
@@ -208,6 +230,10 @@ impl MixerCore {
         self.voice = Some(Voice::new(rx, FADE_IN_FRAMES));
         self.frames_played.store(0, Ordering::Relaxed);
         self.gain_current = self.gain_target;
+        // Cancel any gate fade; an unpaused start is at full level, while a
+        // held pause keeps the new voice silent at gate 0.
+        self.gate_fade = None;
+        self.gate_current = if self.paused { 0.0 } else { 1.0 };
         replaced
     }
 
@@ -228,6 +254,10 @@ impl MixerCore {
         fade_in_ms: u32,
     ) -> bool {
         let next = Voice::new(rx, duration_ms_to_frames(fade_in_ms) as u64);
+        // Cancel any gate fade; a transition leaves an unpaused voice at full
+        // gate and a held pause at gate 0 (the pending voice waits).
+        self.gate_fade = None;
+        self.gate_current = if self.paused { 0.0 } else { 1.0 };
         if self.voice.is_none() || fade_out_ms == 0 {
             let replaced = self.voice.is_some();
             self.pending = None;
@@ -253,12 +283,17 @@ impl MixerCore {
         let was_transition = self.pending.take().is_some();
         if self.voice.is_none() {
             self.paused = false;
+            self.gate_current = 1.0;
+            self.gate_fade = None;
             return;
         }
         if self.paused {
             self.end_voice_now();
             return;
         }
+        // Cancel pause-fade intent; any partially faded gate stays at its
+        // current level while the voice fades out, then resets on finish.
+        self.gate_fade = None;
         if let Some(voice) = self.voice.as_mut() {
             // A stop fade already in progress is left running (idempotent Stop);
             // a transition fade is converted into the normal stop fade.
@@ -278,12 +313,16 @@ impl MixerCore {
         self.pending = None;
         if self.voice.is_none() {
             self.paused = false;
+            self.gate_current = 1.0;
+            self.gate_fade = None;
             return false;
         }
         if self.paused {
             self.end_voice_now();
             return true;
         }
+        // Cancel pause-fade intent; the voice fade handles the ending.
+        self.gate_fade = None;
         let frames = duration_ms_to_frames(duration_ms);
         if frames == 0 {
             self.end_voice_now();
@@ -293,6 +332,88 @@ impl MixerCore {
             // Restarts from the current fade level if a fade is active.
             start_fade(voice, frames);
         }
+        false
+    }
+
+    /// Fades the output gate to silence over `duration_ms`, then holds the
+    /// voice paused without emitting `TrackEnded`. `duration_ms == 0` behaves
+    /// like `SetPaused(true)`. Safe with no voice or when already held paused.
+    pub(crate) fn fade_pause(&mut self, duration_ms: u32) {
+        let frames = duration_ms_to_frames(duration_ms);
+        if self.paused || !self.has_voice() || frames == 0 {
+            // Held pause / idle / instant: behave like `SetPaused(true)`.
+            self.paused = true;
+            self.gate_current = 0.0;
+            self.gate_fade = None;
+            return;
+        }
+        if self.gate_current <= 0.0 {
+            // Already silent: hold paused rather than consume at gate 0.
+            self.paused = true;
+            self.gate_current = 0.0;
+            self.gate_fade = None;
+            return;
+        }
+        // Starts (or reverses/restarts) linearly from the current gate level.
+        self.start_gate_fade(0.0, frames);
+    }
+
+    /// Unfreezes a paused or fade-pausing voice and ramps the output gate from
+    /// its current level to full over `duration_ms`, consuming audio normally.
+    /// `duration_ms == 0` behaves like `SetPaused(false)`.
+    pub(crate) fn fade_resume(&mut self, duration_ms: u32) {
+        let frames = duration_ms_to_frames(duration_ms);
+        if !self.has_voice() {
+            // No voice: settle unpaused at full gate so the next Play sounds.
+            self.paused = false;
+            self.gate_current = 1.0;
+            self.gate_fade = None;
+            return;
+        }
+        self.paused = false;
+        if frames == 0 || self.gate_current >= 1.0 {
+            self.gate_current = 1.0;
+            self.gate_fade = None;
+            return;
+        }
+        // Starts (or reverses/restarts) linearly from the current gate level.
+        self.start_gate_fade(1.0, frames);
+    }
+
+    /// Starts (or restarts) a linear gate fade from the current gate level to
+    /// `target` over `frames` frames. A zero-length or already-there fade
+    /// settles the gate to `target` immediately.
+    fn start_gate_fade(&mut self, target: f32, frames: u32) {
+        let start = self.gate_current.clamp(0.0, 1.0);
+        self.gate_current = start;
+        if frames == 0 || (target - start).abs() < 1e-9 {
+            self.gate_current = target;
+            self.gate_fade = None;
+            return;
+        }
+        self.gate_fade = Some(GateFade {
+            remaining: frames,
+            total: frames,
+            start,
+            target,
+        });
+    }
+
+    /// Advances an active gate fade by one rendered frame. Returns `true` when
+    /// a fade to silence has just completed (the mixer must then hold paused).
+    fn advance_gate(&mut self) -> bool {
+        let Some(fade) = self.gate_fade else {
+            return false;
+        };
+        let remaining = fade.remaining.saturating_sub(1);
+        if remaining == 0 {
+            self.gate_current = fade.target;
+            self.gate_fade = None;
+            return fade.target <= 0.0;
+        }
+        let done = (fade.total - remaining) as f32 / fade.total as f32;
+        self.gate_current = fade.start + (fade.target - fade.start) * done;
+        self.gate_fade = Some(GateFade { remaining, ..fade });
         false
     }
 
@@ -306,6 +427,8 @@ impl MixerCore {
             let _ = self.events.send(AudioEvent::TrackEnded);
         }
         self.paused = false;
+        self.gate_current = 1.0;
+        self.gate_fade = None;
     }
 
     /// Drops the audible voice and any pending transition stream silently (no
@@ -315,10 +438,15 @@ impl MixerCore {
         self.voice = None;
         self.pending = None;
         self.paused = false;
+        self.gate_current = 1.0;
+        self.gate_fade = None;
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool) {
+        // Sets the pause gate instantly and cancels any gate fade.
         self.paused = paused;
+        self.gate_current = if paused { 0.0 } else { 1.0 };
+        self.gate_fade = None;
     }
 
     pub(crate) fn set_volume(&mut self, volume: f32) {
@@ -332,20 +460,27 @@ impl MixerCore {
     }
 
     /// Renders one chunk of interleaved stereo samples into `out` (len must be
-    /// a multiple of `CHANNELS`): silence while idle or paused (voices are not
-    /// consumed while paused), otherwise the scaled voice with fade envelopes
-    /// and a one-chunk volume ramp. Emits `TrackEnded` exactly once when a
-    /// voice finishes normally (stream end drained, Stop/FadeOut fade done).
-    /// A `Transition` swaps from the fading old voice to the pending new voice
-    /// (mid-chunk when needed) without emitting `TrackEnded` for the old one.
+    /// a multiple of `CHANNELS`): silence while idle or held paused (voices are
+    /// not consumed while paused), otherwise the scaled voice with fade
+    /// envelopes, the output pause gate and a one-chunk volume ramp. A pause
+    /// gate fade to zero freezes the voice the moment the gate reaches zero
+    /// (possibly mid-chunk; the rest of that chunk is silence and the voice is
+    /// not consumed further). Emits `TrackEnded` exactly once when a voice
+    /// finishes normally (stream end drained, Stop/FadeOut fade done) — never
+    /// merely from pausing. A `Transition` swaps from the fading old voice to
+    /// the pending new voice (mid-chunk when needed) without emitting
+    /// `TrackEnded` for the old one.
     pub(crate) fn render(&mut self, out: &mut [f32]) {
         let frames = out.len() / CHANNELS;
         let whole = frames * CHANNELS;
         out[..whole].fill(0.0);
 
         if self.paused {
-            // Silence, no consumption, no progress. A pending transition waits.
+            // Silence, no consumption, no progress. The gate is held at 0 and
+            // a pending transition waits.
             self.gain_current = self.gain_target;
+            self.gate_current = 0.0;
+            self.gate_fade = None;
             return;
         }
 
@@ -356,15 +491,22 @@ impl MixerCore {
                     self.voice = Some(pending);
                     self.frames_played.store(0, Ordering::Relaxed);
                     self.gain_current = self.gain_target;
+                    self.gate_current = 1.0;
+                    self.gate_fade = None;
                 }
                 None => {
+                    // Idle: settle the gate at full so nothing stays dimmed.
                     self.gain_current = self.gain_target;
+                    self.gate_current = 1.0;
+                    self.gate_fade = None;
                     return;
                 }
             }
         }
         let Some(mut voice) = self.voice.take() else {
             self.gain_current = self.gain_target;
+            self.gate_current = 1.0;
+            self.gate_fade = None;
             return;
         };
 
@@ -375,6 +517,7 @@ impl MixerCore {
         let mut pending = self.pending.take();
         let mut voice_produced = 0usize;
         let mut finished = false;
+        let mut gate_hit_zero = false;
         let mut i = 0usize;
 
         while i < frames {
@@ -424,39 +567,57 @@ impl MixerCore {
             }
 
             let gain = (start_gain + (target_gain - start_gain) * ((i + 1) as f32 * inv_frames))
-                * envelope;
+                * envelope
+                * self.gate_current;
             out[i * CHANNELS] = clip_sample(left * gain);
             out[i * CHANNELS + 1] = clip_sample(right * gain);
             voice.frames += 1;
             voice_produced += 1;
             i += 1;
+            if self.advance_gate() {
+                // The gate reached zero (pause fade complete): the rest of the
+                // chunk stays silent, the voice is not consumed further and the
+                // mixer holds paused unless the voice finished naturally here.
+                gate_hit_zero = true;
+                break;
+            }
         }
 
-        // A fade that ran out exactly at the end of the chunk.
-        if !finished && voice.fade_out.is_some_and(|fade| fade.remaining == 0) {
-            if pending.is_some() {
-                voice = pending.take().expect("checked pending");
-                self.frames_played.store(0, Ordering::Relaxed);
-            } else {
+        if gate_hit_zero {
+            // Only a natural stream end may finish the voice here; otherwise
+            // the voice is frozen mid-fade and resumes on FadeResume/SetPaused.
+            if !finished && pending.is_none() && voice.exhausted() {
                 finished = true;
             }
-        }
-        if !finished && (voice.exhausted() || (voice.ended && voice_produced == 0 && frames > 0)) {
-            if pending.is_some() {
-                voice = pending.take().expect("checked pending");
-                self.frames_played.store(0, Ordering::Relaxed);
-            } else {
-                finished = true;
+        } else {
+            // A fade that ran out exactly at the end of the chunk.
+            if !finished && voice.fade_out.is_some_and(|fade| fade.remaining == 0) {
+                if pending.is_some() {
+                    voice = pending.take().expect("checked pending");
+                    self.frames_played.store(0, Ordering::Relaxed);
+                } else {
+                    finished = true;
+                }
             }
-        }
-        // A fade that cannot advance (starved stream) must not hold the voice
-        // forever: finish it now, or release a pending transition.
-        if !finished && voice.fade_out.is_some() && voice_produced == 0 {
-            if pending.is_some() {
-                voice = pending.take().expect("checked pending");
-                self.frames_played.store(0, Ordering::Relaxed);
-            } else {
-                finished = true;
+            if !finished
+                && (voice.exhausted() || (voice.ended && voice_produced == 0 && frames > 0))
+            {
+                if pending.is_some() {
+                    voice = pending.take().expect("checked pending");
+                    self.frames_played.store(0, Ordering::Relaxed);
+                } else {
+                    finished = true;
+                }
+            }
+            // A fade that cannot advance (starved stream) must not hold the voice
+            // forever: finish it now, or release a pending transition.
+            if !finished && voice.fade_out.is_some() && voice_produced == 0 {
+                if pending.is_some() {
+                    voice = pending.take().expect("checked pending");
+                    self.frames_played.store(0, Ordering::Relaxed);
+                } else {
+                    finished = true;
+                }
             }
         }
 
@@ -468,10 +629,20 @@ impl MixerCore {
             let _ = self.events.send(AudioEvent::TrackEnded);
             self.paused = false;
             self.pending = None;
+            // No stale pause gate may dim the next voice.
+            self.gate_current = 1.0;
+            self.gate_fade = None;
             // `voice` is dropped here, closing the decoder channel.
         } else {
             self.voice = Some(voice);
             self.pending = pending;
+            if gate_hit_zero {
+                // Gate reached zero: freeze the voice (silence, no consumption,
+                // frames_played frozen) until a resume command.
+                self.paused = true;
+                self.gate_current = 0.0;
+                self.gate_fade = None;
+            }
         }
     }
 }
@@ -667,6 +838,20 @@ impl MixerThread {
                     // Silence now rather than up to 0.15 s from now.
                     self.ring.clear();
                 }
+            }
+            AudioCommand::FadePause { duration_ms } => {
+                self.core.fade_pause(duration_ms);
+                if duration_ms == 0 {
+                    // Zero-duration FadePause behaves like SetPaused(true):
+                    // silence now rather than up to 0.15 s from now.
+                    self.ring.clear();
+                }
+                // For a real fade do not clear the ring: the gate ramp is
+                // rendered into the ring so queued audio plays out smoothly.
+            }
+            AudioCommand::FadeResume { duration_ms } => {
+                // The queued silence plays out, then the gate ramps up.
+                self.core.fade_resume(duration_ms);
             }
             AudioCommand::SetVolume(volume) => {
                 self.core.set_volume(volume);
@@ -2047,6 +2232,779 @@ mod tests {
         assert!(tx_pend.send(chunk_of(10, 1.0, 1.0)).is_err());
         let out = fx.render(1, &mut sink);
         assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // FadePause / FadeResume (output pause gate)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn fade_pause_ramps_to_silence_holds_voice_then_fade_resume_continues() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(10_000, 0.5, 0.5)).unwrap();
+
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames: past the 288-frame Play fade-in
+        assert_eq!(fx.frames(), 480);
+        assert_eq!(fx.ended_events(), 0);
+
+        // FadePause 50 ms = 2400 frames = 10 chunks.
+        fx.core.fade_pause(50);
+        let fade_start = sink.len();
+        for _ in 0..9 {
+            fx.render(1, &mut sink);
+            assert_eq!(fx.ended_events(), 0, "pause fade never emits TrackEnded");
+        }
+        assert_eq!(fx.frames(), 480 + 9 * MIX_CHUNK_FRAMES as u64);
+        assert!(fx.core.has_voice());
+
+        fx.render(1, &mut sink); // tenth chunk completes the gate ramp
+        assert_eq!(fx.ended_events(), 0, "held pause emits no TrackEnded");
+        assert_eq!(fx.frames(), 480 + 2400, "fade frames count as consumed");
+        assert!(fx.core.has_voice(), "held pause keeps the voice");
+
+        let fade = &sink[fade_start..fade_start + 2400 * CHANNELS];
+        let mut prev = f32::INFINITY;
+        for frame in 0..2400 {
+            let value = fade[frame * CHANNELS];
+            assert!(
+                value > 0.0 && value < prev,
+                "monotonic pause ramp at {frame}: {value}"
+            );
+            let expected = 0.5 * (2400 - frame) as f32 / 2400.0;
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "{value} vs {expected} at {frame}"
+            );
+            prev = value;
+        }
+
+        // Held paused: silence, no consumption, progress frozen, no events.
+        let held_start = sink.len();
+        fx.render(2, &mut sink);
+        assert!(sink[held_start..].iter().all(|s| *s == 0.0));
+        assert_eq!(
+            fx.frames(),
+            480 + 2400,
+            "frames_played frozen while held paused"
+        );
+        assert!(fx.core.has_voice());
+        assert_eq!(fx.ended_events(), 0);
+
+        // FadeResume 40 ms = 1920 frames = 8 chunks.
+        fx.core.fade_resume(40);
+        let resume_start = sink.len();
+        for _ in 0..7 {
+            fx.render(1, &mut sink);
+            assert_eq!(fx.ended_events(), 0);
+        }
+        assert_eq!(fx.frames(), 480 + 2400 + 7 * MIX_CHUNK_FRAMES as u64);
+        fx.render(1, &mut sink);
+        assert_eq!(
+            fx.frames(),
+            480 + 2400 + 1920,
+            "resume advances consumed frames"
+        );
+        assert_eq!(fx.ended_events(), 0);
+
+        let resume = &sink[resume_start..resume_start + 1920 * CHANNELS];
+        assert_eq!(resume[0], 0.0, "resume starts from gate zero");
+        let mut prev = -1.0f32;
+        for frame in 0..1920 {
+            let value = resume[frame * CHANNELS];
+            assert!(value >= prev, "monotonic resume ramp at {frame}: {value}");
+            let expected = 0.5 * frame as f32 / 1920.0;
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "{value} vs {expected} at {frame}"
+            );
+            prev = value;
+        }
+
+        let steady = fx.render(1, &mut sink);
+        assert!((steady[0] - 0.5).abs() < 1e-6, "full gate after resume");
+        assert_eq!(fx.frames(), 480 + 2400 + 1920 + 240);
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    #[test]
+    fn fade_resume_from_held_pause_starts_near_zero_and_zero_duration_is_instant() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(10_000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames, past fade-in
+        fx.core.set_paused(true);
+        fx.render(2, &mut sink);
+        assert_eq!(fx.frames(), 480);
+        assert_eq!(fx.ended_events(), 0);
+
+        // FadeResume from held pause: 20 ms = 960 frames = 4 chunks.
+        fx.core.fade_resume(20);
+        let start = sink.len();
+        fx.render(4, &mut sink);
+        assert_eq!(fx.frames(), 480 + 960);
+        let resume = &sink[start..start + 960 * CHANNELS];
+        assert_eq!(resume[0], 0.0, "starts at gate zero (no click)");
+        assert!((resume[2] - 0.5 / 960.0).abs() < 1e-6);
+        let last = resume[959 * CHANNELS];
+        assert!(
+            (last - 0.5 * 959.0 / 960.0).abs() < 1e-6,
+            "last resumed sample {last}"
+        );
+        let steady = fx.render(1, &mut sink);
+        assert!((steady[0] - 0.5).abs() < 1e-6);
+        assert_eq!(fx.frames(), 480 + 960 + 240);
+        assert_eq!(fx.ended_events(), 0);
+
+        // Held pause again, then zero-duration FadeResume is immediate.
+        fx.core.set_paused(true);
+        fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 480 + 960 + 240, "held pause froze progress");
+        fx.core.fade_resume(0);
+        let out = fx.render(1, &mut sink);
+        assert!(
+            (out[0] - 0.5).abs() < 1e-6,
+            "0 ms resumes at full gain with no ramp"
+        );
+        assert_eq!(fx.frames(), 480 + 960 + 240 + 240);
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    #[test]
+    fn fade_resume_mid_pause_fade_reverses_from_current_gate() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(10_000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames, past fade-in
+        assert_eq!(fx.frames(), 480);
+
+        // Pause fade 50 ms = 2400 frames; render 2 chunks (480 frames).
+        fx.core.fade_pause(50);
+        fx.render(2, &mut sink);
+        assert_eq!(fx.frames(), 960);
+        let last_forward = sink[sink.len() - CHANNELS];
+        let expected_last_forward = 0.5 * (1.0 - 479.0 / 2400.0);
+        assert!((last_forward - expected_last_forward).abs() < 1e-5);
+
+        // Reverse partway: 30 ms = 1440 frames = 6 chunks, from gate 0.8.
+        fx.core.fade_resume(30);
+        let start = sink.len();
+        fx.render(6, &mut sink);
+        assert_eq!(fx.frames(), 960 + 1440);
+        assert_eq!(fx.ended_events(), 0);
+        let rev = &sink[start..start + 1440 * CHANNELS];
+        let first = rev[0];
+        assert!((first - 0.5 * 0.8).abs() < 1e-5, "first reversed {first}");
+        assert!(
+            (last_forward - first).abs() <= 0.5 / 2400.0 + 1e-5,
+            "no jump on reversal: {last_forward} -> {first}"
+        );
+        let max_step = 0.5 * 0.2 / 1440.0 + 1e-5;
+        let mut prev = first;
+        for frame in 1..1440 {
+            let value = rev[frame * CHANNELS];
+            let step = value - prev;
+            assert!(step >= -1e-7, "monotonic upward after reversal at {frame}");
+            assert!(step <= max_step, "no jump at {frame}: {prev} -> {value}");
+            let expected = 0.5 * (0.8 + 0.2 * frame as f32 / 1440.0);
+            assert!(
+                (value - expected).abs() < 1e-5,
+                "{value} vs {expected} at {frame}"
+            );
+            prev = value;
+        }
+        let steady = fx.render(1, &mut sink);
+        assert!((steady[0] - 0.5).abs() < 1e-6, "reaches full gain");
+        assert_eq!(fx.frames(), 960 + 1440 + 240);
+    }
+
+    #[test]
+    fn fade_pause_mid_resume_fade_reverses_from_current_gate() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(10_000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames, past fade-in
+
+        // Pause fade 50 ms, render 1 chunk (240 of 2400): gate 0.9.
+        fx.core.fade_pause(50);
+        fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 720);
+        // Resume fade 30 ms, render 1 chunk (240 of 1440): gate ~0.91667.
+        fx.core.fade_resume(30);
+        fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 960);
+        let prev_last = sink[sink.len() - CHANNELS];
+        let gate_after_resume = 0.9 + 0.1 * 240.0 / 1440.0;
+
+        // Reverse back to pause: 20 ms = 960 frames = 4 chunks.
+        fx.core.fade_pause(20);
+        let start = sink.len();
+        fx.render(4, &mut sink);
+        assert_eq!(fx.frames(), 960 + 960);
+        assert_eq!(fx.ended_events(), 0);
+        assert!(fx.core.has_voice(), "held pause keeps the voice");
+        let rev = &sink[start..start + 960 * CHANNELS];
+        let first = rev[0];
+        assert!(
+            (first - 0.5 * gate_after_resume).abs() < 1e-5,
+            "first reversed-to-pause sample {first}"
+        );
+        let max_step = 0.5 * gate_after_resume / 960.0 + 1e-5;
+        assert!(
+            (first - prev_last).abs() <= max_step,
+            "no jump on reverse to pause: {prev_last} -> {first}"
+        );
+        let mut prev = first;
+        for frame in 1..960 {
+            let value = rev[frame * CHANNELS];
+            assert!(
+                value < prev,
+                "monotonic downward after reverse-to-pause at {frame}"
+            );
+            assert!(prev - value <= max_step, "no jump at {frame}");
+            let expected = 0.5 * gate_after_resume * (960 - frame) as f32 / 960.0;
+            assert!(
+                (value - expected).abs() < 1e-5,
+                "{value} vs {expected} at {frame}"
+            );
+            prev = value;
+        }
+        // The fourth chunk froze the voice at gate zero.
+        let held = fx.render(1, &mut sink);
+        assert!(held.iter().all(|s| *s == 0.0));
+        assert_eq!(fx.frames(), 960 + 960, "held pause froze progress");
+        assert_eq!(fx.ended_events(), 0);
+        // Instant full resume clears the held pause.
+        fx.core.fade_resume(0);
+        let out = fx.render(1, &mut sink);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert_eq!(fx.frames(), 960 + 960 + 240);
+    }
+
+    #[test]
+    fn repeated_fade_pause_restarts_from_current_gate() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(10_000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames, past fade-in
+        fx.core.fade_pause(50); // 2400 frames
+        fx.render(2, &mut sink); // 480 frames -> gate 0.8
+        assert_eq!(fx.frames(), 960);
+        let last_forward = sink[sink.len() - CHANNELS];
+        let expected_last_forward = 0.5 * (1.0 - 479.0 / 2400.0);
+        assert!((last_forward - expected_last_forward).abs() < 1e-5);
+
+        // Same-direction FadePause restarts linearly from the current gate
+        // (0.8 -> 0 over 1200 frames = 5 chunks).
+        fx.core.fade_pause(25);
+        let start = sink.len();
+        fx.render(5, &mut sink);
+        assert_eq!(fx.frames(), 960 + 1200);
+        assert_eq!(fx.ended_events(), 0);
+        let fade = &sink[start..start + 1200 * CHANNELS];
+        let first = fade[0];
+        assert!((first - 0.5 * 0.8).abs() < 1e-5, "first restart {first}");
+        assert!(
+            (last_forward - first).abs() <= 0.5 / 2400.0 + 1e-5,
+            "continuous restart: {last_forward} -> {first}"
+        );
+        let mut prev = first;
+        for frame in 1..1200 {
+            let value = fade[frame * CHANNELS];
+            assert!(value < prev, "monotonic restart ramp at {frame}");
+            let expected = 0.5 * 0.8 * (1200 - frame) as f32 / 1200.0;
+            assert!(
+                (value - expected).abs() < 1e-5,
+                "{value} vs {expected} at {frame}"
+            );
+            prev = value;
+        }
+        let held = fx.render(1, &mut sink);
+        assert!(held.iter().all(|s| *s == 0.0));
+        assert_eq!(fx.frames(), 960 + 1200);
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    #[test]
+    fn fade_pause_then_stop_cancels_gate_fade_and_ends_once() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames, past fade-in
+        fx.core.fade_pause(100); // 4800 frames
+        fx.render(1, &mut sink); // partial pause fade, 240 frames consumed
+        assert_eq!(fx.frames(), 720);
+        assert_eq!(fx.ended_events(), 0);
+
+        fx.core.stop(); // cancels pause fade; 10 ms stop fade = 480 frames
+        fx.render(1, &mut sink);
+        assert_eq!(fx.ended_events(), 0, "stop fade still running");
+        fx.render(1, &mut sink);
+        assert_eq!(fx.ended_events(), 1, "TrackEnded once after stop fade");
+        assert!(!fx.core.has_voice());
+        assert_eq!(fx.frames(), 480 + 240 + 480, "stop fade frames consumed");
+        let after = fx.render(1, &mut sink);
+        assert!(after.iter().all(|s| *s == 0.0));
+        assert_eq!(fx.ended_events(), 0);
+
+        // Gate/pause state reset: next Play sounds at full gain.
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "no stale pause gate dims the next voice"
+        );
+    }
+
+    #[test]
+    fn fade_out_during_pause_fade_cancels_gate_and_ends_once() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames
+        fx.core.fade_pause(100);
+        fx.render(1, &mut sink); // 240 partial pause-fade frames
+        assert_eq!(fx.frames(), 720);
+        assert_eq!(fx.ended_events(), 0);
+
+        assert!(!fx.core.fade_out(20), "20 ms fade-out = 960 frames");
+        fx.render(3, &mut sink);
+        assert_eq!(
+            fx.ended_events(),
+            0,
+            "fade-out not finished before duration"
+        );
+        assert!(fx.core.has_voice());
+        fx.render(1, &mut sink);
+        assert_eq!(fx.ended_events(), 1, "TrackEnded once at fade-out end");
+        assert!(!fx.core.has_voice());
+        assert_eq!(fx.frames(), 480 + 240 + 960);
+        let after = fx.render(1, &mut sink);
+        assert!(after.iter().all(|s| *s == 0.0));
+        assert_eq!(fx.ended_events(), 0);
+
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!((steady[0] - 0.5).abs() < 1e-6, "gate reset after FadeOut");
+    }
+
+    #[test]
+    fn play_during_pause_fade_cancels_gate_for_unpaused_voice() {
+        let mut fx = fixture();
+        let (tx_old, rx_old) = bounded(8);
+        fx.core.play(rx_old);
+        tx_old.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames
+        fx.core.fade_pause(100);
+        fx.render(1, &mut sink); // partial gate
+        assert_eq!(fx.ended_events(), 0);
+
+        let (tx_new, rx_new) = bounded(8);
+        assert!(fx.core.play(rx_new), "old voice replaced");
+        assert_eq!(fx.frames(), 0);
+        assert_eq!(fx.ended_events(), 0);
+        assert!(tx_old.send(chunk_of(10, 0.5, 0.5)).is_err());
+        tx_new.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink); // 480 frames, past the 288-frame Play fade-in
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "gate reset to full on unpaused Play"
+        );
+        assert_eq!(fx.frames(), 480 + 240);
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    #[test]
+    fn play_while_held_paused_stays_silent_until_fade_resume() {
+        let mut fx = fixture();
+        let (tx_old, rx_old) = bounded(8);
+        fx.core.play(rx_old);
+        tx_old.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(1, &mut sink); // 240 frames
+        fx.core.fade_pause(20); // 960 frames = 4 chunks
+        fx.render(4, &mut sink);
+        assert_eq!(fx.ended_events(), 0);
+        assert!(fx.core.has_voice());
+
+        // Held paused now: Play keeps gate 0 for the new voice.
+        let (tx_new, rx_new) = bounded(8);
+        assert!(fx.core.play(rx_new));
+        assert_eq!(fx.frames(), 0, "Play resets progress");
+        tx_new.send(chunk_of(2000, 0.75, 0.75)).unwrap();
+        let held_start = sink.len();
+        fx.render(2, &mut sink);
+        assert!(sink[held_start..].iter().all(|s| *s == 0.0));
+        assert_eq!(
+            fx.frames(),
+            0,
+            "held pause consumes nothing of the new voice"
+        );
+        assert_eq!(fx.ended_events(), 0);
+
+        // Resume unfreezes the new voice from its first frame.
+        fx.core.fade_resume(0);
+        let out = fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 240);
+        assert_eq!(out[0], 0.0, "new voice's 6 ms fade-in starts at zero");
+        assert!(out[(MIX_CHUNK_FRAMES - 1) * 2] > 0.0);
+    }
+
+    #[test]
+    fn set_paused_true_then_play_keeps_gate_zero_and_set_paused_false_resumes() {
+        let mut fx = fixture();
+        fx.core.set_paused(true);
+        let (tx, rx) = bounded(8);
+        assert!(!fx.core.play(rx));
+        tx.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink);
+        assert!(sink.iter().all(|s| *s == 0.0), "paused start stays silent");
+        assert_eq!(fx.frames(), 0, "paused start consumes nothing");
+        assert!(fx.core.has_voice());
+        assert_eq!(fx.ended_events(), 0);
+
+        fx.core.set_paused(false);
+        let out = fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 240);
+        assert_eq!(out[0], 0.0, "voice fade-in starts at zero after resume");
+        assert!((out[(MIX_CHUNK_FRAMES - 1) * 2] - 0.5 * 239.0 / 288.0).abs() < 1e-5);
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    #[test]
+    fn natural_eof_during_pause_fade_emits_track_ended_and_clears_gate() {
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(700, 0.5, 0.5)).unwrap();
+        tx.send(StreamMsg::End).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames, past fade-in; 220 left
+        assert_eq!(fx.frames(), 480);
+        assert_eq!(fx.ended_events(), 0);
+
+        fx.core.fade_pause(100); // 4800-frame fade; the voice ends first
+        fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 700, "remaining frames consumed");
+        assert_eq!(fx.ended_events(), 1, "natural EOF still emits TrackEnded");
+        assert!(!fx.core.has_voice());
+        let idle = fx.render(1, &mut sink);
+        assert!(idle.iter().all(|s| *s == 0.0));
+        assert_eq!(fx.ended_events(), 0);
+
+        // No stale gate or pause: next Play sounds normally.
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!((steady[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fade_pause_and_fade_resume_are_safe_when_idle_or_already_unpaused() {
+        // Idle FadePause holds the next Play paused silently.
+        let mut fx = fixture();
+        fx.core.fade_pause(50);
+        assert_eq!(fx.ended_events(), 0);
+        assert!(!fx.core.has_voice());
+        let (tx, rx) = bounded(8);
+        assert!(!fx.core.play(rx));
+        tx.send(chunk_of(2000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        let held = fx.render(1, &mut sink);
+        assert!(
+            held.iter().all(|s| *s == 0.0),
+            "idle FadePause holds next Play"
+        );
+        assert_eq!(fx.frames(), 0);
+        assert_eq!(fx.ended_events(), 0);
+
+        // FadeResume 10 ms = 480 frames = 2 chunks ramps the gate from zero.
+        fx.core.fade_resume(10);
+        let start = sink.len();
+        fx.render(2, &mut sink);
+        assert_eq!(fx.frames(), 480);
+        assert_eq!(fx.ended_events(), 0);
+        let resumed = &sink[start..start + 480 * CHANNELS];
+        assert_eq!(resumed[0], 0.0);
+        let last = resumed[479 * CHANNELS];
+        assert!(
+            (last - 0.5 * 479.0 / 480.0).abs() < 1e-5,
+            "gate ramp reaches full: {last}"
+        );
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "full gate after idle resume"
+        );
+
+        // Idle FadeResume clears a held pause for the next Play.
+        let mut fx = fixture();
+        fx.core.fade_pause(50);
+        fx.core.fade_resume(0);
+        assert_eq!(fx.ended_events(), 0);
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "idle FadeResume cleared pause"
+        );
+
+        // SetPaused sets the gate instantly and cancels an active gate fade.
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 past fade-in
+        fx.core.fade_pause(100);
+        fx.render(1, &mut sink); // 240 fade frames, gate 0.95
+        assert_eq!(fx.frames(), 720);
+        fx.core.set_paused(true);
+        let held_start = sink.len();
+        fx.render(1, &mut sink);
+        assert!(sink[held_start..].iter().all(|s| *s == 0.0));
+        assert_eq!(fx.frames(), 720, "instant pause froze progress");
+        fx.core.set_paused(false);
+        let out = fx.render(1, &mut sink);
+        assert!(
+            (out[0] - 0.5).abs() < 1e-6,
+            "SetPaused(false) restores the gate instantly"
+        );
+        assert_eq!(fx.frames(), 960);
+
+        // FadeResume at full gate is a no-op (no dip/click).
+        fx.core.fade_resume(50);
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "FadeResume at full gate does nothing"
+        );
+        assert_eq!(fx.ended_events(), 0);
+    }
+
+    #[test]
+    fn stop_and_fade_out_while_held_after_fade_pause_end_immediately() {
+        // Stop while held paused ends the voice at once (existing semantics).
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(1, &mut sink); // 240 frames
+        fx.core.fade_pause(20); // 960 frames = 4 chunks -> held paused
+        fx.render(4, &mut sink);
+        assert_eq!(fx.frames(), 240 + 960);
+        assert_eq!(fx.ended_events(), 0);
+        fx.core.stop();
+        assert_eq!(fx.ended_events(), 1, "Stop while held paused ends now");
+        assert!(!fx.core.has_voice());
+        assert!(tx.send(chunk_of(10, 0.5, 0.5)).is_err());
+        let idle = fx.render(1, &mut sink);
+        assert!(idle.iter().all(|s| *s == 0.0));
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "gate reset after paused Stop"
+        );
+
+        // FadeOut while held paused ends immediately with one TrackEnded.
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(1, &mut sink);
+        fx.core.fade_pause(20);
+        fx.render(4, &mut sink);
+        assert_eq!(fx.frames(), 240 + 960);
+        assert_eq!(fx.ended_events(), 0);
+        assert!(fx.core.fade_out(50), "paused FadeOut ends immediately");
+        assert_eq!(fx.ended_events(), 1);
+        assert!(!fx.core.has_voice());
+        assert!(tx.send(chunk_of(10, 0.5, 0.5)).is_err());
+        let idle = fx.render(1, &mut sink);
+        assert!(idle.iter().all(|s| *s == 0.0));
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "gate reset after paused FadeOut"
+        );
+    }
+
+    #[test]
+    fn drop_voice_and_end_voice_now_during_pause_fade_reset_gate() {
+        // drop_voice (SetDevice): silent, no TrackEnded, gate reset for next Play.
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 frames
+        fx.core.fade_pause(100);
+        fx.render(1, &mut sink); // partial gate
+        fx.core.drop_voice();
+        assert_eq!(fx.ended_events(), 0);
+        assert!(!fx.core.has_voice());
+        assert!(tx.send(chunk_of(10, 0.5, 0.5)).is_err());
+        let idle = fx.render(1, &mut sink);
+        assert!(idle.iter().all(|s| *s == 0.0));
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!((steady[0] - 0.5).abs() < 1e-6, "drop_voice reset the gate");
+
+        // end_voice_now (device failure): one TrackEnded, gate reset.
+        let mut fx = fixture();
+        let (tx, rx) = bounded(8);
+        fx.core.play(rx);
+        tx.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink);
+        fx.core.fade_pause(100);
+        fx.render(1, &mut sink);
+        fx.core.end_voice_now();
+        assert_eq!(fx.ended_events(), 1);
+        assert!(!fx.core.has_voice());
+        let (tx2, rx2) = bounded(8);
+        fx.core.play(rx2);
+        tx2.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+        fx.render(2, &mut sink);
+        let steady = fx.render(1, &mut sink);
+        assert!(
+            (steady[0] - 0.5).abs() < 1e-6,
+            "end_voice_now reset the gate"
+        );
+    }
+
+    #[test]
+    fn transition_during_pause_fade_resets_gate_for_unpaused_new_voice() {
+        let mut fx = fixture();
+        let (tx_old, rx_old) = bounded(8);
+        fx.core.play(rx_old);
+        tx_old.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(2, &mut sink); // 480 past fade-in
+        fx.core.fade_pause(100);
+        fx.render(1, &mut sink); // partial gate ~0.95
+        assert_eq!(fx.frames(), 720);
+        assert_eq!(fx.ended_events(), 0);
+
+        let (tx_new, rx_new) = bounded(8);
+        tx_new.send(chunk_of(5000, 1.0, 1.0)).unwrap();
+        assert!(
+            !fx.core.transition(rx_new, 20, 0),
+            "old fades, not immediate"
+        );
+        assert_eq!(fx.ended_events(), 0);
+        let old_start = sink.len();
+        fx.render(4, &mut sink); // old fade 960 frames = 4 chunks
+        let old_fade = &sink[old_start..old_start + 960 * CHANNELS];
+        assert!(
+            (old_fade[0] - 0.5).abs() < 1e-6,
+            "gate reset to full for transition: {}",
+            old_fade[0]
+        );
+        assert!((old_fade[(960 - 1) * CHANNELS] - 0.5 / 960.0).abs() < 1e-6);
+        assert_eq!(fx.frames(), 0, "new voice active after old fade");
+        assert_eq!(fx.ended_events(), 0, "old voice never emits TrackEnded");
+
+        let new_start = sink.len();
+        fx.render(1, &mut sink);
+        assert_eq!(fx.frames(), 240);
+        assert_eq!(fx.ended_events(), 0);
+        let onset = &sink[new_start..];
+        assert!(
+            (onset[0] - 1.0).abs() < 1e-6,
+            "new voice at full gate with no fade-in: {}",
+            onset[0]
+        );
+    }
+
+    #[test]
+    fn transition_while_held_paused_waits_for_resume_and_resets_gate() {
+        let mut fx = fixture();
+        let (tx_old, rx_old) = bounded(8);
+        fx.core.play(rx_old);
+        tx_old.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+        let mut sink = Vec::new();
+        fx.render(1, &mut sink); // 240
+        fx.core.fade_pause(20); // 960 frames = 4 chunks -> held paused
+        fx.render(4, &mut sink);
+        assert_eq!(fx.frames(), 240 + 960);
+        assert_eq!(fx.ended_events(), 0);
+
+        let (tx_new, rx_new) = bounded(8);
+        tx_new.send(chunk_of(5000, 1.0, 1.0)).unwrap();
+        assert!(
+            !fx.core.transition(rx_new, 20, 0),
+            "old fades while held paused"
+        );
+        let held_start = sink.len();
+        fx.render(2, &mut sink);
+        assert!(sink[held_start..].iter().all(|s| *s == 0.0));
+        assert_eq!(fx.frames(), 240 + 960, "pending waits while held paused");
+        assert_eq!(fx.ended_events(), 0);
+
+        // Instant resume: old voice resumes its 20 ms (960-frame) fade-out at gate 1.
+        fx.core.fade_resume(0);
+        let fade_start = sink.len();
+        fx.render(4, &mut sink);
+        assert_eq!(fx.frames(), 0, "new voice starts after old fade");
+        assert_eq!(
+            fx.ended_events(),
+            0,
+            "no TrackEnded for transitioned old voice"
+        );
+        let fade = &sink[fade_start..fade_start + 960 * CHANNELS];
+        assert!(
+            (fade[0] - 0.5).abs() < 1e-6,
+            "old fade resumes at full gate: {}",
+            fade[0]
+        );
+        assert!((fade[(960 - 1) * CHANNELS] - 0.5 / 960.0).abs() < 1e-6);
+        let out = fx.render(1, &mut sink);
+        assert!((out[0] - 1.0).abs() < 1e-6, "new voice at full gate");
+        assert_eq!(fx.frames(), 240);
         assert_eq!(fx.ended_events(), 0);
     }
 }

@@ -3,12 +3,19 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 2, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 3, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse is moved
 //! to `<file>.corrupt` (numbered if taken) and `<file>.bak` is tried, else defaults.
 //! Playlists are normalized on load to the one-playlist-per-scene contract: unbound
-//! playlists and duplicate ids/scene bindings are dropped (first wins).
+//! playlists and duplicate ids/scene bindings are dropped (first wins) and each
+//! playlist's name is set to its trimmed scene. Schema v2 files load with defaults for
+//! the fields added in v3 (pause/track crossfade, shortcuts).
+//!
+//! Custom themes are one JSON file per theme under `config/themes/{id}.json`
+//! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
+//! file stem lowercased; built-in theme ids are reserved. Import/delete/template are
+//! atomic and tolerant of bad files (warnings instead of panics).
 
 use std::fs;
 use std::io::Write;
@@ -18,10 +25,18 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{Group, Library, Playlist, Settings, Track};
+use crate::api::{
+    is_builtin_theme_id, CustomTheme, Group, Library, Playlist, Settings, ThemePalette, Track,
+};
 
 /// Schema version written into every document.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
+
+/// Upper bound on a single theme JSON file (256 KB).
+const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
+
+/// File name of the generated custom-theme template (inside `config/themes/`).
+const THEME_TEMPLATE_FILE: &str = "custom-theme.json";
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const RENAME_RETRY_DELAY: Duration = Duration::from_millis(40);
@@ -130,6 +145,253 @@ pub fn save_playlists(dir: &Path, playlists: &[Playlist]) -> Result<(), String> 
         playlists: playlists.to_vec(),
     };
     write_doc(&doc_path(dir, "playlists.json"), &doc)
+}
+
+// ---------------------------------------------------------------------------
+// Custom themes (`config/themes/*.json`)
+// ---------------------------------------------------------------------------
+
+/// Directory holding one JSON file per user theme.
+pub fn themes_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("themes")
+}
+
+/// Lowercase id valid for a theme file stem: `[a-z0-9_-]+`.
+fn valid_theme_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn has_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+/// Scan `config/themes/*.json` (sorted deterministically) and return the valid themes
+/// plus one warning string per rejected file. A missing directory yields no themes
+/// and no warnings; bad JSON, invalid palettes and reserved/unsafe ids are skipped.
+pub fn load_custom_themes(config_dir: &Path) -> (Vec<CustomTheme>, Vec<String>) {
+    let dir = themes_dir(config_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && has_json_extension(path))
+        .collect();
+    files.sort_by(|a, b| {
+        let an = a.file_name().unwrap_or_default().to_string_lossy();
+        let bn = b.file_name().unwrap_or_default().to_string_lossy();
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(&bn))
+    });
+
+    let mut themes: Vec<CustomTheme> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for path in files {
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            warnings.push(format!(
+                "Skipped theme file '{label}': unreadable file name"
+            ));
+            continue;
+        };
+        let id = stem.trim().to_ascii_lowercase();
+        if !valid_theme_id(&id) {
+            warnings.push(format!(
+                "Skipped theme file '{label}': id '{id}' must use lowercase letters, digits, '-' or '_'"
+            ));
+            continue;
+        }
+        if is_builtin_theme_id(&id) {
+            warnings.push(format!(
+                "Skipped theme file '{label}': '{id}' is a built-in theme id"
+            ));
+            continue;
+        }
+        if !seen_ids.insert(id.clone()) {
+            warnings.push(format!(
+                "Skipped theme file '{label}': duplicate theme id '{id}'"
+            ));
+            continue;
+        }
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_THEME_FILE_BYTES => {
+                warnings.push(format!(
+                    "Skipped theme file '{label}': file is larger than {} KB",
+                    MAX_THEME_FILE_BYTES / 1024
+                ));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warnings.push(format!("Skipped theme file '{label}': {e}"));
+                continue;
+            }
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warnings.push(format!("Skipped theme file '{label}': {e}"));
+                continue;
+            }
+        };
+        let palette: ThemePalette = match serde_json::from_slice(strip_bom(&bytes)) {
+            Ok(palette) => palette,
+            Err(e) => {
+                warnings.push(format!("Skipped theme file '{label}': {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = palette.validate() {
+            warnings.push(format!("Skipped theme file '{label}': {e}"));
+            continue;
+        }
+        themes.push(CustomTheme { id, palette });
+    }
+    themes.sort_by(|a, b| a.id.cmp(&b.id));
+    (themes, warnings)
+}
+
+/// Validate a theme JSON file, copy it to `config/themes/{id}.json` (pretty and
+/// normalized; overwrites an existing file with the same id) and return the theme.
+/// The id is the source file stem lowercased; built-in ids and invalid ids are rejected.
+pub fn import_custom_theme(config_dir: &Path, source: &Path) -> Result<CustomTheme, String> {
+    let meta = fs::metadata(source)
+        .map_err(|e| format!("Cannot read theme file {}: {e}", source.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", source.display()));
+    }
+    if meta.len() > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "{} is too large (maximum {} KB)",
+            source.display(),
+            MAX_THEME_FILE_BYTES / 1024
+        ));
+    }
+    let Some(stem) = source.file_stem().and_then(|s| s.to_str()) else {
+        return Err(format!("Invalid theme file name: {}", source.display()));
+    };
+    let id = stem.trim().to_ascii_lowercase();
+    if !valid_theme_id(&id) {
+        return Err(format!(
+            "Theme id '{id}' must use lowercase letters, digits, '-' or '_'"
+        ));
+    }
+    if is_builtin_theme_id(&id) {
+        return Err(format!(
+            "'{id}' is a built-in theme id; choose another file name"
+        ));
+    }
+    let bytes = fs::read(source)
+        .map_err(|e| format!("Cannot read theme file {}: {e}", source.display()))?;
+    if bytes.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "{} is too large (maximum {} KB)",
+            source.display(),
+            MAX_THEME_FILE_BYTES / 1024
+        ));
+    }
+    let mut palette: ThemePalette = serde_json::from_slice(strip_bom(&bytes))
+        .map_err(|e| format!("Invalid theme JSON in {}: {e}", source.display()))?;
+    palette
+        .validate()
+        .map_err(|e| format!("Invalid theme in {}: {e}", source.display()))?;
+    palette.name = palette.name.trim().to_string();
+    let theme = CustomTheme {
+        id: id.clone(),
+        palette,
+    };
+    let dest = themes_dir(config_dir).join(format!("{id}.json"));
+    // Importing a file that already lives at the destination is a validation pass;
+    // rewriting it would needlessly rotate it through a temp file.
+    if same_file(source, &dest) {
+        return Ok(theme);
+    }
+    write_doc(&dest, &theme)?;
+    Ok(theme)
+}
+
+/// Delete `config/themes/{id}.json`. Built-in ids, invalid ids and missing files are errors.
+pub fn delete_custom_theme(config_dir: &Path, id: &str) -> Result<(), String> {
+    let id = id.trim().to_ascii_lowercase();
+    if is_builtin_theme_id(&id) {
+        return Err(format!(
+            "'{id}' is a built-in theme id and cannot be deleted"
+        ));
+    }
+    if !valid_theme_id(&id) {
+        return Err(format!("Invalid theme id: '{id}'"));
+    }
+    let path = themes_dir(config_dir).join(format!("{id}.json"));
+    if !path.is_file() {
+        return Err(format!("Theme not found: {id}"));
+    }
+    fs::remove_file(&path).map_err(|e| format!("Delete {}: {e}", path.display()))
+}
+
+/// Write `config/themes/custom-theme.json` from the built-in Graphite palette and
+/// return its path. Refuses to overwrite an existing template file.
+pub fn create_custom_theme_template(config_dir: &Path) -> Result<PathBuf, String> {
+    let dir = themes_dir(config_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    let dest = dir.join(THEME_TEMPLATE_FILE);
+    if dest.exists() {
+        return Err(format!(
+            "{} already exists; edit it or import a different theme file",
+            dest.display()
+        ));
+    }
+    let palette = template_palette();
+    palette
+        .validate()
+        .map_err(|e| format!("Built-in theme template is invalid: {e}"))?;
+    write_doc(&dest, &palette)?;
+    Ok(dest)
+}
+
+/// Graphite palette values from `src/ui/theme.rs`, with a friendly default name.
+fn template_palette() -> ThemePalette {
+    ThemePalette {
+        name: "Custom Theme".into(),
+        light: false,
+        bg: "#0E1013".into(),
+        panel: "#15171B".into(),
+        panel_deep: "#111316".into(),
+        card: "#1B1E23".into(),
+        card_hover: "#20242A".into(),
+        field: "#0C0E11".into(),
+        border: "#30343C".into(),
+        border_soft: "#252930".into(),
+        text: "#E8ECEF".into(),
+        muted: "#8A919A".into(),
+        faint: "#5C636C".into(),
+        accent: "#0097FF".into(),
+        accent_soft: "#0A314E".into(),
+        purple: "#8B78E6".into(),
+        amber: "#D6A656".into(),
+        red: "#DE6969".into(),
+    }
+}
+
+/// True when both paths point at the same file (canonicalized when possible).
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +526,9 @@ fn write_doc<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Group, GroupId, OnEnter, PlaybackMode, PlaylistId, TrackId, TrackSource};
+    use crate::api::{
+        Group, GroupId, OnEnter, PlaybackMode, PlaylistId, ShortcutSettings, TrackId, TrackSource,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -313,6 +577,21 @@ mod tests {
             playlist_view: crate::api::ItemView::Box,
             scene_transition: crate::api::SceneTransition::Cut,
             scene_transition_ms: 1200,
+            pause_crossfade: false,
+            track_crossfade: false,
+            shortcuts: ShortcutSettings {
+                play_pause: "p".into(),
+                global_play_pause: "ctrl+alt+g".into(),
+                global_play_pause_enabled: false,
+                next: "n".into(),
+                prev: "b".into(),
+                stop: "s".into(),
+                fullscreen: "f".into(),
+                settings: "ctrl+s".into(),
+                help: "f5".into(),
+                shortcuts: "f3".into(),
+                quit: "ctrl+shift+q".into(),
+            },
         }
     }
 
@@ -359,7 +638,7 @@ mod tests {
         vec![
             Playlist {
                 id: 1,
-                name: "Chill".into(),
+                name: "Scene A".into(),
                 scene: Some("Scene A".into()),
                 mode: PlaybackMode::Ordered,
                 on_enter: OnEnter::Resume,
@@ -368,7 +647,7 @@ mod tests {
             },
             Playlist {
                 id: 4,
-                name: "BRB".into(),
+                name: "Scene B".into(),
                 scene: Some("Scene B".into()),
                 mode: PlaybackMode::Shuffle,
                 on_enter: OnEnter::Restart,
@@ -731,6 +1010,11 @@ mod tests {
             Some("Scene 1"),
             "first playlist for a scene keeps it"
         );
+        assert_eq!(
+            get(1).name,
+            "Scene 1",
+            "old custom playlist name is overwritten with the scene name"
+        );
         // paused / on_enter / mode preserved as-is.
         assert!(get(1).paused);
         assert_eq!(get(1).mode, PlaybackMode::Ordered);
@@ -741,6 +1025,7 @@ mod tests {
             Some("Scene 2"),
             "duplicate id was dropped before claiming Scene 2, so id 4 keeps it"
         );
+        assert_eq!(get(4).name, "Scene 2");
         assert_eq!(get(4).mode, PlaybackMode::Shuffle);
         assert_eq!(get(4).on_enter, OnEnter::Fresh);
         assert!(get(4).items.is_empty());
@@ -772,6 +1057,7 @@ mod tests {
             "only the first playlist bound to Scene 1 survives"
         );
         assert_eq!(pls[0].scene.as_deref(), Some("Scene 1"), "scene is trimmed");
+        assert_eq!(pls[0].name, "Scene 1", "name follows the trimmed scene");
         assert_eq!(pls[0].items, vec![7]);
     }
 
@@ -839,7 +1125,10 @@ mod tests {
         let pls = load_playlists(d.path());
         assert_eq!(pls.len(), 1, "unbound minimal entry is dropped");
         assert_eq!(pls[0].id, 9);
-        assert_eq!(pls[0].name, "Min");
+        assert_eq!(
+            pls[0].name, "Scene 9",
+            "name is normalized to the bound scene"
+        );
         assert_eq!(pls[0].scene.as_deref(), Some("Scene 9"));
         assert_eq!(pls[0].mode, PlaybackMode::Shuffle);
         assert_eq!(pls[0].on_enter, OnEnter::Fresh);
@@ -884,6 +1173,408 @@ mod tests {
         let s = load_settings(d.path());
         assert_eq!(s.scene_transition_ms, crate::api::SCENE_TRANSITION_MAX_MS);
         assert_eq!(s.scene_transition_ms, 2000);
+    }
+
+    #[test]
+    fn v2_settings_without_new_fields_get_v3_defaults() {
+        let d = TempDir::new("v2-defaults");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 2,
+                "settings": {
+                    "obs_host": "127.0.0.1",
+                    "obs_port": 4455,
+                    "obs_password": "",
+                    "obs_source_name": "Scene Music",
+                    "output_device": null,
+                    "output_device_name": "",
+                    "volume": 0.8,
+                    "default_on_enter": "fresh",
+                    "theme": "graphite",
+                    "minimize_to_tray": true,
+                    "start_minimized": false,
+                    "ytdlp_path": "",
+                    "library_view": "list",
+                    "playlist_view": "list",
+                    "scene_transition": "crossfade",
+                    "scene_transition_ms": 500
+                }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert!(s.pause_crossfade, "v3 pause crossfade defaults to on");
+        assert!(s.track_crossfade, "v3 track crossfade defaults to on");
+        assert_eq!(s.shortcuts, ShortcutSettings::default());
+        assert_eq!(s.shortcuts.shortcuts, "f2");
+        assert_eq!(s.volume, 0.8);
+        assert_eq!(s.scene_transition_ms, 500);
+    }
+
+    #[test]
+    fn v2_playlist_custom_names_migrate_to_scene_names() {
+        let d = TempDir::new("v2-playlists");
+        raw_doc(
+            &d.path().join("playlists.json"),
+            r#"{
+                "version": 2,
+                "playlists": [
+                    { "id": 1, "name": "Chill Vibes", "scene": " Scene A ", "items": [3] },
+                    { "id": 2, "name": "Gaming", "scene": "Scene B", "paused": true }
+                ]
+            }"#,
+        );
+        let pls = load_playlists(d.path());
+        assert_eq!(pls.len(), 2);
+        assert_eq!(pls[0].name, "Scene A");
+        assert_eq!(pls[0].scene.as_deref(), Some("Scene A"));
+        assert_eq!(pls[1].name, "Scene B");
+        assert_eq!(pls[1].scene.as_deref(), Some("Scene B"));
+        assert!(pls[1].paused);
+    }
+
+    #[test]
+    fn shortcut_bindings_are_trimmed_and_lowercased_on_load() {
+        let d = TempDir::new("shortcuts-normalize");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 3,
+                "settings": {
+                    "shortcuts": {
+                        "play_pause": "  Space ",
+                        "global_play_pause": " CTRL + Alt + P ",
+                        "global_play_pause_enabled": false,
+                        "next": " Ctrl+Right ",
+                        "prev": "CTRL+LEFT",
+                        "stop": "  ",
+                        "fullscreen": "BackQuote",
+                        "settings": "Ctrl+Comma",
+                        "help": "F1",
+                        "quit": "Ctrl+Q"
+                    }
+                }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.shortcuts.play_pause, "space");
+        assert_eq!(s.shortcuts.global_play_pause, "ctrl + alt + p");
+        assert!(!s.shortcuts.global_play_pause_enabled);
+        assert_eq!(s.shortcuts.next, "ctrl+right");
+        assert_eq!(s.shortcuts.prev, "ctrl+left");
+        assert_eq!(s.shortcuts.stop, "", "blank binding stays unbound");
+        assert_eq!(s.shortcuts.fullscreen, "backquote");
+        assert_eq!(s.shortcuts.settings, "ctrl+comma");
+        assert_eq!(s.shortcuts.help, "f1");
+        assert_eq!(s.shortcuts.shortcuts, "f2", "missing binding gets default");
+        assert_eq!(s.shortcuts.quit, "ctrl+q");
+        // New toggles are independent of each other.
+        assert!(s.pause_crossfade);
+        assert!(s.track_crossfade);
+        assert_eq!(
+            s.shortcuts.binding(crate::api::ShortcutAction::Next),
+            "ctrl+right"
+        );
+        assert!(!s
+            .shortcuts
+            .is_enabled(crate::api::ShortcutAction::GlobalPlayPause));
+        assert!(s
+            .shortcuts
+            .is_enabled(crate::api::ShortcutAction::PlayPause));
+    }
+
+    #[test]
+    fn partial_shortcuts_object_fills_missing_bindings_with_defaults() {
+        let d = TempDir::new("shortcuts-partial");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 3, "settings": { "shortcuts": { "play_pause": "enter" } } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.shortcuts.play_pause, "enter");
+        assert_eq!(
+            s.shortcuts.global_play_pause,
+            ShortcutSettings::default().global_play_pause
+        );
+        assert_eq!(s.shortcuts.shortcuts, "f2");
+        assert_eq!(s.shortcuts.quit, "ctrl+q");
+        assert!(s.shortcuts.global_play_pause_enabled);
+    }
+
+    // ------------------------------------------------------------------ custom themes
+
+    fn theme_json(name: &str, accent: &str) -> String {
+        format!(
+            r##"{{
+                "name": "{name}",
+                "light": false,
+                "bg": "#101010",
+                "panel": "#202020",
+                "panel_deep": "#303030",
+                "card": "#404040",
+                "card_hover": "#505050",
+                "field": "#606060",
+                "border": "#707070",
+                "border_soft": "#808080",
+                "text": "#e0e0e0",
+                "muted": "#b0b0b0",
+                "faint": "#909090",
+                "accent": "{accent}",
+                "accent_soft": "#123456",
+                "purple": "#aabbcc",
+                "amber": "#ddeeff",
+                "red": "#ff0000"
+            }}"##
+        )
+    }
+
+    fn valid_palette() -> ThemePalette {
+        serde_json::from_str::<ThemePalette>(&theme_json("Test", "#0097ff")).unwrap()
+    }
+
+    #[test]
+    fn custom_themes_load_missing_dir_quietly() {
+        let d = TempDir::new("themes-missing");
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(themes.is_empty());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes_dir(d.path()), d.path().join("themes"));
+    }
+
+    #[test]
+    fn import_custom_theme_writes_normalized_file_and_loads_it() {
+        let d = TempDir::new("theme-import");
+        let src_dir = d.path().join("incoming");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("Ocean-Blue.json");
+        fs::write(&src, theme_json("  Ocean Blue  ", "#0097FF")).unwrap();
+        let imported = import_custom_theme(d.path(), &src).unwrap();
+        assert_eq!(imported.id, "ocean-blue");
+        assert_eq!(imported.palette.name, "Ocean Blue", "name trimmed");
+        assert_eq!(imported.palette.accent, "#0097FF");
+
+        let dest = themes_dir(d.path()).join("ocean-blue.json");
+        assert!(dest.is_file());
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+        assert_eq!(written["id"], "ocean-blue");
+        assert_eq!(written["name"], "Ocean Blue");
+        assert_eq!(written["light"], false);
+        assert_eq!(written["bg"], "#101010");
+
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].id, "ocean-blue");
+        assert_eq!(themes[0].palette, imported.palette);
+        assert_eq!(themes[0].palette.display_name("ocean-blue"), "Ocean Blue");
+    }
+
+    #[test]
+    fn import_custom_theme_rejects_bad_json_blank_name_ids_colors_and_builtins() {
+        let d = TempDir::new("theme-reject");
+        let src_dir = d.path().join("incoming");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let not_json = src_dir.join("NotJson.json");
+        fs::write(&not_json, "{ nope").unwrap();
+        assert!(import_custom_theme(d.path(), &not_json).is_err());
+
+        let missing_field = src_dir.join("Missing.json");
+        fs::write(
+            &missing_field,
+            r##"{ "name": "x", "light": false, "bg": "#000000" }"##,
+        )
+        .unwrap();
+        let err = import_custom_theme(d.path(), &missing_field).unwrap_err();
+        assert!(err.contains("Missing"), "useful error: {err}");
+
+        let bad_color = src_dir.join("BadColor.json");
+        fs::write(&bad_color, theme_json("Bad", "not-a-color")).unwrap();
+        let err = import_custom_theme(d.path(), &bad_color).unwrap_err();
+        assert!(err.contains("accent"), "{err}");
+
+        let short_hex = src_dir.join("ShortHex.json");
+        fs::write(&short_hex, theme_json("Short", "#fff")).unwrap();
+        assert!(import_custom_theme(d.path(), &short_hex).is_err());
+
+        let builtin = src_dir.join("Graphite.json");
+        fs::write(&builtin, theme_json("Graphite", "#0097ff")).unwrap();
+        let err = import_custom_theme(d.path(), &builtin).unwrap_err();
+        assert!(
+            err.contains("built-in") && err.contains("graphite"),
+            "{err}"
+        );
+
+        let bad_id = src_dir.join("bad theme!.json");
+        fs::write(&bad_id, theme_json("Bad", "#0097ff")).unwrap();
+        assert!(import_custom_theme(d.path(), &bad_id).is_err());
+
+        let huge = src_dir.join("Huge.json");
+        fs::write(&huge, vec![b' '; (MAX_THEME_FILE_BYTES + 1) as usize]).unwrap();
+        let err = import_custom_theme(d.path(), &huge).unwrap_err();
+        assert!(err.contains("large"), "{err}");
+
+        // The source missing / being a directory is rejected.
+        assert!(import_custom_theme(d.path(), &src_dir.join("missing.json")).is_err());
+        assert!(import_custom_theme(d.path(), &src_dir).is_err());
+        assert!(!themes_dir(d.path()).exists(), "nothing written on failure");
+    }
+
+    #[test]
+    fn import_custom_theme_overwrites_existing_same_id() {
+        let d = TempDir::new("theme-overwrite");
+        let src_dir = d.path().join("incoming");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("Nord.json");
+        fs::write(&src, theme_json("Nord", "#111111")).unwrap();
+        assert_eq!(
+            import_custom_theme(d.path(), &src).unwrap().palette.accent,
+            "#111111"
+        );
+
+        fs::write(&src, theme_json("Nord Updated", "#222222")).unwrap();
+        let updated = import_custom_theme(d.path(), &src).unwrap();
+        assert_eq!(updated.palette.accent, "#222222");
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].palette.name, "Nord Updated");
+        assert_eq!(themes[0].palette.accent, "#222222");
+    }
+
+    #[test]
+    fn importing_the_existing_destination_file_is_a_safe_noop() {
+        let d = TempDir::new("theme-self");
+        let src_dir = d.path().join("incoming");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("Forest.json");
+        fs::write(&src, theme_json("Forest", "#00ff00")).unwrap();
+        import_custom_theme(d.path(), &src).unwrap();
+
+        let dest = themes_dir(d.path()).join("forest.json");
+        let before = fs::read(&dest).unwrap();
+        let again = import_custom_theme(d.path(), &dest).unwrap();
+        assert_eq!(again.id, "forest");
+        assert_eq!(again.palette.accent, "#00ff00");
+        assert_eq!(fs::read(&dest).unwrap(), before, "dest untouched");
+        assert!(
+            !themes_dir(d.path()).join("forest.json.bak").exists(),
+            "no backup churn on self-import"
+        );
+    }
+
+    #[test]
+    fn load_custom_themes_skips_bad_files_and_warns_without_panicking() {
+        let d = TempDir::new("themes-scan");
+        let dir = themes_dir(d.path());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Zeta.json"), theme_json("Zeta", "#010101")).unwrap();
+        fs::write(dir.join("alpha.JSON"), theme_json("Alpha", "#020202")).unwrap();
+        fs::write(dir.join("corrupt.json"), "{ broken").unwrap();
+        fs::write(dir.join("invalid.json"), theme_json("Bad", "blue")).unwrap();
+        fs::write(dir.join("graphite.json"), theme_json("Graphite", "#030303")).unwrap();
+        fs::write(dir.join("nested.txt"), "not a theme").unwrap();
+        fs::create_dir_all(dir.join("folder.json")).unwrap();
+
+        let (themes, warnings) = load_custom_themes(d.path());
+        let ids: Vec<&str> = themes.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["alpha", "zeta"],
+            "sorted by id, bad files skipped"
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("corrupt")));
+        assert!(warnings.iter().any(|w| w.contains("invalid")));
+        assert!(warnings.iter().any(|w| w.contains("graphite")));
+    }
+
+    #[test]
+    fn delete_custom_theme_removes_only_that_theme_and_reports_errors() {
+        let d = TempDir::new("theme-delete");
+        let src_dir = d.path().join("incoming");
+        fs::create_dir_all(&src_dir).unwrap();
+        for (name, color) in [("One", "#111111"), ("Two", "#222222")] {
+            let src = src_dir.join(format!("{name}.json"));
+            fs::write(&src, theme_json(name, color)).unwrap();
+            import_custom_theme(d.path(), &src).unwrap();
+        }
+        delete_custom_theme(d.path(), "ONE").unwrap();
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].id, "two");
+
+        let err = delete_custom_theme(d.path(), "one").unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        assert!(delete_custom_theme(d.path(), "graphite").is_err());
+        assert!(delete_custom_theme(d.path(), "../evil").is_err());
+        assert!(delete_custom_theme(d.path(), "").is_err());
+    }
+
+    #[test]
+    fn create_custom_theme_template_writes_valid_graphite_file_and_never_overwrites() {
+        let d = TempDir::new("theme-template");
+        let path = create_custom_theme_template(d.path()).unwrap();
+        assert_eq!(path, themes_dir(d.path()).join("custom-theme.json"));
+        assert!(path.is_file());
+
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["name"], "Custom Theme");
+        assert_eq!(raw["light"], false);
+        assert_eq!(raw["bg"], "#0E1013");
+        assert_eq!(raw["accent"], "#0097FF");
+
+        // The template parses back as a valid custom theme with id from its file stem.
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].id, "custom-theme");
+        assert_eq!(themes[0].palette, valid_palette_with_name("Custom Theme"));
+
+        // Second call must not overwrite (even after edits).
+        fs::write(&path, theme_json("Edited", "#abcdef")).unwrap();
+        let edited = fs::read(&path).unwrap();
+        let err = create_custom_theme_template(d.path()).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), edited, "existing file untouched");
+    }
+
+    fn valid_palette_with_name(name: &str) -> ThemePalette {
+        let p = template_palette();
+        ThemePalette {
+            name: name.into(),
+            ..p
+        }
+    }
+
+    #[test]
+    fn palette_validate_and_display_name_rules() {
+        let mut p: ThemePalette = valid_palette();
+        assert!(p.validate().is_ok());
+        assert_eq!(p.display_name("my-id"), "Test");
+        p.name = "   ".into();
+        assert_eq!(p.display_name("my-id"), "my-id");
+        fn check_field(mut p: ThemePalette, field: fn(&mut ThemePalette) -> &mut String) {
+            let original = field(&mut p).clone();
+            for bad in ["123456", "#12345g", "#1234567"] {
+                *field(&mut p) = bad.into();
+                assert!(p.validate().is_err(), "'{bad}' must be rejected");
+            }
+            *field(&mut p) = original;
+            assert!(p.validate().is_ok());
+        }
+        check_field(p.clone(), |p| &mut p.bg);
+        check_field(p.clone(), |p| &mut p.red);
+        assert!(p.validate().is_ok());
+        let mut custom = CustomTheme {
+            id: "my-id".into(),
+            palette: valid_palette(),
+        };
+        custom.palette.name.clear();
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: CustomTheme = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, custom, "flattened palette round-trips");
     }
 
     #[test]

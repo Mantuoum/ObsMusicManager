@@ -18,6 +18,16 @@ use crate::api::{CoverImage, Track, TrackSource};
 
 pub use image_ops::{MAX_COVER_SIZE, MIN_COVER_SIZE};
 
+/// Stable 16-hex hash prefix shared by every cached cover of `track`.
+pub fn cache_prefix(track: &Track) -> String {
+    cache::cache_prefix(track)
+}
+
+/// Remove every cached size of `track`'s cover from `cache_dir`; returns the count removed.
+pub fn remove_cached_cover(track: &Track, cache_dir: &Path) -> usize {
+    cache::remove_cached(cache_dir, track)
+}
+
 /// Loads a square `size`x`size` RGBA cover for `track`, caching under `cache_dir` if useful.
 /// Returns None when no cover is available. Blocking; never call on the UI or engine thread.
 pub fn load_cover(track: &Track, cache_dir: &Path, size: u32) -> Option<CoverImage> {
@@ -261,6 +271,58 @@ mod tests {
             cache::cache_key(&yt, 96),
             cache::cache_key(&yt_short, 96),
             "the same video id in different URL forms shares one cache entry"
+        );
+        assert_eq!(cache_prefix(&yt), cache_prefix(&yt_short));
+        assert_eq!(
+            cache::cache_key(&yt, 96),
+            format!("{}-96.rgba", cache_prefix(&yt)),
+            "cache_key is the prefix plus the size"
+        );
+    }
+
+    #[test]
+    fn remove_cached_cover_removes_all_sizes_and_load_regenerates() {
+        let dir = TempDir::new("cover-remove");
+        let music_dir = dir.path().join("music");
+        fs::create_dir_all(&music_dir).unwrap();
+        let track_path = music_dir.join("song.mp3");
+        fs::write(&track_path, b"not really an mp3").unwrap();
+        fs::write(music_dir.join("folder.png"), sample_png(40, 40)).unwrap();
+        let other_path = music_dir.join("other.mp3");
+        fs::write(&other_path, b"not really an mp3").unwrap();
+        fs::write(music_dir.join("other.png"), sample_png(40, 40)).unwrap();
+        let cache_dir = dir.path().join("covers");
+
+        let track = track_for(&track_path);
+        let other = Track {
+            id: 9,
+            ..track_for(&other_path)
+        };
+        assert!(load_cover(&track, &cache_dir, 96).is_some());
+        assert!(load_cover(&track, &cache_dir, 128).is_some());
+        assert!(load_cover(&other, &cache_dir, 96).is_some());
+        assert_eq!(cache_entries(&cache_dir).len(), 3);
+
+        // Both sizes of `track` go; the other source stays.
+        assert_eq!(remove_cached_cover(&track, &cache_dir), 2);
+        let left = cache_entries(&cache_dir);
+        assert_eq!(left.len(), 1);
+        assert!(
+            left[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&cache_prefix(&other)),
+            "{left:?}"
+        );
+
+        // Loading again regenerates the removed cache entries.
+        assert!(load_cover(&track, &cache_dir, 96).is_some());
+        assert_eq!(cache_entries(&cache_dir).len(), 2);
+        // Missing cache dir is harmless.
+        assert_eq!(
+            remove_cached_cover(&track, &dir.path().join("no-such-dir")),
+            0
         );
     }
 }

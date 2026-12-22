@@ -1,15 +1,16 @@
-//! Scene Playlist panel: edits the playlist of the selected scene (rename, on-enter behaviour,
+//! Scene Playlist panel: edits the playlist of the selected scene (on-enter behaviour,
 //! items in List or Box layout with cover thumbnails, drag reorder, remove, add selection).
+//! The playlist name follows its OBS scene and is shown read-only in the panel header.
 
 use std::cell::RefCell;
 
 use rune::{col, el, icon, row, text, Color, Cursor, DragPayload, El, ScrollSpec, Tx};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance};
 
 use super::library::LibraryDrag;
 use super::theme::{Heights, Pal, Radius, Space};
 use super::widgets::{self, *};
-use super::{mark_pane, panel_header, playlist_for_scene, toast, toggle_select, AppState, PanelId};
+use super::{panel_header, playlist_for_scene, toggle_select, AppState, PanelId};
 use crate::api::{Command, ItemView, OnEnter, PlayState, Playlist, PlaylistId, TrackId};
 use rune_kit::ScrollBar as _;
 
@@ -23,20 +24,27 @@ pub struct PlaylistItemDrag {
 /// Width of a playlist box-view card (fits `Heights::COVER_GRID` art plus padding/border).
 const CARD_W: f32 = 124.0;
 
-fn commit_rename(s: &mut AppState, tx: &mut Tx) {
-    let Some(edit) = s.rename_playlist.take() else {
-        return;
-    };
-    let name = edit.text.trim().to_string();
-    if name.is_empty() {
-        toast(s, tx, "Playlist name cannot be empty");
-        return;
-    }
-    let Some(pl) = playlist_for_scene(s.snap(), s.selected_scene.as_deref()) else {
-        return;
-    };
-    let id = pl.id;
-    s.send(Command::RenamePlaylist { id, name });
+/// Selects a playlist item (accent border/fill) and marks the pane selected.
+fn select_item(s: &mut AppState, tid: TrackId) {
+    s.selected_pane = PanelId::Playlist;
+    s.selected_playlist_item = Some(tid);
+}
+
+/// Clears the playlist item selection and marks the pane selected (blank click).
+fn clear_item_selection(s: &mut AppState) {
+    s.selected_playlist_item = None;
+    s.selected_pane = PanelId::Playlist;
+}
+
+/// Root wrapper: clicking blank space clears the item selection and selects the pane;
+/// focusing any control inside selects the pane. Replaces `mark_pane` for this panel.
+fn mark_playlist_pane(el: El) -> El {
+    el.on_background_press(|s: &mut AppState, _tx: &mut Tx| clear_item_selection(s))
+        .on_focus_within_change(|s: &mut AppState, within, _tx| {
+            if within {
+                s.selected_pane = PanelId::Playlist;
+            }
+        })
 }
 
 /// `true` when this playlist is the one currently producing audio.
@@ -106,6 +114,7 @@ fn playlist_item_row(
 ) -> El {
     let (title, tag, duration, indicator, missing) = item_parts(s, tid, k, p);
     let is_playing = indicator.is_some();
+    let selected = s.selected_playlist_item == Some(tid);
     let up = icon_btn_ghost(&widgets::UP, "Move up")
         .disabled(idx == 0)
         .on_press(move |s: &mut AppState| {
@@ -140,8 +149,13 @@ fn playlist_item_row(
         })
         .build(k)
         .key(format!("pl-item-{idx}-remove"));
-    let row_bg = if is_playing {
+    let row_bg = if selected || is_playing {
         p.selected_fill()
+    } else {
+        Color::TRANSPARENT
+    };
+    let row_border = if selected {
+        p.accent_text()
     } else {
         Color::TRANSPARENT
     };
@@ -157,11 +171,12 @@ fn playlist_item_row(
         .center_y()
         .radius(Radius::MD)
         .fill(row_bg)
+        .border(1.0, row_border)
         .hover(p.hover())
         .press(p.press())
         .cursor(Cursor::Pointer)
         .help("Drag to reorder")
-        .on_press(|s: &mut AppState, _tx: &mut Tx| s.selected_pane = PanelId::Playlist)
+        .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
         .on_drag_payload(move |_: &AppState| {
             Some(DragPayload::new(PlaylistItemDrag {
                 playlist_id: pl_id,
@@ -234,6 +249,7 @@ fn playlist_item_card(
 ) -> El {
     let (title, tag, duration, indicator, missing) = item_parts(s, tid, k, p);
     let is_playing = indicator.is_some();
+    let selected = s.selected_playlist_item == Some(tid);
     let remove = icon_btn_ghost(&widgets::CLOSE, "Remove from playlist")
         .on_press(move |s: &mut AppState| {
             s.selected_pane = PanelId::Playlist;
@@ -268,14 +284,16 @@ fn playlist_item_card(
         .gap(Space::XS)
         .padding(Space::SM)
         .radius(Radius::LG)
-        .fill(if is_playing {
+        .fill(if selected || is_playing {
             p.selected_fill()
         } else {
             p.card
         })
         .border(
-            1.0,
-            if is_playing {
+            if selected { 1.5 } else { 1.0 },
+            if selected {
+                p.accent_text()
+            } else if is_playing {
                 p.accent.alpha(0.55)
             } else {
                 p.border_soft
@@ -285,7 +303,7 @@ fn playlist_item_card(
         .press(p.press())
         .cursor(Cursor::Pointer)
         .help("Drag to reorder")
-        .on_press(|s: &mut AppState, _tx: &mut Tx| s.selected_pane = PanelId::Playlist)
+        .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
         .on_drag_payload(move |_: &AppState| {
             Some(DragPayload::new(PlaylistItemDrag {
                 playlist_id: pl_id,
@@ -391,7 +409,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     .to_string(),
             ),
         };
-        return mark_pane(
+        return mark_playlist_pane(
             root.child(
                 col()
                     .key("playlist-empty")
@@ -411,50 +429,21 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                             .align(rune::Align::Center),
                     ),
             ),
-            PanelId::Playlist,
         );
     };
 
     let pl_id = pl.id;
     let live = is_live_playlist(s, pl);
 
-    // ---- Header block: name / rename ------------------------------------------------
+    // ---- Header block: read-only scene/playlist name ----------------------------------
+    let name = pl.name.clone();
     let mut name_row = row()
         .key("playlist-name-row")
         .w_full()
         .min_w(0.0)
         .gap(Space::SM)
-        .center_y();
-    if let Some(edit) = &s.rename_playlist {
-        name_row = name_row
-            .child(
-                el().key("playlist-rename-wrap").grow(1.0).min_w(0.0).child(
-                    TextInput::new(edit)
-                        .label("Playlist name")
-                        .width(None)
-                        .on_edit(|s: &mut AppState| {
-                            s.rename_playlist.as_mut().expect("rename edit present")
-                        })
-                        .on_submit(|s: &mut AppState, tx: &mut Tx| commit_rename(s, tx))
-                        .build(k)
-                        .key("playlist-rename-input"),
-                ),
-            )
-            .child(
-                icon_btn(&widgets::CHECK, "Save playlist name")
-                    .on_press(commit_rename)
-                    .build(k)
-                    .key("playlist-rename-save"),
-            )
-            .child(
-                icon_btn(&widgets::CLOSE, "Cancel rename")
-                    .on_press(|s: &mut AppState| s.rename_playlist = None)
-                    .build(k)
-                    .key("playlist-rename-cancel"),
-            );
-    } else {
-        let name = pl.name.clone();
-        name_row = name_row.child(
+        .center_y()
+        .child(
             text(name.clone())
                 .key("playlist-name")
                 .font(k.ty.ui_medium)
@@ -462,45 +451,10 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0)
-                .help(name),
+                .help(format!("Playlist for OBS scene \u{201c}{name}\u{201d}")),
         );
-        if live {
-            name_row = name_row.child(live_pill(k, p));
-        }
-        if pl.paused {
-            name_row = name_row.child(paused_pill(k, p));
-        }
-        name_row = name_row.child(
-            icon_btn(&widgets::PENCIL, "Rename playlist")
-                .on_press({
-                    let name = pl.name.clone();
-                    move |s: &mut AppState| s.rename_playlist = Some(focused_edit(name.clone()))
-                })
-                .build(k)
-                .key("playlist-rename"),
-        );
-    }
-
-    // ---- Scene line (read-only: one playlist per OBS scene) ------------------------
-    let mut binding = row()
-        .key("playlist-binding")
-        .w_full()
-        .min_w(0.0)
-        .gap(Space::SM)
-        .center_y();
-    if let Some(sc) = pl.scene.clone().or_else(|| scene.clone()) {
-        binding = binding
-            .child(text("OBS scene").font(k.ty.small).color(p.faint).nowrap())
-            .child(
-                text(sc.clone())
-                    .key("playlist-scene")
-                    .font(k.ty.small_medium)
-                    .color(p.accent_text())
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .help(format!("Playlist for OBS scene \u{201c}{sc}\u{201d}")),
-            );
+    if live {
+        name_row = name_row.child(live_pill(k, p));
     }
 
     // ---- Controls: on-enter behaviour (mode and paused live in the transport bar) ---
@@ -644,7 +598,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         )
         .child(add_btn);
 
-    mark_pane(
+    mark_playlist_pane(
         root.child(
             col()
                 .key("playlist-body")
@@ -658,8 +612,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                         .px(Space::LG)
                         .pt(Space::LG)
                         .gap(Space::MD)
-                        .child(name_row)
-                        .child(binding),
+                        .child(name_row),
                 )
                 .child(controls)
                 .child(
@@ -678,6 +631,5 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 )
                 .child(footer),
         ),
-        PanelId::Playlist,
     )
 }

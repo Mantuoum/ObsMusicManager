@@ -16,10 +16,11 @@ use rune_kit::{
 use super::theme::{Heights, Pal, Radius, Space};
 use super::widgets::{self, *};
 use super::{
-    mark_pane, panel_header, playlist_for_scene, toast, toggle_select, AppState, Confirm,
-    LibraryFilter, PanelId,
+    panel_header, playlist_for_scene, toast, toast_error, toast_info, toast_warn, toggle_select,
+    AppState, Confirm, LibraryFilter, PanelId,
 };
 use crate::api::{Command, Group, GroupId, ItemView, PlayState, Track, TrackId};
+use crate::core::library::SUPPORTED_EXTENSIONS;
 use rune_kit::ScrollBar as _;
 
 /// Payload of an in-app drag from the Library panel (a track row/card or the current
@@ -172,13 +173,13 @@ impl AppState {
 fn submit_url(s: &mut AppState, tx: &mut Tx) {
     let url = s.url_input.text.trim().to_string();
     if url.is_empty() {
-        toast(s, tx, "Enter a YouTube video or playlist URL first");
+        toast_warn(s, tx, "Enter a YouTube video or playlist URL first");
         return;
     }
     s.send(Command::AddYoutubeUrl(url));
     s.url_input_open = false;
     s.url_input = TextEdit::new("");
-    toast(
+    toast_info(
         s,
         tx,
         "YouTube URL queued \u{2014} yt-dlp resolves it in the background",
@@ -189,11 +190,11 @@ fn submit_new_group(s: &mut AppState, tx: &mut Tx) {
     let name = s.group_input.text.trim().to_string();
     let ids = s.selected_ids();
     if name.is_empty() {
-        toast(s, tx, "Enter a name for the new group");
+        toast_warn(s, tx, "Enter a name for the new group");
         return;
     }
     if ids.is_empty() {
-        toast(s, tx, "Select at least one track to put in the group");
+        toast_warn(s, tx, "Select at least one track to put in the group");
         return;
     }
     let n = ids.len();
@@ -216,45 +217,48 @@ fn commit_rename_group(s: &mut AppState, tx: &mut Tx) {
     };
     let name = edit.text.trim().to_string();
     if name.is_empty() {
-        toast(s, tx, "Group name cannot be empty");
+        toast_warn(s, tx, "Group name cannot be empty");
         return;
     }
     s.send(Command::RenameGroup { id: gid, name });
 }
 
 fn open_files_dialog(_s: &mut AppState, tx: &mut Tx) {
+    let extensions: Vec<String> = SUPPORTED_EXTENSIONS
+        .iter()
+        .map(|ext| (*ext).to_string())
+        .collect();
     let options = FileDialogOptions {
         title: "Import audio files".into(),
         confirm_label: Some("Import".into()),
-        filters: vec![(
-            "Audio files".into(),
-            vec![
-                "mp3".into(),
-                "m4a".into(),
-                "aac".into(),
-                "flac".into(),
-                "wav".into(),
-                "ogg".into(),
-                "opus".into(),
-                "aiff".into(),
-                "aif".into(),
-                "mkv".into(),
-                "mp4".into(),
-            ],
-        )],
+        filters: vec![("Audio files".into(), extensions)],
         ..Default::default()
     };
     tx.open_files(options, |s: &mut AppState, result, tx| match result {
         Ok(Some(files)) if !files.is_empty() => {
             let n = files.len();
             s.send(Command::ImportLocalFiles(files));
-            toast(s, tx, format!("Importing {n} file(s)\u{2026}"));
+            toast_info(s, tx, format!("Importing {n} file(s)\u{2026}"));
         }
         Ok(_) => {}
-        Err(e) => {
-            let msg = format!("File dialog failed: {e}");
-            toast(s, tx, msg);
+        Err(e) => toast_error(s, tx, format!("File dialog failed: {e}")),
+    });
+}
+
+fn open_folders_dialog(_s: &mut AppState, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Import music folders".into(),
+        confirm_label: Some("Import".into()),
+        ..Default::default()
+    };
+    tx.open_folders(options, |s: &mut AppState, result, tx| match result {
+        Ok(Some(folders)) if !folders.is_empty() => {
+            let n = folders.len();
+            s.send(Command::ImportLocalFiles(folders));
+            toast_info(s, tx, format!("Importing from {n} folder(s)\u{2026}"));
         }
+        Ok(_) => {}
+        Err(e) => toast_error(s, tx, format!("File dialog failed: {e}")),
     });
 }
 
@@ -417,10 +421,20 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(CS::Small)
                 .icon(&widgets::IMPORT)
-                .help("Import local audio files (also: drop files onto the window)")
+                .help("Import local audio files (also: drop files or folders anywhere on the window)")
                 .on_press(open_files_dialog)
                 .build(k)
                 .key("library-import"),
+        )
+        .child(
+            Button::new("Import folder")
+                .variant(ButtonVariant::Neutral)
+                .control_size(CS::Small)
+                .icon(&widgets::FOLDER)
+                .help("Import every supported audio file inside one or more folders (folders are scanned recursively)")
+                .on_press(open_folders_dialog)
+                .build(k)
+                .key("library-import-folder"),
         )
         .child(
             Button::new("Add URL")
@@ -778,7 +792,16 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         );
     }
 
-    mark_pane(root, PanelId::Library)
+    root.on_background_press(|s: &mut AppState, _tx: &mut Tx| {
+        s.library_selection.clear();
+        s.library_anchor = None;
+        s.selected_pane = PanelId::Library;
+    })
+    .on_focus_within_change(|s: &mut AppState, within, _tx| {
+        if within {
+            s.selected_pane = PanelId::Library;
+        }
+    })
 }
 
 /// Appends one section's tracks to `rows`: either a wrapping grid of box cards or list rows.

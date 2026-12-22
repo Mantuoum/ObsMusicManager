@@ -220,6 +220,251 @@ impl SceneTransition {
 /// Upper bound (ms) for crossfade transition settings.
 pub const SCENE_TRANSITION_MAX_MS: u32 = 2000;
 
+/// Configurable keyboard shortcut bindings (normalized keys, e.g. `"ctrl+alt+p"`).
+/// An empty string means the action is unbound.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShortcutSettings {
+    pub play_pause: String,
+    pub global_play_pause: String,
+    pub global_play_pause_enabled: bool,
+    pub next: String,
+    pub prev: String,
+    pub stop: String,
+    pub fullscreen: String,
+    pub settings: String,
+    pub help: String,
+    pub shortcuts: String,
+    pub quit: String,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        ShortcutSettings {
+            play_pause: "space".into(),
+            global_play_pause: "ctrl+alt+p".into(),
+            global_play_pause_enabled: true,
+            next: "ctrl+right".into(),
+            prev: "ctrl+left".into(),
+            stop: "ctrl+period".into(),
+            fullscreen: "backquote".into(),
+            settings: "ctrl+comma".into(),
+            help: "f1".into(),
+            shortcuts: "f2".into(),
+            quit: "ctrl+q".into(),
+        }
+    }
+}
+
+impl ShortcutSettings {
+    /// Trim and ASCII-lowercase every binding; empty bindings stay unbound.
+    pub fn normalize(&mut self) {
+        for binding in [
+            &mut self.play_pause,
+            &mut self.global_play_pause,
+            &mut self.next,
+            &mut self.prev,
+            &mut self.stop,
+            &mut self.fullscreen,
+            &mut self.settings,
+            &mut self.help,
+            &mut self.shortcuts,
+            &mut self.quit,
+        ] {
+            *binding = binding.trim().to_ascii_lowercase();
+        }
+    }
+
+    pub fn binding(&self, action: ShortcutAction) -> &str {
+        match action {
+            ShortcutAction::PlayPause => &self.play_pause,
+            ShortcutAction::GlobalPlayPause => &self.global_play_pause,
+            ShortcutAction::Next => &self.next,
+            ShortcutAction::Prev => &self.prev,
+            ShortcutAction::Stop => &self.stop,
+            ShortcutAction::Fullscreen => &self.fullscreen,
+            ShortcutAction::Settings => &self.settings,
+            ShortcutAction::Help => &self.help,
+            ShortcutAction::Shortcuts => &self.shortcuts,
+            ShortcutAction::Quit => &self.quit,
+        }
+    }
+
+    pub fn binding_mut(&mut self, action: ShortcutAction) -> &mut String {
+        match action {
+            ShortcutAction::PlayPause => &mut self.play_pause,
+            ShortcutAction::GlobalPlayPause => &mut self.global_play_pause,
+            ShortcutAction::Next => &mut self.next,
+            ShortcutAction::Prev => &mut self.prev,
+            ShortcutAction::Stop => &mut self.stop,
+            ShortcutAction::Fullscreen => &mut self.fullscreen,
+            ShortcutAction::Settings => &mut self.settings,
+            ShortcutAction::Help => &mut self.help,
+            ShortcutAction::Shortcuts => &mut self.shortcuts,
+            ShortcutAction::Quit => &mut self.quit,
+        }
+    }
+
+    /// Whether the action is active; only the global shortcut has its own toggle.
+    pub fn is_enabled(&self, action: ShortcutAction) -> bool {
+        match action {
+            ShortcutAction::GlobalPlayPause => self.global_play_pause_enabled,
+            _ => true,
+        }
+    }
+
+    pub fn reset_defaults(&mut self) {
+        *self = ShortcutSettings::default();
+    }
+}
+
+/// Actions that can be bound to a keyboard shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    PlayPause,
+    GlobalPlayPause,
+    Prev,
+    Next,
+    Stop,
+    Fullscreen,
+    Settings,
+    Help,
+    Shortcuts,
+    Quit,
+}
+
+impl ShortcutAction {
+    /// All actions in the order shown on the keyboard shortcuts screen.
+    pub const ALL: [ShortcutAction; 10] = [
+        ShortcutAction::PlayPause,
+        ShortcutAction::GlobalPlayPause,
+        ShortcutAction::Prev,
+        ShortcutAction::Next,
+        ShortcutAction::Stop,
+        ShortcutAction::Fullscreen,
+        ShortcutAction::Settings,
+        ShortcutAction::Help,
+        ShortcutAction::Shortcuts,
+        ShortcutAction::Quit,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShortcutAction::PlayPause => "Play / Pause",
+            ShortcutAction::GlobalPlayPause => "Global Play / Pause",
+            ShortcutAction::Prev => "Previous track",
+            ShortcutAction::Next => "Next track",
+            ShortcutAction::Stop => "Stop",
+            ShortcutAction::Fullscreen => "Fullscreen selected pane",
+            ShortcutAction::Settings => "Open Settings",
+            ShortcutAction::Help => "Help & Guide",
+            ShortcutAction::Shortcuts => "Keyboard shortcuts",
+            ShortcutAction::Quit => "Quit",
+        }
+    }
+
+    /// Global shortcuts work while the window is hidden to the tray.
+    pub fn is_global(self) -> bool {
+        matches!(self, ShortcutAction::GlobalPlayPause)
+    }
+}
+
+/// Ids of the five built-in palettes, in picker order (`graphite` is the default).
+pub const BUILTIN_THEME_IDS: [&str; 5] = ["graphite", "macchiato", "mocha", "frappe", "latte"];
+
+/// True when `id` matches a built-in palette id (case-insensitive, trimmed).
+pub fn is_builtin_theme_id(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    BUILTIN_THEME_IDS.contains(&id.as_str())
+}
+
+/// One theme's colour tokens, in the SoundDeck theme JSON shape.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThemePalette {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub light: bool,
+    pub bg: String,
+    pub panel: String,
+    pub panel_deep: String,
+    pub card: String,
+    pub card_hover: String,
+    pub field: String,
+    pub border: String,
+    pub border_soft: String,
+    pub text: String,
+    pub muted: String,
+    pub faint: String,
+    pub accent: String,
+    pub accent_soft: String,
+    pub purple: String,
+    pub amber: String,
+    pub red: String,
+}
+
+impl ThemePalette {
+    /// Every colour token must be `#RRGGBB`; the display name may be empty.
+    pub fn validate(&self) -> Result<(), String> {
+        let tokens = [
+            ("bg", &self.bg),
+            ("panel", &self.panel),
+            ("panel_deep", &self.panel_deep),
+            ("card", &self.card),
+            ("card_hover", &self.card_hover),
+            ("field", &self.field),
+            ("border", &self.border),
+            ("border_soft", &self.border_soft),
+            ("text", &self.text),
+            ("muted", &self.muted),
+            ("faint", &self.faint),
+            ("accent", &self.accent),
+            ("accent_soft", &self.accent_soft),
+            ("purple", &self.purple),
+            ("amber", &self.amber),
+            ("red", &self.red),
+        ];
+        for (key, value) in tokens {
+            if !is_hex_color(value) {
+                return Err(format!(
+                    "'{key}' must be a #RRGGBB hex colour, got '{value}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Trimmed display name, falling back to the theme id.
+    pub fn display_name(&self, id: &str) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            id.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+}
+
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A user theme loaded from `config/themes/{id}.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomTheme {
+    pub id: String,
+    #[serde(flatten)]
+    pub palette: ThemePalette,
+}
+
+/// Result/error notice from the last theme import/delete/template action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeNotice {
+    pub seq: u64,
+    pub ok: bool,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Playlist {
     pub id: PlaylistId,
@@ -260,6 +505,12 @@ pub struct Settings {
     pub scene_transition: SceneTransition,
     /// Crossfade length in milliseconds (0..=SCENE_TRANSITION_MAX_MS).
     pub scene_transition_ms: u32,
+    /// Crossfade when the user pauses playback.
+    pub pause_crossfade: bool,
+    /// Crossfade between tracks when one naturally ends.
+    pub track_crossfade: bool,
+    /// Keyboard shortcut bindings.
+    pub shortcuts: ShortcutSettings,
 }
 
 impl Default for Settings {
@@ -281,6 +532,9 @@ impl Default for Settings {
             playlist_view: ItemView::List,
             scene_transition: SceneTransition::Crossfade,
             scene_transition_ms: 500,
+            pause_crossfade: true,
+            track_crossfade: true,
+            shortcuts: ShortcutSettings::default(),
         }
     }
 }
@@ -308,6 +562,7 @@ impl Settings {
         }
         self.ytdlp_path = self.ytdlp_path.trim().to_string();
         self.scene_transition_ms = self.scene_transition_ms.min(SCENE_TRANSITION_MAX_MS);
+        self.shortcuts.normalize();
     }
 }
 
@@ -408,6 +663,10 @@ pub struct Snapshot {
     pub logs: Vec<LogLine>,
     pub covers: std::collections::BTreeMap<TrackId, std::sync::Arc<CoverImage>>,
     pub ytdlp_install: Option<YtdlpInstallView>,
+    /// User themes loaded from `config/themes/`.
+    pub custom_themes: Vec<CustomTheme>,
+    /// Feedback from the most recent theme import/reload/delete/template action.
+    pub theme_notice: Option<ThemeNotice>,
 }
 
 impl Snapshot {
@@ -463,7 +722,7 @@ impl Snapshot {
         let playlists = vec![
             Playlist {
                 id: 1,
-                name: "Just Chatting".into(),
+                name: "Scene 1".into(),
                 scene: Some("Scene 1".into()),
                 mode: PlaybackMode::Shuffle,
                 on_enter: OnEnter::Fresh,
@@ -472,7 +731,7 @@ impl Snapshot {
             },
             Playlist {
                 id: 2,
-                name: "Gaming".into(),
+                name: "Scene 2".into(),
                 scene: Some("Scene 2".into()),
                 mode: PlaybackMode::Ordered,
                 on_enter: OnEnter::Resume,
@@ -481,7 +740,7 @@ impl Snapshot {
             },
             Playlist {
                 id: 3,
-                name: "BRB".into(),
+                name: "Scene 3".into(),
                 scene: Some("Scene 3".into()),
                 mode: PlaybackMode::Shuffle,
                 on_enter: OnEnter::Restart,
@@ -538,7 +797,7 @@ impl Snapshot {
                 },
                 LogLine {
                     level: "info".into(),
-                    text: "OBS scene: Scene 1 → playlist \"Just Chatting\"".into(),
+                    text: "OBS scene: Scene 1 → playlist \"Scene 1\"".into(),
                 },
                 LogLine {
                     level: "info".into(),
@@ -547,6 +806,8 @@ impl Snapshot {
             ],
             covers: Default::default(),
             ytdlp_install: None,
+            custom_themes: Vec::new(),
+            theme_notice: None,
         }
     }
 }
@@ -637,7 +898,66 @@ pub enum Command {
     InstallYtdlp,
     /// Ask the core to load (and cache) the cover for one track.
     RequestCover(TrackId),
+
+    // Themes
+    /// Validate a theme JSON file and copy it into `config/themes/{id}.json`.
+    ImportCustomTheme {
+        path: PathBuf,
+    },
+    /// Re-scan `config/themes/`.
+    ReloadCustomThemes,
+    /// Create `config/themes/custom-theme.json` from the built-in Graphite palette.
+    CreateCustomThemeTemplate,
+    /// Delete one user theme by id.
+    DeleteCustomTheme {
+        id: String,
+    },
 }
 
 /// What the core publishes to the UI. One instance per change; cheap to clone (Arc).
 pub type SnapshotRef = Arc<Snapshot>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_actions_cover_every_binding() {
+        assert_eq!(ShortcutAction::ALL.len(), 10);
+        let mut s = ShortcutSettings::default();
+        for action in ShortcutAction::ALL {
+            assert!(!action.label().is_empty());
+            assert!(!s.binding(action).is_empty(), "{action:?} has a default");
+            assert!(s.is_enabled(action));
+        }
+        assert_eq!(ShortcutAction::ALL[0], ShortcutAction::PlayPause);
+        assert_eq!(
+            ShortcutAction::ALL[ShortcutAction::ALL.len() - 1],
+            ShortcutAction::Quit
+        );
+        assert_eq!(ShortcutAction::Shortcuts.label(), "Keyboard shortcuts");
+        assert_eq!(s.shortcuts, "f2");
+        assert!(ShortcutAction::GlobalPlayPause.is_global());
+        assert!(!ShortcutAction::PlayPause.is_global());
+        assert!(!ShortcutAction::Shortcuts.is_global());
+        assert!(!ShortcutAction::Quit.is_global());
+
+        *s.binding_mut(ShortcutAction::Help) = "  F5 ".into();
+        s.normalize();
+        assert_eq!(s.binding(ShortcutAction::Help), "f5");
+        s.global_play_pause_enabled = false;
+        assert!(!s.is_enabled(ShortcutAction::GlobalPlayPause));
+        s.reset_defaults();
+        assert_eq!(s, ShortcutSettings::default());
+    }
+
+    #[test]
+    fn builtin_theme_ids_are_reserved() {
+        for id in BUILTIN_THEME_IDS {
+            assert!(is_builtin_theme_id(id));
+            assert!(is_builtin_theme_id(&format!("  {} ", id.to_uppercase())));
+        }
+        assert!(!is_builtin_theme_id("custom-theme"));
+        assert!(!is_builtin_theme_id(""));
+    }
+}

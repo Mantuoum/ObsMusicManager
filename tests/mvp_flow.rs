@@ -701,6 +701,10 @@ fn write_test_settings(config_dir: &Path, obs_port: u16) {
         volume: 0.8,
         default_on_enter: OnEnter::Fresh,
         theme: "graphite".into(),
+        // Fades are covered by engine unit tests; keep this live e2e timing-deterministic
+        // (a 500 ms pause/track fade would otherwise race the position assertions).
+        pause_crossfade: false,
+        track_crossfade: false,
         ..Settings::default()
     };
     settings.normalize();
@@ -1284,8 +1288,8 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         }
         Some((library, playlists))
     });
-    assert_eq!(saved.0["version"], 2);
-    assert_eq!(saved.1["version"], 2);
+    assert_eq!(saved.0["version"], 3);
+    assert_eq!(saved.1["version"], 3);
     let saved_scene_a = saved.1["playlists"]
         .as_array()
         .unwrap()
@@ -1302,7 +1306,7 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .expect("settings.json must exist on disk");
-    assert_eq!(saved_settings["version"], 2);
+    assert_eq!(saved_settings["version"], 3);
     assert_eq!(
         saved_settings["settings"]["obs_port"],
         json!(mock.port),

@@ -19,8 +19,9 @@ const HEADER_BYTES: usize = 4 + 1 + 4 + 4;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Cache file name for `track` at `size`.
-pub fn cache_key(track: &Track, size: u32) -> String {
+/// Stable hash prefix shared by every cached cover of `track` (16 lowercase hex).
+/// Files are named `{cache_prefix}-{size}.rgba`.
+pub fn cache_prefix(track: &Track) -> String {
     let source = match &track.source {
         TrackSource::Local { path } => format!("local:{}", normalized_local_path(path)),
         TrackSource::Youtube { url } => match super::youtube::parse_video_id(url) {
@@ -30,15 +31,39 @@ pub fn cache_key(track: &Track, size: u32) -> String {
     };
     let mut hasher = Sha256::new();
     hasher.update(source.as_bytes());
-    // Keep the key unique across (source, size) pairs.
-    hasher.update([0u8]);
-    hasher.update(size.to_le_bytes());
     let digest = hasher.finalize();
     let mut hash = String::with_capacity(16);
     for byte in digest.iter().take(8) {
         hash.push_str(&format!("{byte:02x}"));
     }
-    format!("{hash}-{size}.rgba")
+    hash
+}
+
+/// Cache file name for `track` at `size`.
+pub fn cache_key(track: &Track, size: u32) -> String {
+    format!("{}-{size}.rgba", cache_prefix(track))
+}
+
+/// Remove every cached cover file of `track` (all sizes) from `cache_dir`.
+/// Missing directories are ignored; other sources' files and non-cache files are
+/// left untouched. Returns how many files were removed.
+pub fn remove_cached(cache_dir: &Path, track: &Track) -> usize {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let prefix = format!("{}-", cache_prefix(track));
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) || !name.ends_with(".rgba") {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Stable text form of a local path for hashing: resolved when possible,
@@ -230,5 +255,82 @@ mod tests {
         let yt_key = cache_key(&yt, 64);
         assert!(yt_key.ends_with("-64.rgba"));
         assert_ne!(yt_key, cache_key(&track, 64));
+
+        // cache_prefix is the size-independent first half of every cache_key.
+        let prefix = cache_prefix(&track);
+        assert_eq!(prefix.len(), 16);
+        assert_eq!(cache_key(&track, 96), format!("{prefix}-96.rgba"));
+        assert_eq!(cache_key(&track, 128), format!("{prefix}-128.rgba"));
+        assert_ne!(prefix, cache_prefix(&yt));
+    }
+
+    fn test_track(id: u64, dir: &Path, name: &str) -> Track {
+        let path = dir.join(name);
+        let _ = fs::write(&path, b"x");
+        Track {
+            id,
+            source: TrackSource::Local { path },
+            title: name.into(),
+            channel: None,
+            duration_ms: None,
+            group_id: None,
+        }
+    }
+
+    fn temp_cache_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "omm-cache-tests-{}-{tag}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn remove_cached_removes_all_sizes_of_one_source_only() {
+        let root = temp_cache_dir("remove");
+        let cache_dir = root.join("covers");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let track = test_track(1, &root, "song.mp3");
+        let other = test_track(2, &root, "other.mp3");
+        let cover96 = cover(16, 16, 1);
+        let cover128 = cover(32, 32, 2);
+
+        // Two sizes for `track`, one size for `other`, plus a stray non-cache file.
+        write(&cache_dir, &cache_key(&track, 96), &cover96);
+        write(&cache_dir, &cache_key(&track, 128), &cover128);
+        write(&cache_dir, &cache_key(&other, 96), &cover96);
+        fs::write(cache_dir.join("notes.txt"), b"keep me").unwrap();
+        let prefix = cache_prefix(&track);
+        // A file sharing the prefix but not the .rgba suffix is left alone.
+        fs::write(cache_dir.join(format!("{prefix}-keep.txt")), b"x").unwrap();
+
+        assert_eq!(remove_cached(&cache_dir, &track), 2);
+        assert!(!cache_dir.join(cache_key(&track, 96)).exists());
+        assert!(!cache_dir.join(cache_key(&track, 128)).exists());
+        assert!(
+            cache_dir.join(cache_key(&other, 96)).exists(),
+            "other source untouched"
+        );
+        assert!(cache_dir.join("notes.txt").exists());
+        assert!(cache_dir.join(format!("{prefix}-keep.txt")).exists());
+
+        // Removing again is a harmless zero.
+        assert_eq!(remove_cached(&cache_dir, &track), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_cached_is_safe_for_missing_dir_and_empty_cache() {
+        let root = temp_cache_dir("remove-missing");
+        let track = test_track(1, &root, "song.mp3");
+        assert_eq!(remove_cached(&root.join("does-not-exist"), &track), 0);
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(remove_cached(&empty, &track), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

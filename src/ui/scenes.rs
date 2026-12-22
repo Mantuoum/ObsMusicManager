@@ -58,48 +58,6 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
             ),
     );
 
-    // Connection indicator
-    let conn_text = if obs.connected {
-        if obs.version.is_empty() {
-            "OBS connected".to_string()
-        } else {
-            format!("OBS connected \u{00b7} {}", obs.version)
-        }
-    } else {
-        "OBS offline".to_string()
-    };
-    let mut conn = row()
-        .key("scenes-status")
-        .w_full()
-        .px(Space::LG)
-        .pt(Space::MD)
-        .pb(Space::XS)
-        .gap(Space::SM)
-        .center_y()
-        .child(dot(if obs.connected { p.accent } else { p.red }, 8.0))
-        .child(
-            text(conn_text)
-                .key("scenes-connection")
-                .font(k.ty.small_medium)
-                .color(if obs.connected { p.text } else { p.red_text() })
-                .nowrap(),
-        );
-    if let Some(err) = &obs.error {
-        conn = conn.child(
-            text(err.clone())
-                .key("scenes-error")
-                .font(k.ty.small)
-                .color(p.red_text())
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0)
-                .help(err.clone()),
-        );
-    } else {
-        conn = conn.child(el().grow(1.0));
-    }
-    root = root.child(conn);
-
     // Empty state: OBS offline (or no scenes)
     if obs.scenes.is_empty() {
         let title = if obs.connected {
@@ -219,18 +177,20 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
                         if pl.items.len() == 1 { "" } else { "s" }
                     )
                 };
-                let line = format!("\u{266a} {} \u{00b7} {}", pl.name, count_text);
-                let help = format!(
-                    "Playlist: {}\n{}",
-                    pl.name,
-                    if pl.items.is_empty() {
-                        "No tracks yet \u{2014} drag tracks from the Library or use \u{201c}Add selected\u{201d} in Scene Playlist.".to_string()
-                    } else {
-                        format!("{count_text} in this playlist")
-                    }
-                );
+                // The playlist is named after its scene, so don't repeat the scene name; the
+                // card already shows the scene name above.
+                let detail = if pl.items.is_empty() {
+                    "No tracks yet \u{2014} drag tracks from the Library or use \u{201c}Add selected\u{201d} in Scene Playlist.".to_string()
+                } else {
+                    format!("{count_text} in this scene's playlist")
+                };
+                let help = if pl.name == scene_name {
+                    detail
+                } else {
+                    format!("Playlist: {}\n{}", pl.name, detail)
+                };
                 (
-                    text(line)
+                    text(format!("\u{266a} {count_text}"))
                         .key("scene-playlist")
                         .font(k.ty.small)
                         .color(p.accent_text())

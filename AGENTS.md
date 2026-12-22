@@ -32,8 +32,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `cargo test core::`, `cargo test storage::`.
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
-  (1 ignored = YouTube through the core) + doc tests. The lib count grows every round —
-  read the latest verified count in `plan.md`. `mvp_flow` needs VB-Audio Virtual Cable.
+  (1 ignored = YouTube through the core) + doc tests. Latest verified count (review round
+  3): **384 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed (1 ignored)**;
+  verify again and read the latest count in `plan.md` when it changes. `mvp_flow` needs
+  VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
   `cargo test --lib source:: -- --ignored --nocapture`.
 - **Build script & icon:** `build.rs` uses the build-dependency `winres` (MIT, build-time
@@ -77,7 +79,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   a GUI window/test instance running.
 - Config dir: `<exe dir>/config`, overridable with `OMM_CONFIG_DIR` (tests use temp dirs).
   Derived runtime data inside it: `config/tools/yt-dlp.exe` (auto-installed, never bundled
-  or committed) and `config/covers/` (regenerated cover cache, safe to delete).
+  or committed) and `config/covers/` (regenerated cover cache, safe to delete). User-created
+  custom themes live in `config/themes/{id}.json` (editable, core-owned). Rune is built
+  with its `native-file-dialog` feature in `Cargo.toml` (no extra crates).
 - Windows: never delete files with shell remove commands; use Python (`os.remove`,
   `shutil.rmtree`). Don't run `cargo fmt` on the whole tree while others are editing.
 - Rune reference checkout is at `C:\My files\Open code projects\temp\rune-ref` (re-clone with
@@ -89,7 +93,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - **`src/api.rs` is the only UI ↔ core boundary.** UI sends `Command` via `CoreHandle::send`
   and reads `CoreHandle::snapshot()` (`Arc<Snapshot>`, a new `Arc` per publish; `Snapshot::demo()`
   is the UI fixture). UI code must not touch audio/OBS/files directly — the only exception is
-  `audio::list_output_devices()` for the device picker. Core must never depend on `ui`.
+  `audio::list_output_devices()` for the device picker (native file/folder dialogs go
+  through Rune's `native-file-dialog` `tx.open_files`/`tx.open_folders` and send the chosen
+  paths to core; theme palettes are resolved in memory). Core must never depend on `ui`.
 - **Threads:** Rune UI thread; core engine thread (owns all state; crossbeam `select!` over
   commands, internal events and a 250 ms tick; debounced atomic saves); `obsmm-mixer` +
   `obsmm-render` (WASAPI); one decoder thread per playing track; obs worker thread
@@ -99,28 +105,40 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - **Audio contract** (`src/audio/mod.rs` doc comment is authoritative): one audible voice,
   48 kHz stereo f32, decoder → bounded channel (`StreamMsg::Chunk`/`End`) → mixer → 0.15 s
   ring → WASAPI shared render on the chosen render endpoint (default = cable "CABLE Input").
-  `frames_played` resets on `Play` and when a `Transition`'s new voice starts; `TrackEnded`
-  fires once per ended voice; `SetPaused(true)` outputs silence without consuming the voice;
+  `frames_played` counts frames actually rendered, resets on `Play` and when a
+  `Transition`'s new voice starts, freezes while held paused; `TrackEnded` fires once per
+  ended voice; `SetPaused(true)` gates output to silence without consuming the voice;
   `Play` replacing a voice, `Transition`, or `SetDevice` while playing emits no
-  `TrackEnded`. `AudioCommand::FadeOut { duration_ms }` fades the active voice out then
-  emits `TrackEnded` once. `AudioCommand::Transition { rx, fade_out_ms, fade_in_ms }` fades
-  the old voice out, then starts `rx` and fades it in — sequential, never emitting
-  `TrackEnded` for the old or pending voice; a second `Transition` replaces the pending
-  stream. Output must never fall back to speakers when a cable exists.
+  `TrackEnded`. Output = `voice * volume * envelope * gate` (gate is the pause gate).
+  `FadePause { duration_ms }` ramps the gate to 0 over `duration_ms`, then holds the voice
+  paused (no consumption, `frames_played` frozen) without `TrackEnded`; `FadeResume
+  { duration_ms }` ramps it back to 1 while consuming; 0 = instant, reversals start from
+  the current gate level; Stop/FadeOut/Play/Transition cancel a gate fade per the doc
+  comment. `AudioCommand::FadeOut { duration_ms }` fades the active voice out then emits
+  `TrackEnded` once. `AudioCommand::Transition { rx, fade_out_ms, fade_in_ms }` fades the
+  old voice out, then starts `rx` and fades it in — sequential, never emitting `TrackEnded`
+  for the old or pending voice; a second `Transition` replaces the pending stream. Output
+  must never fall back to speakers when a cable exists.
 - **Playback rules** (`src/core/player.rs`, pure + tested): shuffle bag never repeats the
   last track first across a cycle boundary when >1 item; ordered wraps at the end; per-playlist
   `on_enter` = `fresh` (default) / `resume` / `restart`; `paused` lives in the playlist and
-  survives scene switches (paused playlist stays silent when its scene returns).
+  survives scene switches (paused playlist stays silent when its scene returns; held voice
+  not consumed).
 - **One playlist per scene** (`core::playlists::ensure_scene_playlist`): the engine
-  auto-creates the single playlist of every OBS scene reported by the obs worker (unique
-  name = scene, `Shuffle`, `default_on_enter`, empty, not paused). No unbound state; empty
-  playlist = silence; rename/mode/on-enter/paused/items stay editable. Scene switch: save
-  position → transition old audio per `settings.scene_transition`/`scene_transition_ms`
-  (`Crossfade` with ms>0: core sends `AudioCommand::Transition`; silent target = `FadeOut`;
-  `Cut`/0 ms = immediate replace/stop) → resolve the new scene's playlist → apply
-  `on_enter`. OBS disconnect must not cut music; only a real scene change (re)activates.
-  Transitions apply to OBS scene switches only — not natural track end, Next/Prev/Seek or
-  device changes.
+  auto-creates the single playlist of every OBS scene reported by the obs worker (name =
+  trimmed scene, `Shuffle`, `default_on_enter`, empty, not paused). No unbound state; empty
+  playlist = silence; name is always the scene (no rename — `RenamePlaylist` is ignored and
+  logged; `normalize_playlists` sets `name = scene`); mode/on-enter/paused/items stay
+  editable. Scene switch: save position → transition old audio per
+  `settings.scene_transition`/`scene_transition_ms` (`Crossfade` with ms>0: core sends
+  `AudioCommand::Transition`; silent target = `FadeOut`; `Cut`/0 ms = immediate
+  replace/stop; outgoing held-paused voice cut/dropped silently) → resolve the new scene's
+  playlist → apply `on_enter`. Pause/resume use `pause_crossfade` (`FadePause`/`FadeResume`
+  at `scene_transition_ms`, else `SetPaused`); Next/Prev, natural advance and removed
+  playing track use `track_crossfade` (`Transition`; natural end only fades in as the old
+  voice already ended); Seek, device changes, failed-track skips and held-paused
+  replacements are immediate. 0 ms or switch off = instant; fades are sequential only.
+  OBS disconnect must not cut music; only a real scene change (re)activates.
 - **Stream-only, always.** No whole-track decode, no preload cache. Local files decode
   sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. YouTube:
   yt-dlp `-g` direct audio URL streamed with Range via a custom Symphonia `MediaSource`
@@ -129,20 +147,39 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   YouTube auto-installs the official Windows release to `config/tools/yt-dlp.exe` and sets
   `settings.ytdlp_path`.
 - **Storage** (`src/storage/`): `settings.json`, `library.json`, `playlists.json` in config
-  dir, `{ "version": 2, ... }`, atomic tmp → rotate valid main to `.bak` → rename; corrupt
+  dir, `{ "version": 3, ... }`, atomic tmp → rotate valid main to `.bak` → rename; corrupt
   main moved to `.corrupt` then `.bak` tried; normalize on load. One playlist per scene:
   `scene` is required; normalize drops unbound playlists and duplicate scenes/ids (first
-  wins); bound playlists are kept even if the scene is missing. Settings add
-  `library_view`/`playlist_view` (`ItemView::List` default), `scene_transition`
-  (`SceneTransition::Crossfade` default), `scene_transition_ms` (0..=2000, default 500).
-  Schema change = bump `SCHEMA_VERSION` + load old files (v1 loads with defaults for the
-  new fields).
+  wins), sets each playlist's `name` to its trimmed scene, and keeps bound playlists even
+  if the scene is missing. Settings include `library_view`/`playlist_view`
+  (`ItemView::List` default), `scene_transition` (`SceneTransition::Crossfade` default),
+  `scene_transition_ms` (0..=2000, default 500, shared by all crossfades),
+  `pause_crossfade` (true), `track_crossfade` (true) and `shortcuts: ShortcutSettings`
+  (defaults: play_pause `space`, global_play_pause `ctrl+alt+p`,
+  global_play_pause_enabled true, prev `ctrl+left`, next `ctrl+right`, stop
+  `ctrl+period`, fullscreen `backquote`, settings `ctrl+comma`, help `f1`, shortcuts `f2`,
+  quit `ctrl+q`;
+  normalize trims/lowercases bindings). Schema change = bump `SCHEMA_VERSION` + load old
+  files (v1/v2 load with defaults for v3 fields and playlist name = scene).
+  **Custom themes** (`config/themes/{id}.json`): core-owned file I/O
+  (`storage::{load_custom_themes, import_custom_theme, delete_custom_theme,
+  create_custom_theme_template}`); same template as built-ins (`name` optional + `light` +
+  16 `#RRGGBB` tokens); id = file stem lowercased `[a-z0-9_-]+`; built-in ids reserved;
+  256 KB guard; invalid/corrupt files skipped with warnings; atomic writes; template
+  creates `custom-theme.json` from Graphite if absent; commands `ImportCustomTheme`,
+  `ReloadCustomThemes`, `CreateCustomThemeTemplate`, `DeleteCustomTheme`; results in
+  `Snapshot.custom_themes` and `Snapshot.theme_notice` (seq/ok/message shown once as a
+  toast); unknown/deleted selected theme resets to Graphite.
 - **Covers** (`src/covers/`): blocking `load_cover(track, cache_dir, size)` on worker
   threads only (local embedded art via `lofty` or folder/stem files; YouTube thumbnail
-  `i.ytimg.com/vi/<id>/mqdefault.jpg`), 96×96 RGBA, disk cache `config/covers/`, bounded
+  `i.ytimg.com/vi/<id>/mqdefault.jpg`), 96×96 RGBA, disk cache `config/covers/` named
+  `{hash16}-{size}.rgba` with a source-only hash prefix shared by all sizes (read from
+  cache before extracting/fetching; persists across restarts; corrupt regenerates), bounded
   in-memory caches (~64 entries in core and UI). Core loads lazily on
   `Command::RequestCover(track_id)` and publishes `Snapshot.covers`; the UI never touches
-  image files. Crates: `lofty` (MIT OR Apache-2.0), `image` (MIT OR Apache-2.0).
+  image files. `RemoveTrack` calls `covers::remove_cached_cover` (deletes all sizes of
+  that source) only when no remaining library track shares the prefix. Crates: `lofty`
+  (MIT OR Apache-2.0), `image` (MIT OR Apache-2.0).
 - **App icon & Windows resource** (`src/icon.rs`, `assets/`, `build.rs`): `assets/icon.png`
   (512×512 RGBA master) is embedded with `include_bytes!`; `icon::decode_png` /
   `icon::resize_rgba` feed `icon::tray_pixels()` (32 px colored tray icon) and
@@ -166,36 +203,64 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   discovery (`Scenes`/`CurrentScene`) also drives auto-creation of the scene's one playlist.
 - **UI** (`src/ui/`, Rune + rune-kit): driven solely by `Snapshot`; uses rune-kit's
   `shell::Dock` + `DockLayout` for the rearrangeable panels (Library, Scene Playlist, Scenes),
-  custom titlebar with File (Settings, Help, Keyboard shortcuts, Exit) and Docks (Reset docks,
-  Fullscreen selected pane, Guide) menus, transport bar, status bar, Settings tabs (OBS,
-  Audio, Playback, YouTube, Appearance, About), Help guide, Keyboard shortcuts screen.
+  custom titlebar with a full-width 1 px bottom divider (`Heights::DIVIDER`), File (Settings,
+  Help, Keyboard shortcuts, Exit) and Docks (Reset docks, Fullscreen selected pane, Guide)
+  menus, transport bar, status bar, Settings tabs (OBS, Audio, Playback, YouTube,
+  Appearance, About), Help guide, Keyboard shortcuts screen.
   - **Spacing tokens are mandatory:** all spacing/padding/gaps/radii/control heights come
     from `Space` / `Radius` / `Heights` in `src/ui/theme.rs` (`Space` XXS..XXL =
     2,4,6,8,12,16,24; `Radius` SM..XL = 4,6,8,10; `Heights` TOP_BAR=40, PANEL_HEADER=34,
-    ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78, STATUS=28, COVER_LIST=28,
-    COVER_GRID=104, MIN_PANE=220). No raw geometry numbers for these outside
-    `theme.rs`/tokens. Transport bar: full-width seek row on top; bottom row has now-playing
-    left, prev / play / stop / next exactly centered, mode + volume right.
-  - Panes: click a pane to select it (subtle accent outline); `~` (or Docks → Fullscreen
-    selected pane) toggles maximize/restore of the selected pane; the per-pane maximize
-    button is gone; minimum pane width 220 px (`Heights::MIN_PANE`).
+    ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78, TRANSPORT_BUTTON=38, STATUS=28,
+    COVER_LIST=28, COVER_GRID=104, MIN_PANE=220, DIVIDER=1). No raw geometry numbers for
+    these outside `theme.rs`/tokens. Transport bar: full-width seek row on top; bottom row
+    has now-playing left (subtitle omits a playlist name identical to the scene), prev /
+    play / stop / next exactly centered (`Heights::TRANSPORT_BUTTON` = 38 px, larger icons),
+    mode + paused + volume right. Selected Shuffle/Ordered segment uses a high-contrast
+    accent fill with inverse text (`SegmentedLook` + per-segment tint; light palette uses
+    `accent_text`). No paused badge (the play/pause icon conveys state). Error chip shows
+    "Playback error" with full tooltip/aria and opens the Log on click.
+  - Panes: click a pane to select it (subtle accent outline); `~` (default = unshifted
+    backquote, displayed `~`, configurable) or Docks → Fullscreen selected pane toggles
+    maximize/restore of the selected pane; the per-pane maximize button is gone; minimum
+    pane width 220 px (`Heights::MIN_PANE`).
   - Panels: Library and Scene Playlist have **List** (rows + small cover) and **Box**
     (cover-card grid) via `settings.library_view` / `playlist_view` (toggled in Settings →
     Appearance); lazy covers through `Command::RequestCover` + `Snapshot.covers`
-    (placeholder when missing). Playlist rows/cards drag-reorder (↑/↓ buttons remain);
-    drag a library track/card or selection onto Scene Playlist to add it. The Scene
-    Playlist panel edits name, on-enter and items only — Shuffle/Ordered and paused toggles
-    live in the transport bar (paused also shown as a badge); no create/delete/assign/
-    unbind controls anywhere. Scenes panel shows each scene's playlist name + track count
-    ("Empty" when 0).
-  - Shortcuts: `Space` play/pause (window focused), global `Ctrl+Alt+P` play/pause (works
-    while hidden to tray), media Play/Pause/Next/Previous keys, `~` pane fullscreen,
-    `Ctrl+,` Settings, `F1` Help, `Ctrl+Q` quit, `Esc` back/close overlay. File → Keyboard
-    shortcuts opens a screen listing them with a Play/Pause button (separate from F1 Help).
-  - Five built-in palette themes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`; hex
-    source colors in `C:\My files\Open code projects\active\SoundDeck\review\config\themes\*.json`).
-    Call them built-in palettes/themes in user-facing text — no "inspired by SoundDeck"
-    wording; legacy MIT source-attribution comments stay in code.
+    (placeholder when missing). Library has Import files + Import folder (Rune
+    `open_files`/`open_folders`) and the window root accepts dropped files/folders
+    (`on_drop_files`); core scans folders recursively (path-only references, supported
+    extensions no Opus). Playlist rows/cards drag-reorder (↑/↓ buttons remain); drag a
+    library track/card or selection onto Scene Playlist to add it; click selects/highlights
+    a playlist item, blank click or Esc clears. The Scene Playlist panel edits on-enter and
+    items only — the name is read-only and equals the scene (no rename/pencil/inline edit,
+    no duplicate binding row); Shuffle/Ordered and paused toggles live in the transport bar;
+    no create/delete/assign/unbind controls anywhere. Scenes panel shows each scene's track
+    count only (`♪ Empty` / `♪ N tracks`), no duplicate OBS connection indicator (status
+    bar only; offline empty-state remains). Blank click in Library or Esc clears Library
+    selection.
+  - Shortcuts: all non-media bindings configurable in File → Keyboard shortcuts
+    (`ShortcutSettings`; Change/record per action, Esc cancels recording, validation rejects
+    reserved Escape, conflicts, invalid and unmodified-global bindings; Global Enabled
+    switch; Reset to defaults; error banner; Play/Pause button; fixed media keys reference).
+    Defaults: Space play/pause, Ctrl+Alt+P global play/pause, Ctrl+Left/Right prev/next,
+    Ctrl+. stop, `~` backquote pane fullscreen, Ctrl+, Settings, F1 Help, F2 Keyboard
+    shortcuts, Ctrl+Q quit.
+    Runtime global registration via `AppHandle::register_shortcut`/`unregister_shortcut`
+    (headless skips OS hooks; errors in screen + error toast). Media keys
+    Play/Pause/Next/Previous fixed. Changes save via `UpdateSettings`. Esc hierarchy: close
+    overlay/dialog/log → leave screen → on Main clear playlist/library selection.
+  - Toasts (`ToastKind`): top-right below titlebar, responsive up to 560 px, wrap long text,
+    click/close dismiss; Success 3.2 s, Info 4.5 s, Warning 8 s, Error 9.5 s with distinct
+    colors/icons; errors show full text. Demo scenes include `demo-toast-error` /
+    `demo-toast-warning`.
+  - Themes: five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`; hex
+    source colors in `C:\My files\Open code projects\active\SoundDeck\review\config\themes\*.json`)
+    plus custom themes from `Snapshot.custom_themes` resolved in memory by
+    `theme::resolve_palette` (UI does no theme disk I/O). Settings → Appearance lists
+    built-in + custom cards (single display title, no lowercase id subtitle; custom cards
+    have a delete button), Import theme… (JSON dialog), New theme template, Reload. Call
+    them built-in palettes/themes in user-facing text — no "inspired by SoundDeck" wording;
+    legacy MIT source-attribution comments stay in code.
   - About: credits grouped into cards (UI, Audio, Networking/data, External tools) with
     license pills; `THIRD_PARTY_NOTICES.md` stays in sync.
   `ui::run` keeps the window on Rune's **CPU painter** (`app.cpu_first(CpuFirst::Only)`)
@@ -214,11 +279,15 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Fixed budgets (`SPEC.md` §1.1): hidden idle ≤ 12 MB, window idle ≤ 20 MB, streaming
   ≤ 30 MB flat. Anything that changes that must be measured and recorded.
 - Settled decisions (`SPEC.md` §10) are not re-litigated: cable now + native OBS plugin
-  later behind the audio sink; one playlist per scene auto-created (no unbound state,
-  empty = silence); on-enter default `fresh` with all 3 options; paused stays paused;
-  scene-switch crossfade default 500 ms (Cut option), OBS scene switches only; mode and
-  paused controls live in the transport bar only; List default with Box cover view and
-  lazy covers; multi-select + library groups; YouTube videos + playlists expanded on add;
+  later behind the audio sink; one playlist per scene auto-created, named after the scene
+  and never renamed (no unbound state, empty = silence); on-enter default `fresh` with all
+  3 options; paused stays paused; scene-switch crossfade default 500 ms (Cut option) with
+  pause/track crossfade switches default on sharing that duration; mode and paused controls
+  live in the transport bar only; List default with Box cover view and lazy covers;
+  multi-select + library groups; import files/folders/drag-drop as path-only references;
+  YouTube videos + playlists expanded on add; configurable shortcuts (unshifted backquote
+  `~` pane fullscreen; F2 Keyboard shortcuts screen; fixed media keys); built-in + custom
+  themes from `config/themes/`;
   yt-dlp auto-installs to `config/tools/yt-dlp.exe` and is never bundled.
 - One decision, one place: `playback` rules in `core/player.rs`, playlist auto-creation
   and normalization in `core/playlists.rs`, storage rules in `storage/`, types in `api.rs`,
@@ -229,8 +298,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   in runtime `config/settings.json` (gitignored). No real credentials in docs, tests, fixtures
   or logs. Before pushing: `git status` clean of `config/`, `.env`, logs; grep the staged diff
   for tokens. Remote: `https://github.com/Mantuoum/ObsMusicManager` (`master`); commit and push
-  completed units, MVP not done until pushed. Never commit `config/tools/yt-dlp.exe` or
-  `config/covers/`.
+  completed units, MVP not done until pushed. Never commit `config/tools/yt-dlp.exe`,
+  `config/covers/` or credentials; custom themes live under the gitignored `config/`.
 - Licensing (F-23): when adding a dependency or external tool, list it with its license in
   `THIRD_PARTY_NOTICES.md` and the in-app About credits (Rune, rune-kit, Symphonia,
   windows, tungstenite, ureq, serde, crossbeam-channel, sha1/sha2/base64, `image` and

@@ -101,11 +101,6 @@ ic!(
     r#"<path d="M3.2 4.6h9.6M6.2 4.4V3h3.6v1.4M4.5 4.8l.6 8h5.8l.6-8M6.8 7v3.6M9.2 7v3.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 ic!(
-    PENCIL,
-    "omm-pencil",
-    r#"<path d="M3 13l.6-2.8L10.9 2.9l2.2 2.2-7.3 7.3zM9.6 4.2l2.2 2.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
-);
-ic!(
     UP,
     "omm-up",
     r#"<path d="M8 12.8V3.6M4.4 7.2L8 3.6l3.6 3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#
@@ -194,6 +189,18 @@ pub fn icon_btn_ghost(icon: &'static Icon, label: &str) -> IconButton {
         .control_size(ControlSize::Small)
 }
 
+/// Icon-only, ghost, transport-sized: square `Heights::TRANSPORT_BUTTON` hit area with the
+/// extra-large glyph tier for the transport bar. Callers may override the variant (for example
+/// `Contrast` for play/pause) and help text.
+pub fn transport_icon_btn(icon: &'static Icon, label: &str) -> IconButton {
+    IconButton::new(icon)
+        .label(label)
+        .help(label)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::ExtraLarge)
+        .side(Heights::TRANSPORT_BUTTON)
+}
+
 /// A rounded coloured pill (kind tags, LIVE, counts).
 pub fn pill(label: impl Into<String>, fill: Color, fg: Color, font: TextStyle) -> El {
     let label: String = label.into();
@@ -265,16 +272,6 @@ pub fn live_pill(k: &Kit, p: &Pal) -> El {
     } else {
         pill("LIVE", p.accent, Color::WHITE, k.ty.small_medium)
     }
-}
-
-/// `PAUSED` badge.
-pub fn paused_pill(k: &Kit, p: &Pal) -> El {
-    pill(
-        "PAUSED",
-        p.amber.alpha(0.18),
-        p.amber_text(),
-        k.ty.small_medium,
-    )
 }
 
 /// Returns a fresh `TextEdit` focused at the end (for inline renames).

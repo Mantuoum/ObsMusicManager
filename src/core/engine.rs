@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::api::{
-    AudioView, Command, CoverImage, JobView, Library, LogLine, ObsState, PlayState, PlaybackMode,
-    PlaybackView, Playlist, PlaylistId, SceneTransition, Settings, Snapshot, TrackId, TrackSource,
-    YtdlpInstallState, YtdlpInstallView,
+    is_builtin_theme_id, AudioView, Command, CoverImage, CustomTheme, JobView, Library, LogLine,
+    ObsState, PlayState, PlaybackMode, PlaybackView, Playlist, PlaylistId, SceneTransition,
+    Settings, Snapshot, ThemeNotice, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
 };
 use crate::audio::{self, AudioCommand, AudioEvent, AudioHandle};
 use crate::obs::{self, ObsCommand, ObsConfig, ObsEvent, ObsHandle};
@@ -104,8 +104,12 @@ pub(crate) struct Engine {
     logs: Vec<LogLine>,
     covers: BTreeMap<TrackId, Arc<CoverImage>>,
     ytdlp_install: Option<YtdlpInstallView>,
+    custom_themes: Vec<CustomTheme>,
+    theme_notice: Option<ThemeNotice>,
 
     // ----- runtime state -----
+    /// Monotonic sequence for `theme_notice` (starts at 1).
+    theme_notice_seq: u64,
     /// Tracks with a cover load in flight (worker thread running).
     cover_inflight: HashSet<TrackId>,
     /// Tracks whose cover load found nothing; never retried.
@@ -287,6 +291,9 @@ impl Engine {
             logs: Vec::new(),
             covers: BTreeMap::new(),
             ytdlp_install: None,
+            custom_themes: Vec::new(),
+            theme_notice: None,
+            theme_notice_seq: 1,
             cover_inflight: HashSet::new(),
             cover_missing: HashSet::new(),
             cover_order: VecDeque::new(),
@@ -312,6 +319,12 @@ impl Engine {
             obs_cmd,
             snap_slot,
         };
+        // Custom themes: load every valid `themes/*.json` (bad files are logged and
+        // skipped), then make sure the selected theme still exists (built-in or
+        // custom), falling back to Graphite before the first save/publish.
+        let _ = engine.load_themes_into_state();
+        let theme_count = engine.custom_themes.len();
+        engine.log("info", format!("Custom themes: {theme_count} loaded"));
         let loaded = format!(
             "Loaded {} track(s) and {} playlist(s) from {}",
             engine.library.tracks.len(),
@@ -387,6 +400,8 @@ impl Engine {
             logs: self.logs.clone(),
             covers: self.covers.clone(),
             ytdlp_install: self.ytdlp_install.clone(),
+            custom_themes: self.custom_themes.clone(),
+            theme_notice: self.theme_notice.clone(),
         }
     }
 
@@ -528,6 +543,65 @@ impl Engine {
         }
     }
 
+    // ------------------------------------------------------------------ themes
+
+    /// True when `id` is a built-in palette or a currently loaded custom theme
+    /// (case-insensitive).
+    fn is_known_theme(&self, id: &str) -> bool {
+        let id = id.trim();
+        is_builtin_theme_id(id)
+            || self
+                .custom_themes
+                .iter()
+                .any(|t| t.id.eq_ignore_ascii_case(id))
+    }
+
+    /// Reset the selected theme to Graphite when it is neither built-in nor a loaded
+    /// custom theme. Returns the old (missing) id so callers can mention the fallback.
+    fn reconcile_selected_theme(&mut self) -> Option<String> {
+        if self.is_known_theme(&self.settings.theme) {
+            return None;
+        }
+        let old = self.settings.theme.clone();
+        self.settings.theme = "graphite".into();
+        self.dirty.settings = true;
+        self.log("warn", format!("Theme \"{old}\" not found; using Graphite"));
+        Some(old)
+    }
+
+    /// (Re)load `config/themes/*.json`, log one warning per rejected file, reconcile
+    /// the selected theme and return `(warning count, reset missing id)`.
+    fn load_themes_into_state(&mut self) -> (usize, Option<String>) {
+        let (themes, warnings) = storage::load_custom_themes(&self.dir);
+        for warning in &warnings {
+            self.log("warn", warning.clone());
+        }
+        let warning_count = warnings.len();
+        self.custom_themes = themes;
+        let reset = self.reconcile_selected_theme();
+        (warning_count, reset)
+    }
+
+    /// Reload themes from disk and return the warning count.
+    fn refresh_custom_themes(&mut self) -> usize {
+        self.load_themes_into_state().0
+    }
+
+    /// Publish a theme command result/failure as `Snapshot.theme_notice` with a new
+    /// monotonic sequence number, and log it.
+    fn set_theme_notice(&mut self, ok: bool, message: String) {
+        let seq = self.theme_notice_seq;
+        self.theme_notice_seq = self.theme_notice_seq.wrapping_add(1);
+        if ok {
+            self.log("info", message.clone());
+        } else {
+            self.log("warn", message.clone());
+        }
+        self.theme_notice = Some(ThemeNotice { seq, ok, message });
+    }
+
+    // ------------------------------------------------------------------ fades
+
     /// Crossfade length for an OBS scene switch: `Some(ms)` only when the
     /// setting is Crossfade with a non-zero duration; `None` means cut.
     fn scene_crossfade_ms(&self) -> Option<u32> {
@@ -537,6 +611,46 @@ impl Engine {
             }
             _ => None,
         }
+    }
+
+    /// Pause fade length: the shared transition duration when the pause fade toggle
+    /// is on and the duration is non-zero; `None` means instant pause/resume.
+    fn pause_fade_ms(&self) -> Option<u32> {
+        if self.settings.pause_crossfade && self.settings.scene_transition_ms > 0 {
+            Some(self.settings.scene_transition_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Track-change fade length: the shared transition duration when the track fade
+    /// toggle is on and the duration is non-zero; `None` means an immediate switch.
+    fn track_fade_ms(&self) -> Option<u32> {
+        if self.settings.track_crossfade && self.settings.scene_transition_ms > 0 {
+            Some(self.settings.scene_transition_ms)
+        } else {
+            None
+        }
+    }
+
+    /// Pause the live voice: ramp to silence when the pause fade is enabled, else
+    /// freeze it instantly.
+    fn send_pause_voice(&self) {
+        let cmd = match self.pause_fade_ms() {
+            Some(ms) => AudioCommand::FadePause { duration_ms: ms },
+            None => AudioCommand::SetPaused(true),
+        };
+        let _ = self.audio_cmd.send(cmd);
+    }
+
+    /// Resume the live voice: ramp back from silence when the pause fade is enabled,
+    /// else unfreeze instantly.
+    fn send_resume_voice(&self) {
+        let cmd = match self.pause_fade_ms() {
+            Some(ms) => AudioCommand::FadeResume { duration_ms: ms },
+            None => AudioCommand::SetPaused(false),
+        };
+        let _ = self.audio_cmd.send(cmd);
     }
 
     /// Clear the track fields of the playback view (keeps `playlist_id` / `scene`).
@@ -639,10 +753,14 @@ impl Engine {
     }
 
     /// Pick the next track of `pid` and start it; if nothing is playable, stop any
-    /// active voice and go silent.
+    /// active voice and go silent. Natural advances fade the new track in when the
+    /// track fade setting is enabled.
     fn advance_in(&mut self, pid: PlaylistId) {
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false, None),
+            Some(tid) => {
+                let fade = self.track_fade_ms();
+                self.start_track(pid, tid, 0, false, fade);
+            }
             None => {
                 self.stop_voice();
                 self.set_silent(pid);
@@ -666,10 +784,13 @@ impl Engine {
     /// first: paused starts send `SetPaused(true)` before `Play` so the new voice
     /// never sounds for even a moment; normal starts clear it with `SetPaused(false)`.
     ///
-    /// `crossfade_ms` is `Some(ms)` only for an OBS scene switch with the crossfade
-    /// transition enabled: the new voice replaces the old one with a crossfade
-    /// (`Transition`) instead of an immediate `Play`. Every other caller (natural
-    /// track changes, Next/Prev, Seek, device switch, unpause, ...) passes `None`.
+    /// `crossfade_ms` is `Some(ms)` for an OBS scene switch with the crossfade
+    /// transition enabled, or for a playlist track change (natural advance, Next,
+    /// Prev) with the track fade enabled: the new voice replaces the old one with a
+    /// crossfade (`Transition`) instead of an immediate `Play`. A paused start
+    /// ignores it (the voice starts frozen behind the pause gate). Seek, device
+    /// switches, failed-track skips and Next/Prev from a held paused voice pass
+    /// `None`.
     fn start_track(
         &mut self,
         pid: PlaylistId,
@@ -765,8 +886,8 @@ impl Engine {
     // ------------------------------------------------------------------ scene activation
 
     /// Ensure the single playlist that owns `scene` exists (creating an empty one
-    /// named after the scene when needed) and return its id. Blank scene names have
-    /// no playlist.
+    /// named after the scene when needed; `ensure_scene_playlist` ignores any wanted
+    /// name) and return its id. Blank scene names have no playlist.
     fn ensure_scene_playlist(&mut self, scene: &str) -> Option<PlaylistId> {
         let default_on_enter = self.settings.default_on_enter;
         let (id, created) =
@@ -789,8 +910,15 @@ impl Engine {
         if self.live_scene.as_deref() == Some(scene.as_str()) {
             return; // repeated report of the same program scene: ignore
         }
+        // A voice held paused must never be woken by the scene crossfade: use an
+        // immediate Play/Stop instead of Transition/FadeOut in that case.
+        let old_paused = self.current.is_some() && self.playback.state == PlayState::Paused;
         let bound = self.ensure_scene_playlist(&scene);
-        let crossfade = self.scene_crossfade_ms();
+        let crossfade = if old_paused {
+            None
+        } else {
+            self.scene_crossfade_ms()
+        };
 
         // 1. Remember where the old playlist was.
         self.save_current_to_runtime();
@@ -885,9 +1013,13 @@ impl Engine {
             // ----- Playlists -----
             Command::CreatePlaylist { name, scene } => self.cmd_create_playlist(name, scene),
             Command::DeletePlaylist(id) => self.cmd_delete_playlist(id),
-            Command::RenamePlaylist { id, name } => {
-                if pl_logic::rename_playlist(&mut self.playlists, id, &name) {
-                    self.dirty.playlists = true;
+            Command::RenamePlaylist { id, .. } => {
+                // Retired: playlist names always follow their OBS scene.
+                if self.playlist_index(id).is_some() {
+                    self.log(
+                        "info",
+                        "Ignored RenamePlaylist (playlist names follow their OBS scene)",
+                    );
                 }
             }
             Command::SetPlaylistScene { id, scene } => self.cmd_set_playlist_scene(id, scene),
@@ -945,6 +1077,12 @@ impl Engine {
             // ----- Extras -----
             Command::InstallYtdlp => self.cmd_install_ytdlp(),
             Command::RequestCover(id) => self.cmd_request_cover(id),
+
+            // ----- Themes -----
+            Command::ImportCustomTheme { path } => self.cmd_import_custom_theme(path),
+            Command::ReloadCustomThemes => self.cmd_reload_custom_themes(),
+            Command::CreateCustomThemeTemplate => self.cmd_create_custom_theme_template(),
+            Command::DeleteCustomTheme { id } => self.cmd_delete_custom_theme(id),
         }
     }
 
@@ -1026,6 +1164,71 @@ impl Engine {
         }
     }
 
+    // ----- Theme commands -----
+
+    fn cmd_import_custom_theme(&mut self, path: PathBuf) {
+        match storage::import_custom_theme(&self.dir, &path) {
+            Ok(theme) => {
+                self.refresh_custom_themes();
+                let display = theme.palette.display_name(&theme.id);
+                let message = format!("Theme \"{display}\" imported ({})", theme.id);
+                self.set_theme_notice(true, message);
+            }
+            Err(e) => self.set_theme_notice(false, format!("Could not import theme: {e}")),
+        }
+    }
+
+    fn cmd_reload_custom_themes(&mut self) {
+        let (warnings, reset) = self.load_themes_into_state();
+        let count = self.custom_themes.len();
+        let mut message = format!("Reloaded {count} custom theme(s)");
+        if warnings > 0 {
+            message.push_str(&format!(" with {warnings} warning(s); see the log"));
+        }
+        if let Some(old) = reset {
+            message.push_str(&format!(
+                "; selected theme \"{old}\" not found, reset to Graphite"
+            ));
+        }
+        self.set_theme_notice(true, message);
+    }
+
+    fn cmd_create_custom_theme_template(&mut self) {
+        match storage::create_custom_theme_template(&self.dir) {
+            Ok(path) => {
+                self.refresh_custom_themes();
+                let message = format!(
+                    "Created {} — edit the JSON, then press Reload",
+                    path.display()
+                );
+                self.set_theme_notice(true, message);
+            }
+            Err(e) => self.set_theme_notice(false, format!("Could not create theme template: {e}")),
+        }
+    }
+
+    fn cmd_delete_custom_theme(&mut self, id: String) {
+        match storage::delete_custom_theme(&self.dir, &id) {
+            Ok(()) => {
+                let selected = self.settings.theme.trim().eq_ignore_ascii_case(id.trim());
+                let mut message = format!("Deleted custom theme \"{id}\"");
+                if selected {
+                    self.settings.theme = "graphite".into();
+                    self.dirty.settings = true;
+                    message.push_str("; selected theme reset to Graphite");
+                }
+                let (_, reset) = self.load_themes_into_state();
+                if let Some(old) = reset {
+                    message.push_str(&format!(
+                        "; selected theme \"{old}\" not found, reset to Graphite"
+                    ));
+                }
+                self.set_theme_notice(true, message);
+            }
+            Err(e) => self.set_theme_notice(false, format!("Could not delete theme: {e}")),
+        }
+    }
+
     fn build_obs_config(&self) -> ObsConfig {
         let capture_device_id = audio::find_capture_device("cable output")
             .or_else(|| audio::find_capture_device("cable"))
@@ -1058,7 +1261,7 @@ impl Engine {
                 parts.push(format!("{} unsupported file(s)", out.unsupported));
             }
             if out.not_files > 0 {
-                parts.push(format!("{} missing/directory", out.not_files));
+                parts.push(format!("{} missing/unreadable", out.not_files));
             }
             let suffix = if parts.is_empty() {
                 String::new()
@@ -1198,6 +1401,27 @@ impl Engine {
             return;
         };
         self.dirty.library = true;
+        // Delete the removed track's cached cover files unless another library track
+        // shares the same cache prefix (e.g. the same YouTube video in another URL form).
+        let prefix = crate::covers::cache_prefix(&track);
+        let shared = self
+            .library
+            .tracks
+            .iter()
+            .any(|t| crate::covers::cache_prefix(t) == prefix);
+        if !shared {
+            let cache_dir = self.dir.join("covers");
+            let removed = crate::covers::remove_cached_cover(&track, &cache_dir);
+            if removed > 0 {
+                self.log(
+                    "info",
+                    format!(
+                        "Removed {removed} cached cover file(s) for \"{}\"",
+                        track.title
+                    ),
+                );
+            }
+        }
         // Forget cached cover state for the removed track (a re-added file gets a
         // fresh id and therefore a fresh cover request).
         self.covers.remove(&id);
@@ -1280,9 +1504,10 @@ impl Engine {
     // ----- Playlist commands -----
 
     /// Legacy command: playlists are created automatically, one per OBS scene.
-    /// `scene: Some(s)` creates the scene's playlist with `name` only when the
-    /// scene has none yet; `scene: None` and scenes that already have a playlist
-    /// are ignored (never create unbound or duplicate playlists).
+    /// `scene: Some(s)` creates the scene's playlist (named after the scene; the
+    /// requested `name` is ignored) only when the scene has none yet; `scene: None`
+    /// and scenes that already have a playlist are ignored (never create unbound or
+    /// duplicate playlists).
     fn cmd_create_playlist(&mut self, name: String, scene: Option<String>) {
         let Some(scene) = pl_logic::normalize_scene(scene) else {
             self.log(
@@ -1379,7 +1604,7 @@ impl Engine {
                 let has_voice = self.current.as_ref().is_some_and(|c| c.playlist_id == id);
                 if has_voice && self.playback.state == PlayState::Playing {
                     self.refresh_position();
-                    let _ = self.audio_cmd.send(AudioCommand::SetPaused(true));
+                    self.send_pause_voice();
                     self.playback.state = PlayState::Paused;
                 }
             }
@@ -1389,7 +1614,7 @@ impl Engine {
                 let has_voice = self.current.as_ref().is_some_and(|c| c.playlist_id == id);
                 if has_voice {
                     if self.playback.state != PlayState::Playing {
-                        let _ = self.audio_cmd.send(AudioCommand::SetPaused(false));
+                        self.send_resume_voice();
                         self.playback.state = PlayState::Playing;
                         self.playback.last_error = None;
                         self.refresh_position();
@@ -1490,6 +1715,12 @@ impl Engine {
             return;
         };
         self.begin_user_playback();
+        // A held paused voice must not be woken by a fade: replace it immediately.
+        let fade = if self.current.is_some() && self.playback.state == PlayState::Paused {
+            None
+        } else {
+            self.track_fade_ms()
+        };
         // Explicit Next is user play intent: it unpauses the active playlist.
         if self.playlist(pid).is_some_and(|p| p.paused) {
             if let Some(p) = self.playlists.iter_mut().find(|p| p.id == pid) {
@@ -1500,7 +1731,7 @@ impl Engine {
         self.playback.playlist_id = Some(pid);
         self.playback.scene = self.live_scene.clone();
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false, None),
+            Some(tid) => self.start_track(pid, tid, 0, false, fade),
             None => {
                 self.stop_voice();
                 self.set_silent(pid);
@@ -1521,6 +1752,12 @@ impl Engine {
             return;
         };
         self.begin_user_playback();
+        // A held paused voice must not be woken by a fade: replace it immediately.
+        let fade = if self.current.is_some() && self.playback.state == PlayState::Paused {
+            None
+        } else {
+            self.track_fade_ms()
+        };
         if self.playlist(pid).is_some_and(|p| p.paused) {
             if let Some(p) = self.playlists.iter_mut().find(|p| p.id == pid) {
                 p.paused = false;
@@ -1533,22 +1770,22 @@ impl Engine {
         // Past 3 s in the current track: restart it from 0.
         if let Some(cur) = self.current.clone().filter(|c| c.playlist_id == pid) {
             if self.current_position_ms() > player::PREV_RESTART_MS {
-                self.start_track(pid, cur.track_id, 0, false, None);
+                self.start_track(pid, cur.track_id, 0, false, fade);
                 return;
             }
         }
         // Go back: ordered previous index (wrapping) / shuffle history.
         if let Some(tid) = self.pick_prev_in(pid) {
-            self.start_track(pid, tid, 0, false, None);
+            self.start_track(pid, tid, 0, false, fade);
             return;
         }
         // Else restart the current track; with no current track, pick like Next.
         if let Some(cur) = self.current.clone().filter(|c| c.playlist_id == pid) {
-            self.start_track(pid, cur.track_id, 0, false, None);
+            self.start_track(pid, cur.track_id, 0, false, fade);
             return;
         }
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false, None),
+            Some(tid) => self.start_track(pid, tid, 0, false, fade),
             None => {
                 self.set_silent(pid);
                 self.log(
@@ -1590,12 +1827,12 @@ impl Engine {
             self.dirty.playlists = true;
             if going_to_pause {
                 self.refresh_position();
-                let _ = self.audio_cmd.send(AudioCommand::SetPaused(true));
+                self.send_pause_voice();
                 self.playback.state = PlayState::Paused;
                 let title = self.playback.title.clone();
                 self.log("info", format!("Paused \"{title}\""));
             } else {
-                let _ = self.audio_cmd.send(AudioCommand::SetPaused(false));
+                self.send_resume_voice();
                 self.playback.state = PlayState::Playing;
                 self.playback.last_error = None;
                 self.refresh_position();
@@ -1655,6 +1892,13 @@ impl Engine {
 
     fn cmd_update_settings(&mut self, mut new: Settings) {
         new.normalize();
+        // Unknown theme ids (neither built-in nor a loaded custom theme) fall back to
+        // Graphite so settings never stay stuck on a theme that no longer exists.
+        if !self.is_known_theme(&new.theme) {
+            let bad = new.theme.clone();
+            new.theme = "graphite".into();
+            self.log("warn", format!("Theme \"{bad}\" not found; using Graphite"));
+        }
         let old = self.settings.clone();
         let obs_changed = old.obs_host != new.obs_host
             || old.obs_port != new.obs_port
@@ -1885,6 +2129,16 @@ impl Engine {
             self.playback.playlist_id = self.live_playlist_id();
             return;
         }
+        // A natural end during a pause fade (or while held paused) must not advance
+        // or be treated as a failure: the playlist is paused, so stay silent until
+        // it is unpaused (which restarts per the playlist's on_enter rule).
+        if self.playback.state == PlayState::Paused
+            || self.playlist(cur.playlist_id).is_some_and(|p| p.paused)
+        {
+            self.pending_source_error = None;
+            self.set_silent(cur.playlist_id);
+            return;
+        }
         let failure = match self.pending_source_error.take() {
             Some((gen, message)) if gen == cur.generation => Some(message),
             _ => None,
@@ -1922,7 +2176,9 @@ impl Engine {
             );
             return;
         }
-        // Try the next track (missing local files are skipped at pick time).
+        // Try the next track (missing local files are skipped at pick time). Failure
+        // skips start immediately (`None`: no track fade), so a broken source does
+        // not wait behind a fade-in.
         match self.pick_next_in(pid) {
             Some(tid) => self.start_track(pid, tid, 0, false, None),
             None => {
@@ -2109,6 +2365,9 @@ pub(crate) mod test_support {
                 logs: Vec::new(),
                 covers: BTreeMap::new(),
                 ytdlp_install: None,
+                custom_themes: Vec::new(),
+                theme_notice: None,
+                theme_notice_seq: 1,
                 cover_inflight: HashSet::new(),
                 cover_missing: HashSet::new(),
                 cover_order: VecDeque::new(),
@@ -2225,6 +2484,8 @@ mod tests {
                 AudioCommand::Stop => "stop",
                 AudioCommand::SetPaused(true) => "pause",
                 AudioCommand::SetPaused(false) => "resume",
+                AudioCommand::FadePause { .. } => "fade_pause",
+                AudioCommand::FadeResume { .. } => "fade_resume",
                 AudioCommand::SetVolume(_) => "volume",
                 AudioCommand::SetDevice(_) => "device",
                 AudioCommand::FadeOut { .. } => "fade_out",
@@ -2439,8 +2700,8 @@ mod tests {
         );
         assert_eq!(
             audio_kinds(&w),
-            vec!["resume", "play"],
-            "no Stop: Play replaced the voice"
+            vec!["resume", "transition"],
+            "natural advance fades the next track in (no Stop)"
         );
 
         // Back to Scene 1: Resume starts 101 at 20 s (the position saved when we left).
@@ -2625,22 +2886,22 @@ mod tests {
         assert_eq!(e.playback.state, PlayState::Playing);
         let _ = audio_kinds(&w);
 
-        // Pause via TogglePause: voice freezes, playlist.paused persists.
+        // Pause via TogglePause: voice fades to silence (pause fade default on),
+        // playlist.paused persists.
         e.handle_command(Command::TogglePause);
         assert_eq!(e.playback.state, PlayState::Paused);
         assert!(e.playlist(1).unwrap().paused);
         assert!(e.dirty.playlists);
-        assert_eq!(audio_kinds(&w), vec!["pause"]);
+        assert_eq!(audio_kinds(&w), vec!["fade_pause"]);
 
-        // Switching away (to a playing playlist) replaces the paused voice with the
-        // new track's Transition (scene crossfade): no Stop, and the new track starts
-        // unpaused.
+        // Switching away (to a playing playlist) must not wake the held paused voice:
+        // the new track starts with an immediate Play (no Transition), unpaused.
         e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
             scene: "Scene 2".into(),
         }));
         assert_eq!(e.playback.state, PlayState::Playing);
         assert_eq!(e.playback.playlist_id, Some(2));
-        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
 
         // Returning to Scene 1 while paused: silent, bound, playlist_id kept, and the
         // paused voice is faded out (scene crossfade instead of a stop).
@@ -2688,7 +2949,7 @@ mod tests {
         });
         assert_eq!(e.playback.state, PlayState::Paused);
         assert_eq!(e.playback.track_id, track);
-        assert_eq!(audio_kinds(&w), vec!["pause"]);
+        assert_eq!(audio_kinds(&w), vec!["fade_pause"]);
         // Same value again → no-op.
         e.handle_command(Command::SetPlaylistPaused {
             id: 1,
@@ -2705,7 +2966,7 @@ mod tests {
             e.playback.track_id, track,
             "same voice resumed, not restarted"
         );
-        assert_eq!(audio_kinds(&w), vec!["resume"]);
+        assert_eq!(audio_kinds(&w), vec!["fade_resume"]);
     }
 
     #[test]
@@ -2847,7 +3108,7 @@ mod tests {
 
         e.handle_command(Command::Next);
         assert_eq!(e.playback.track_id, Some(102));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
         e.handle_command(Command::Next);
         assert_eq!(e.playback.track_id, Some(103));
         let _ = audio_kinds(&w);
@@ -2868,7 +3129,7 @@ mod tests {
         assert_eq!(e.playback.track_id, Some(102), "same track restarted");
         assert_eq!(e.playback.position_ms, 0);
         assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 0);
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // At exactly 3 s or less it goes back normally.
         set_frames(&mut e, audio::SAMPLE_RATE as u64 * 3);
@@ -3341,8 +3602,8 @@ mod tests {
         assert!(e.playback.last_error.is_none());
         assert_eq!(
             audio_kinds(&w),
-            vec!["resume", "play"],
-            "no Stop needed: voice had ended"
+            vec!["resume", "transition"],
+            "natural advance fades the next track in (no Stop needed)"
         );
 
         // Natural end keeps wrapping.
@@ -3562,7 +3823,7 @@ mod tests {
         assert_eq!(e.audio.message, None);
         e.handle_command(Command::Next);
         assert_eq!(e.playback.state, PlayState::Playing);
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // DeviceError with no active voice: just updates the audio view.
         e.handle_command(Command::Stop);
@@ -3605,8 +3866,8 @@ mod tests {
         assert_eq!(e.stale_ends, 0);
         assert_eq!(
             audio_kinds(&w),
-            vec!["resume", "play"],
-            "no Stop before replacement"
+            vec!["resume", "transition"],
+            "no Stop before replacement (track fade Transition)"
         );
 
         // The very next TrackEnded belongs to the new voice → advances to 103.
@@ -3619,7 +3880,10 @@ mod tests {
         e.handle_command(Command::Next); // 102
         assert_eq!(e.playback.track_id, Some(102));
         assert_eq!(e.stale_ends, 0);
-        assert_eq!(audio_kinds(&w), vec!["resume", "play", "resume", "play"]);
+        assert_eq!(
+            audio_kinds(&w),
+            vec!["resume", "transition", "resume", "transition"]
+        );
         e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
         assert_eq!(
             e.playback.track_id,
@@ -3667,7 +3931,7 @@ mod tests {
             .find(|t| t.title == "New Song")
             .unwrap();
         assert_eq!(added.id, 201);
-        assert!(logs_contain(&e, "Imported 1 track(s) (skipped 1 duplicate(s), 1 unsupported file(s), 1 missing/directory)"));
+        assert!(logs_contain(&e, "Imported 1 track(s) (skipped 1 duplicate(s), 1 unsupported file(s), 1 missing/unreadable)"));
 
         // Importing the same file again: duplicate only, stays not-quite-dirty (already dirty here).
         e.dirty.library = false;
@@ -3713,7 +3977,7 @@ mod tests {
         assert_eq!(e.playback.state, PlayState::Playing);
         assert_eq!(e.playback.track_id, Some(102));
         assert_eq!(e.playback.playlist_id, Some(1));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // Remove a non-playing track that is in playlist 2 as well.
         let _ = audio_kinds(&w);
@@ -3820,8 +4084,9 @@ mod tests {
         assert_eq!(e.playlist(1).unwrap().name, "Existing");
         assert!(audio_kinds(&w).is_empty());
 
-        // Create for a scene without a playlist: that scene's one playlist, with the
-        // given name and the default on_enter.
+        // Create for a scene without a playlist: that scene's one playlist, named
+        // after the trimmed scene (the requested name is ignored) with the default
+        // on_enter.
         e.handle_command(Command::CreatePlaylist {
             name: "Second".into(),
             scene: Some(" S2 ".into()),
@@ -3832,7 +4097,7 @@ mod tests {
             .find(|p| p.scene.as_deref() == Some("S2"))
             .cloned()
             .expect("S2 playlist created");
-        assert_eq!(created.name, "Second");
+        assert_eq!(created.name, "S2");
         assert_eq!(created.mode, PlaybackMode::Shuffle);
         assert_eq!(created.on_enter, OnEnter::Resume);
         assert!(!created.paused);
@@ -3848,9 +4113,9 @@ mod tests {
             scene: Some("S2".into()),
         });
         assert!(!e.dirty.playlists);
-        assert_eq!(e.playlist(created.id).unwrap().name, "Second");
+        assert_eq!(e.playlist(created.id).unwrap().name, "S2");
 
-        // A blank name falls back to "Playlist"; names stay unique case-insensitively.
+        // Every scene playlist is simply named after its scene (no custom names).
         e.handle_command(Command::CreatePlaylist {
             name: "   ".into(),
             scene: Some("S3".into()),
@@ -3861,7 +4126,7 @@ mod tests {
             .find(|p| p.scene.as_deref() == Some("S3"))
             .cloned()
             .unwrap();
-        assert_eq!(blank.name, "Playlist");
+        assert_eq!(blank.name, "S3");
         e.handle_command(Command::CreatePlaylist {
             name: "playlist".into(),
             scene: Some("S4".into()),
@@ -3872,16 +4137,19 @@ mod tests {
             .find(|p| p.scene.as_deref() == Some("S4"))
             .cloned()
             .unwrap();
-        assert_eq!(dup.name, "playlist 2");
+        assert_eq!(dup.name, "S4");
 
-        // Rename keeps working and does not change the scene binding.
+        // Rename is retired: the name stays tied to the scene, no dirty/save.
+        e.dirty.playlists = false;
         e.handle_command(Command::RenamePlaylist {
             id: 1,
             name: "  Renamed ".into(),
         });
-        assert_eq!(e.playlist(1).unwrap().name, "Renamed");
+        assert_eq!(e.playlist(1).unwrap().name, "Existing", "name unchanged");
         assert_eq!(e.playlist(1).unwrap().scene.as_deref(), Some("S1"));
         assert_eq!(e.live_playlist_id(), Some(1));
+        assert!(!e.dirty.playlists, "rename never dirties playlists");
+        assert!(logs_contain(&e, "Ignored RenamePlaylist"));
 
         // Delete is ignored: the live playlist keeps playing.
         let _ = audio_kinds(&w);
@@ -4105,7 +4373,7 @@ mod tests {
         assert_eq!(e.playlist(1).unwrap().items, vec![102, 104, 101]);
         assert_eq!(e.playback.state, PlayState::Playing);
         assert_eq!(e.playback.track_id, Some(104), "next after removed");
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // Remove a non-playing item: playback untouched.
         e.dirty.playlists = false;
@@ -4963,6 +5231,8 @@ mod tests {
         assert_eq!(snap.obs.scenes, vec!["S".to_string(), "Other".to_string()]);
         assert!(snap.covers.is_empty());
         assert_eq!(snap.ytdlp_install, None);
+        assert!(snap.custom_themes.is_empty());
+        assert_eq!(snap.theme_notice, None);
         assert!(!snap.logs.is_empty());
         assert!(snap.logs.len() <= MAX_LOGS);
     }
@@ -5057,16 +5327,17 @@ mod tests {
         let track_id = snap.library.tracks[0].id;
 
         // Create a playlist bound to a scene no real OBS instance uses, add the track.
+        // Playlist names follow their scene, so the requested custom name is ignored.
         handle.send(Command::CreatePlaylist {
             name: "E2E List".into(),
             scene: Some("Scene E2E".into()),
         });
-        let snap = wait_for(&|s| s.playlists.iter().any(|p| p.name == "E2E List"))
+        let snap = wait_for(&|s| s.playlists.iter().any(|p| p.name == "Scene E2E"))
             .expect("playlist appears in a published snapshot");
         let pid = snap
             .playlists
             .iter()
-            .find(|p| p.name == "E2E List")
+            .find(|p| p.name == "Scene E2E")
             .unwrap()
             .id;
 
@@ -5120,7 +5391,7 @@ mod tests {
         );
         let pls = storage::load_playlists(&cfg);
         assert_eq!(pls.len(), 1);
-        assert_eq!(pls[0].name, "E2E List");
+        assert_eq!(pls[0].name, "Scene E2E");
         assert_eq!(pls[0].scene.as_deref(), Some("Scene E2E"));
         assert_eq!(pls[0].items, vec![track_id]);
         assert!(!cfg.join("library.json.tmp").exists());
@@ -5286,13 +5557,14 @@ mod tests {
             other => panic!("expected Transition, got {other:?}"),
         }
 
-        // Next inside the same scene is not a scene switch: plain Play.
+        // Next inside the same scene uses the track fade (not the scene switch), with
+        // the same shared duration.
         e.handle_command(Command::Next);
         assert_eq!(e.playback.track_id, Some(101));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
-        // Natural track end is not a scene switch either.
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+        // Natural track end also uses the track fade.
         e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
-        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+        assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
         // Switch to another playing scene: Transition replaces the old voice.
         e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
@@ -5640,5 +5912,859 @@ mod tests {
             cover: Some(rgba_cover(9)),
         });
         assert!(!e.covers.contains_key(&101));
+    }
+
+    #[test]
+    fn remove_track_removes_cover_disk_cache_unless_shared() {
+        let dir = TestDir::new("covers-remove-disk");
+        let lib = fixture(dir.path(), 2); // 101, 102 local + 200 yt
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        let covers_dir = dir.path().join("covers");
+        std::fs::create_dir_all(&covers_dir).unwrap();
+        let t101 = e.library.track(101).unwrap().clone();
+        let t102 = e.library.track(102).unwrap().clone();
+        let p101 = crate::covers::cache_prefix(&t101);
+        let p102 = crate::covers::cache_prefix(&t102);
+        for size in [32u32, 96, 128] {
+            std::fs::write(covers_dir.join(format!("{p101}-{size}.rgba")), b"cache").unwrap();
+        }
+        std::fs::write(covers_dir.join(format!("{p102}-96.rgba")), b"cache").unwrap();
+
+        // Removing 101 deletes all its cached sizes, leaves 102's cache alone.
+        e.handle_command(Command::RemoveTrack(101));
+        assert!(!covers_dir.join(format!("{p101}-32.rgba")).exists());
+        assert!(!covers_dir.join(format!("{p101}-96.rgba")).exists());
+        assert!(!covers_dir.join(format!("{p101}-128.rgba")).exists());
+        assert!(covers_dir.join(format!("{p102}-96.rgba")).exists());
+        assert!(logs_contain(&e, "Removed 3 cached cover file(s)"));
+
+        // In-memory cleanup still works alongside disk cleanup.
+        e.handle_internal(InternalEvent::CoverLoaded {
+            track_id: 102,
+            cover: Some(rgba_cover(7)),
+        });
+        assert!(e.covers.contains_key(&102));
+        e.handle_command(Command::RemoveTrack(102));
+        assert!(!e.covers.contains_key(&102));
+        assert!(!covers_dir.join(format!("{p102}-96.rgba")).exists());
+
+        // Two library tracks sharing a cache prefix (the same YouTube video in two
+        // URL forms): removing one keeps the cache until the last owner is gone.
+        let shared_lib = Library {
+            tracks: vec![
+                yt_track(1, "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                yt_track(2, "https://youtu.be/dQw4w9WgXcQ"),
+            ],
+            groups: Vec::new(),
+        };
+        let (mut e2, _w2) = Engine::for_test(
+            dir.path().to_path_buf(),
+            shared_lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        let t1 = e2.library.track(1).unwrap().clone();
+        let prefix = crate::covers::cache_prefix(&t1);
+        let shared_file = covers_dir.join(format!("{prefix}-96.rgba"));
+        std::fs::write(&shared_file, b"shared").unwrap();
+        e2.handle_command(Command::RemoveTrack(1));
+        assert!(
+            shared_file.exists(),
+            "other track still shares the cache prefix"
+        );
+        e2.handle_command(Command::RemoveTrack(2));
+        assert!(!shared_file.exists(), "last owner removed the cache");
+    }
+
+    // ------------------------------------------------------------------ directory import
+
+    #[test]
+    fn import_local_files_scans_directories_recursively() {
+        let dir = TestDir::new("import-dir");
+        let lib = fixture(dir.path(), 1); // 101 + yt 200
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        let album = dir.path().join("album");
+        let disc = album.join("disc1");
+        std::fs::create_dir_all(&disc).unwrap();
+        std::fs::write(album.join("root song.mp3"), b"").unwrap();
+        std::fs::write(disc.join("nested.wav"), b"").unwrap();
+        std::fs::write(disc.join("notes.txt"), b"").unwrap();
+
+        e.handle_command(Command::ImportLocalFiles(vec![album]));
+        assert_eq!(
+            e.library.tracks.len(),
+            4,
+            "2 fixture tracks + 2 directory files"
+        );
+        assert!(e.dirty.library);
+        let titles: Vec<String> = e.library.tracks.iter().map(|t| t.title.clone()).collect();
+        assert!(titles.contains(&"root song".to_string()), "{titles:?}");
+        assert!(titles.contains(&"nested".to_string()), "{titles:?}");
+        assert!(logs_contain(
+            &e,
+            "Imported 2 track(s) (skipped 1 unsupported file(s))"
+        ));
+
+        // Importing the directory again adds nothing (all duplicates).
+        e.dirty.library = false;
+        e.handle_command(Command::ImportLocalFiles(vec![dir.path().join("album")]));
+        assert_eq!(e.library.tracks.len(), 4);
+        assert!(!e.dirty.library);
+        assert!(logs_contain(
+            &e,
+            "Imported 0 track(s) (skipped 2 duplicate(s), 1 unsupported file(s))"
+        ));
+    }
+
+    // ------------------------------------------------------------------ pause/resume fades
+
+    #[test]
+    fn pause_and_resume_use_fade_commands_when_enabled_and_cut_when_disabled() {
+        for (tag, settings, pause_kind, resume_kind) in [
+            ("default", Settings::default(), "fade_pause", "fade_resume"),
+            (
+                "toggle-off",
+                Settings {
+                    pause_crossfade: false,
+                    ..Settings::default()
+                },
+                "pause",
+                "resume",
+            ),
+            (
+                "zero-ms",
+                Settings {
+                    pause_crossfade: true,
+                    scene_transition_ms: 0,
+                    ..Settings::default()
+                },
+                "pause",
+                "resume",
+            ),
+        ] {
+            let dir = TestDir::new(&format!("pause-fade-{tag}"));
+            let lib = fixture(dir.path(), 2);
+            let pls = vec![playlist(
+                1,
+                "P",
+                Some("S"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101, 102],
+            )];
+            let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+            obs_scene(&mut e, "S");
+            let _ = audio_kinds(&w);
+
+            // TogglePause
+            e.handle_command(Command::TogglePause);
+            assert_eq!(e.playback.state, PlayState::Paused, "{tag}");
+            assert!(e.playlist(1).unwrap().paused, "{tag}");
+            assert_eq!(audio_kinds(&w), vec![pause_kind], "{tag} toggle pause");
+            e.handle_command(Command::TogglePause);
+            assert_eq!(e.playback.state, PlayState::Playing, "{tag}");
+            assert!(!e.playlist(1).unwrap().paused, "{tag}");
+            assert_eq!(audio_kinds(&w), vec![resume_kind], "{tag} toggle resume");
+
+            // SetPlaylistPaused
+            e.handle_command(Command::SetPlaylistPaused {
+                id: 1,
+                paused: true,
+            });
+            assert_eq!(e.playback.state, PlayState::Paused, "{tag}");
+            assert_eq!(audio_kinds(&w), vec![pause_kind], "{tag} playlist pause");
+            e.handle_command(Command::SetPlaylistPaused {
+                id: 1,
+                paused: false,
+            });
+            assert_eq!(e.playback.state, PlayState::Playing, "{tag}");
+            assert_eq!(audio_kinds(&w), vec![resume_kind], "{tag} playlist resume");
+        }
+
+        // Default pause/resume fades use the shared transition duration (500 ms).
+        let dir = TestDir::new("pause-fade-duration");
+        let lib = fixture(dir.path(), 1);
+        let pls = vec![playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101],
+        )];
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+        obs_scene(&mut e, "S");
+        let _ = audio_kinds(&w);
+        e.handle_command(Command::TogglePause);
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [AudioCommand::FadePause { duration_ms: 500 }]
+            ),
+            "{cmds:?}"
+        );
+        e.handle_command(Command::TogglePause);
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [AudioCommand::FadeResume { duration_ms: 500 }]
+            ),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn paused_playlist_track_ended_during_pause_fade_does_not_advance() {
+        let dir = TestDir::new("paused-track-ended");
+        let lib = fixture(dir.path(), 2);
+        let pls = vec![playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101, 102],
+        )];
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+        obs_scene(&mut e, "S");
+        assert_eq!(e.playback.track_id, Some(101));
+        let _ = audio_kinds(&w);
+        e.handle_command(Command::TogglePause);
+        assert_eq!(e.playback.state, PlayState::Paused);
+        assert_eq!(audio_kinds(&w), vec!["fade_pause"]);
+
+        // A pending source error + TrackEnded during the pause fade: never advance,
+        // never log a failure, clear the pending error and stay silent.
+        let gen = e.current.as_ref().unwrap().generation;
+        e.handle_internal(InternalEvent::Source {
+            generation: gen,
+            event: SourceEvent::Failed {
+                message: "late error".into(),
+            },
+        });
+        e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        assert_eq!(e.playback.track_id, None);
+        assert_eq!(e.playback.playlist_id, Some(1));
+        assert!(e.playlist(1).unwrap().paused, "pause flag persists");
+        assert!(e.pending_source_error.is_none());
+        assert_eq!(e.consecutive_failures, 0);
+        assert!(!logs_contain(&e, "Playback failed"));
+        assert!(audio_kinds(&w).is_empty(), "no next track started");
+
+        // Unpausing the silent live playlist starts per on_enter.
+        e.handle_command(Command::SetPlaylistPaused {
+            id: 1,
+            paused: false,
+        });
+        assert_eq!(e.playback.state, PlayState::Playing);
+        assert!(e.playback.track_id.is_some());
+        assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+    }
+
+    // ------------------------------------------------------------------ track-change fades
+
+    #[test]
+    fn track_fade_applies_to_next_prev_and_natural_advance() {
+        let dir = TestDir::new("track-fade");
+        let lib = fixture(dir.path(), 3);
+        let pls = vec![playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101, 102, 103],
+        )];
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+        obs_scene(&mut e, "S");
+        let _ = audio_kinds(&w);
+
+        // Next: SetPaused(false) then Transition with fade_out/fade_in = 500.
+        e.handle_command(Command::Next);
+        assert_eq!(e.playback.track_id, Some(102));
+        let cmds = w.audio_cmds();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], AudioCommand::SetPaused(false)));
+        assert!(matches!(
+            cmds[1],
+            AudioCommand::Transition {
+                fade_out_ms: 500,
+                fade_in_ms: 500,
+                ..
+            }
+        ));
+
+        // Prev: same.
+        e.handle_command(Command::Prev);
+        assert_eq!(e.playback.track_id, Some(101));
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    AudioCommand::SetPaused(false),
+                    AudioCommand::Transition {
+                        fade_out_ms: 500,
+                        fade_in_ms: 500,
+                        ..
+                    }
+                ]
+            ),
+            "{cmds:?}"
+        );
+
+        // Natural advance: fades the next track in.
+        e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+        assert_eq!(e.playback.track_id, Some(102));
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    AudioCommand::SetPaused(false),
+                    AudioCommand::Transition {
+                        fade_out_ms: 500,
+                        fade_in_ms: 500,
+                        ..
+                    }
+                ]
+            ),
+            "{cmds:?}"
+        );
+
+        // Seek stays immediate (no Transition).
+        e.handle_command(Command::Seek { position_ms: 1000 });
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [AudioCommand::SetPaused(false), AudioCommand::Play { .. }]
+            ),
+            "{cmds:?}"
+        );
+
+        // Next from stopped uses the track fade too (fade-in of the new voice).
+        e.handle_command(Command::Stop);
+        let _ = audio_kinds(&w);
+        e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded)); // stale stop end
+        e.handle_command(Command::Next);
+        assert_eq!(e.playback.state, PlayState::Playing);
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [
+                    AudioCommand::SetPaused(false),
+                    AudioCommand::Transition {
+                        fade_out_ms: 500,
+                        fade_in_ms: 500,
+                        ..
+                    }
+                ]
+            ),
+            "{cmds:?}"
+        );
+
+        // Disabled track fade (toggle off or 0 ms): Next and natural advance use Play.
+        for (tag, settings) in [
+            (
+                "off",
+                Settings {
+                    track_crossfade: false,
+                    ..Settings::default()
+                },
+            ),
+            (
+                "zero",
+                Settings {
+                    track_crossfade: true,
+                    scene_transition_ms: 0,
+                    ..Settings::default()
+                },
+            ),
+        ] {
+            let dir = TestDir::new(&format!("track-fade-{tag}"));
+            let lib = fixture(dir.path(), 2);
+            let pls = vec![playlist(
+                1,
+                "P",
+                Some("S"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101, 102],
+            )];
+            let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+            obs_scene(&mut e, "S");
+            let _ = audio_kinds(&w);
+            e.handle_command(Command::Next);
+            assert_eq!(e.playback.track_id, Some(102));
+            assert_eq!(audio_kinds(&w), vec!["resume", "play"], "{tag} Next");
+            e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded));
+            assert_eq!(
+                audio_kinds(&w),
+                vec!["resume", "play"],
+                "{tag} natural advance"
+            );
+        }
+    }
+
+    #[test]
+    fn next_while_paused_replaces_held_voice_without_transition() {
+        let dir = TestDir::new("next-paused-no-transition");
+        let lib = fixture(dir.path(), 3);
+        let pls = vec![playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101, 102, 103],
+        )];
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+        obs_scene(&mut e, "S");
+        let _ = audio_kinds(&w);
+        e.handle_command(Command::TogglePause);
+        assert_eq!(e.playback.state, PlayState::Paused);
+        assert_eq!(audio_kinds(&w), vec!["fade_pause"]);
+
+        // Next from a held paused voice: immediate replacement, no Transition.
+        e.handle_command(Command::Next);
+        assert_eq!(e.playback.state, PlayState::Playing);
+        assert_eq!(e.playback.track_id, Some(102));
+        assert!(!e.playlist(1).unwrap().paused);
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [AudioCommand::SetPaused(false), AudioCommand::Play { .. }]
+            ),
+            "{cmds:?}"
+        );
+
+        // Prev while paused replaces immediately too.
+        e.handle_command(Command::TogglePause);
+        assert_eq!(e.playback.state, PlayState::Paused);
+        let _ = audio_kinds(&w);
+        e.handle_command(Command::Prev);
+        assert_eq!(e.playback.state, PlayState::Playing);
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [AudioCommand::SetPaused(false), AudioCommand::Play { .. }]
+            ),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn scene_switch_from_paused_voice_does_not_wake_it() {
+        let dir = TestDir::new("scene-from-paused");
+        let lib = fixture(dir.path(), 2);
+        let mut pls = vec![
+            playlist(
+                1,
+                "One",
+                Some("Scene 1"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101],
+            ),
+            playlist(
+                2,
+                "Two",
+                Some("Scene 2"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[102],
+            ),
+            playlist(
+                3,
+                "Silent",
+                Some("Scene 3"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[],
+            ),
+            playlist(
+                4,
+                "Paused",
+                Some("Scene 4"),
+                PlaybackMode::Ordered,
+                OnEnter::Fresh,
+                &[101],
+            ),
+        ];
+        pls[3].paused = true;
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+        obs_scene(&mut e, "Scene 1");
+        assert_eq!(e.playback.track_id, Some(101));
+        let _ = audio_kinds(&w);
+
+        // Pause (held voice).
+        e.handle_command(Command::TogglePause);
+        assert_eq!(e.playback.state, PlayState::Paused);
+        assert_eq!(audio_kinds(&w), vec!["fade_pause"]);
+
+        // Switch to a playing scene: the held paused voice is not woken by a
+        // Transition; the new scene's track starts with an immediate Play.
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 2".into(),
+        }));
+        assert_eq!(e.playback.state, PlayState::Playing);
+        assert_eq!(e.playback.track_id, Some(102));
+        let cmds = w.audio_cmds();
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [AudioCommand::SetPaused(false), AudioCommand::Play { .. }]
+            ),
+            "{cmds:?}"
+        );
+
+        // Pause again, then switch to a paused scene: Stop, not FadeOut/Transition.
+        e.handle_command(Command::TogglePause);
+        assert_eq!(e.playback.state, PlayState::Paused);
+        let _ = audio_kinds(&w);
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 4".into(),
+        }));
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        assert_eq!(e.playback.playlist_id, Some(4));
+        let cmds = w.audio_cmds();
+        assert!(matches!(cmds.as_slice(), [AudioCommand::Stop]), "{cmds:?}");
+
+        // Same with an empty scene (after resuming Scene 1 and pausing it again).
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 1".into(),
+        }));
+        assert!(e.playlist(1).unwrap().paused);
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        e.handle_command(Command::SetPlaylistPaused {
+            id: 1,
+            paused: false,
+        });
+        assert_eq!(e.playback.state, PlayState::Playing);
+        let _ = audio_kinds(&w);
+        e.handle_command(Command::TogglePause);
+        assert_eq!(e.playback.state, PlayState::Paused);
+        let _ = audio_kinds(&w);
+        e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+            scene: "Scene 3".into(),
+        }));
+        assert_eq!(e.playback.state, PlayState::Stopped);
+        let cmds = w.audio_cmds();
+        assert!(matches!(cmds.as_slice(), [AudioCommand::Stop]), "{cmds:?}");
+    }
+
+    // ------------------------------------------------------------------ custom themes
+
+    fn theme_json(name: &str, accent: &str) -> String {
+        format!(
+            r##"{{
+                "name": "{name}",
+                "light": false,
+                "bg": "#101010",
+                "panel": "#202020",
+                "panel_deep": "#303030",
+                "card": "#404040",
+                "card_hover": "#505050",
+                "field": "#606060",
+                "border": "#707070",
+                "border_soft": "#808080",
+                "text": "#e0e0e0",
+                "muted": "#b0b0b0",
+                "faint": "#909090",
+                "accent": "{accent}",
+                "accent_soft": "#123456",
+                "purple": "#aabbcc",
+                "amber": "#ddeeff",
+                "red": "#ff0000"
+            }}"##
+        )
+    }
+
+    #[test]
+    fn theme_initial_load_loads_custom_themes_and_skips_corrupt_files() {
+        let dir = TestDir::new("theme-load");
+        let themes_dir = storage::themes_dir(dir.path());
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::write(
+            themes_dir.join("ocean.json"),
+            theme_json("Ocean", "#0097ff"),
+        )
+        .unwrap();
+        std::fs::write(themes_dir.join("broken.json"), "{ not json").unwrap();
+
+        let lib = fixture(dir.path(), 1);
+        let settings = Settings {
+            theme: "ocean".into(),
+            ..Settings::default()
+        };
+        let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
+        e.dirty.settings = false;
+        let (warnings, reset) = e.load_themes_into_state();
+        assert_eq!(warnings, 1, "corrupt theme file warned once");
+        assert_eq!(reset, None, "selected custom theme exists");
+        assert_eq!(e.settings.theme, "ocean");
+        assert!(!e.dirty.settings);
+        assert_eq!(e.custom_themes.len(), 1);
+        assert_eq!(e.custom_themes[0].id, "ocean");
+        assert_eq!(e.custom_themes[0].palette.name, "Ocean");
+        assert!(logs_contain(&e, "Skipped theme file 'broken.json'"));
+        let snap = e.snapshot();
+        assert_eq!(snap.custom_themes, e.custom_themes);
+        assert_eq!(snap.theme_notice, None);
+
+        // Built-in selections are kept without dirtying settings.
+        e.settings.theme = "mocha".into();
+        let (_, reset) = e.load_themes_into_state();
+        assert_eq!(reset, None);
+        assert_eq!(e.settings.theme, "mocha");
+        assert!(!e.dirty.settings);
+
+        // Custom ids match case-insensitively.
+        e.settings.theme = "Ocean".into();
+        let (_, reset) = e.load_themes_into_state();
+        assert_eq!(reset, None);
+        assert_eq!(e.settings.theme, "Ocean");
+    }
+
+    #[test]
+    fn theme_missing_selected_theme_falls_back_to_graphite() {
+        let dir = TestDir::new("theme-missing");
+        let lib = fixture(dir.path(), 1);
+        let settings = Settings {
+            theme: "ghost".into(),
+            ..Settings::default()
+        };
+        let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
+        e.dirty.settings = false;
+        let (warnings, reset) = e.load_themes_into_state();
+        assert_eq!(warnings, 0);
+        assert_eq!(reset.as_deref(), Some("ghost"));
+        assert_eq!(e.settings.theme, "graphite");
+        assert!(e.dirty.settings, "fallback must persist");
+        assert!(logs_contain(
+            &e,
+            "Theme \"ghost\" not found; using Graphite"
+        ));
+    }
+
+    #[test]
+    fn theme_import_reload_template_delete_commands_publish_notices() {
+        let dir = TestDir::new("theme-cmds");
+        let lib = fixture(dir.path(), 1);
+        let (mut e, _w) = Engine::for_test(
+            dir.path().to_path_buf(),
+            lib,
+            Vec::new(),
+            Settings::default(),
+        );
+        let incoming = dir.path().join("incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+
+        // Invalid JSON import: error notice seq 1, themes untouched.
+        let bad = incoming.join("broken.json");
+        std::fs::write(&bad, "{ nope").unwrap();
+        e.handle_command(Command::ImportCustomTheme { path: bad });
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 1);
+        assert!(!n.ok);
+        assert!(
+            n.message.contains("Could not import theme"),
+            "{}",
+            n.message
+        );
+        assert!(e.custom_themes.is_empty());
+        assert!(!storage::themes_dir(dir.path()).join("broken.json").exists());
+
+        // Built-in id import: error notice seq 2.
+        let builtin = incoming.join("Graphite.json");
+        std::fs::write(&builtin, theme_json("Graphite", "#0097ff")).unwrap();
+        e.handle_command(Command::ImportCustomTheme { path: builtin });
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 2);
+        assert!(!n.ok);
+        assert!(n.message.contains("built-in"), "{}", n.message);
+        assert!(e.custom_themes.is_empty());
+
+        // Valid import: copied under themes/, loaded, ok notice seq 3.
+        let good = incoming.join("Ocean-Blue.json");
+        std::fs::write(&good, theme_json("  Ocean Blue  ", "#0097FF")).unwrap();
+        e.handle_command(Command::ImportCustomTheme { path: good });
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 3);
+        assert!(n.ok);
+        assert!(n.message.contains("Ocean Blue"), "{}", n.message);
+        assert!(n.message.contains("ocean-blue"), "{}", n.message);
+        assert!(storage::themes_dir(dir.path())
+            .join("ocean-blue.json")
+            .is_file());
+        assert_eq!(e.custom_themes.len(), 1);
+        assert_eq!(e.custom_themes[0].id, "ocean-blue");
+        e.publish();
+        let snap = e.snap_slot.lock().unwrap().clone();
+        assert_eq!(snap.custom_themes, e.custom_themes);
+        assert_eq!(snap.theme_notice.as_ref(), Some(&n));
+
+        // Select the custom theme, then delete it: resets selection to Graphite.
+        let mut s = e.settings.clone();
+        s.theme = "ocean-blue".into();
+        e.handle_command(Command::UpdateSettings(Box::new(s)));
+        assert_eq!(e.settings.theme, "ocean-blue");
+        e.handle_command(Command::DeleteCustomTheme {
+            id: "Ocean-Blue".into(),
+        });
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 4);
+        assert!(n.ok);
+        assert!(n.message.contains("Deleted custom theme"), "{}", n.message);
+        assert!(n.message.contains("reset to Graphite"), "{}", n.message);
+        assert_eq!(e.settings.theme, "graphite");
+        assert!(e.dirty.settings);
+        assert!(e.custom_themes.is_empty());
+        assert!(!storage::themes_dir(dir.path())
+            .join("ocean-blue.json")
+            .exists());
+
+        // Deleting the same (missing) theme again is an error notice.
+        e.handle_command(Command::DeleteCustomTheme {
+            id: "ocean-blue".into(),
+        });
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 5);
+        assert!(!n.ok);
+        assert!(
+            n.message.contains("Could not delete theme"),
+            "{}",
+            n.message
+        );
+
+        // Deleting a built-in id is an error notice too.
+        e.handle_command(Command::DeleteCustomTheme {
+            id: "graphite".into(),
+        });
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 6);
+        assert!(!n.ok);
+        assert!(n.message.contains("built-in"), "{}", n.message);
+
+        // Template: creates themes/custom-theme.json, loads it, notice has the path.
+        e.handle_command(Command::CreateCustomThemeTemplate);
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 7);
+        assert!(n.ok);
+        let template_path = storage::themes_dir(dir.path()).join("custom-theme.json");
+        assert!(template_path.is_file());
+        assert!(
+            n.message.contains(&template_path.display().to_string()),
+            "{}",
+            n.message
+        );
+        assert_eq!(e.custom_themes.len(), 1);
+        assert_eq!(e.custom_themes[0].id, "custom-theme");
+
+        // Creating the template again fails (already exists).
+        e.handle_command(Command::CreateCustomThemeTemplate);
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 8);
+        assert!(!n.ok);
+        assert!(
+            n.message.contains("Could not create theme template"),
+            "{}",
+            n.message
+        );
+
+        // Reload picks up a newly added file and skips a corrupt one with a warning.
+        std::fs::write(
+            storage::themes_dir(dir.path()).join("lagoon.json"),
+            theme_json("Lagoon", "#00ffaa"),
+        )
+        .unwrap();
+        std::fs::write(storage::themes_dir(dir.path()).join("bad.json"), "{oops").unwrap();
+        e.handle_command(Command::ReloadCustomThemes);
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 9);
+        assert!(n.ok);
+        assert!(
+            n.message.contains("Reloaded 2 custom theme(s)"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("1 warning"), "{}", n.message);
+        let ids: Vec<&str> = e.custom_themes.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["custom-theme", "lagoon"]);
+        assert!(logs_contain(&e, "Skipped theme file 'bad.json'"));
+    }
+
+    #[test]
+    fn theme_reload_missing_selection_and_update_settings_validation() {
+        let dir = TestDir::new("theme-reload-reset");
+        let lib = fixture(dir.path(), 1);
+        let themes_dir = storage::themes_dir(dir.path());
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::write(
+            themes_dir.join("ocean.json"),
+            theme_json("Ocean", "#0097ff"),
+        )
+        .unwrap();
+        let settings = Settings {
+            theme: "goner".into(),
+            ..Settings::default()
+        };
+        let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
+        e.dirty.settings = false;
+
+        e.handle_command(Command::ReloadCustomThemes);
+        let n = e.theme_notice.clone().unwrap();
+        assert_eq!(n.seq, 1);
+        assert!(n.ok);
+        assert!(
+            n.message.contains("Reloaded 1 custom theme(s)"),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains("goner"), "{}", n.message);
+        assert!(n.message.contains("reset to Graphite"), "{}", n.message);
+        assert_eq!(e.settings.theme, "graphite");
+        assert!(e.dirty.settings);
+        assert!(logs_contain(
+            &e,
+            "Theme \"goner\" not found; using Graphite"
+        ));
+
+        // UpdateSettings: unknown themes fall back to Graphite; custom/built-in kept.
+        let mut s = e.settings.clone();
+        s.theme = "does-not-exist".into();
+        e.handle_command(Command::UpdateSettings(Box::new(s)));
+        assert_eq!(e.settings.theme, "graphite");
+        assert!(logs_contain(
+            &e,
+            "Theme \"does-not-exist\" not found; using Graphite"
+        ));
+
+        let mut s = e.settings.clone();
+        s.theme = "ocean".into();
+        e.handle_command(Command::UpdateSettings(Box::new(s)));
+        assert_eq!(e.settings.theme, "ocean");
+
+        let mut s = e.settings.clone();
+        s.theme = "mocha".into();
+        e.handle_command(Command::UpdateSettings(Box::new(s)));
+        assert_eq!(e.settings.theme, "mocha");
     }
 }

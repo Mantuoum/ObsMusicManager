@@ -11,7 +11,7 @@ build = "build.rs"
 winres = "0.1"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "adaf72c0c38e92a4091b012e5a41cd6fbfb092d8" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "adaf72c0c38e92a4091b012e5a41cd6fbfb092d8", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "adaf72c0c38e92a4091b012e5a41cd6fbfb092d8", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

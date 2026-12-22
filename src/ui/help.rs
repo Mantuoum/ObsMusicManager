@@ -2,12 +2,15 @@
 //! Keyboard shortcuts screen (File → Keyboard shortcuts).
 
 use rune::{col, el, icon, row, text, Align, El, ScrollSpec, TextStyle};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
 
 use super::theme::{Pal, Radius, Space};
 use super::widgets::{self, *};
-use super::{active_playlist_id, sync_drafts, AppState, Screen, SettingsTab};
-use crate::api::{Command, PlayState};
+use super::{
+    active_playlist_id, display_binding, shortcut_display, sync_drafts, AppState, Screen,
+    SettingsTab,
+};
+use crate::api::{Command, PlayState, ShortcutAction};
 use rune_kit::ScrollBar as _;
 
 fn heading_style(k: &Kit) -> TextStyle {
@@ -109,6 +112,8 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
                 .icon(&widgets::KEYBOARD)
                 .on_press(|s: &mut AppState| {
                     s.screen = Screen::Shortcuts;
+                    s.recording_shortcut = None;
+                    s.shortcut_error = None;
                     sync_drafts(s);
                 })
                 .build(k)
@@ -162,10 +167,9 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         "3",
         "Add music",
         vec![
-            bullet(k, pv, "Import files", "In the Library panel press Import (or drop files onto the window). Local files are decoded as they play; they are never copied, moved or preloaded into memory. Supported: MP3, AAC/M4A, FLAC, WAV, OGG, AIFF, plus MKV/MP4 audio."),
+            bullet(k, pv, "Import files or folders", "In the Library panel press Import or Import folder, or drag files/folders onto the window. Folders scan recursively; only the path reference is stored in config/library.json and audio streams from that location \u{2014} files are never copied or moved. Supported: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF, MP4/MKV audio (no Opus). Duplicates skipped."),
             bullet(k, pv, "Add URL (YouTube)", "Paste a video URL into Add URL for one track, or a playlist URL to expand it into one track per video (up to 300, duplicates skipped). Long resolves run as background jobs shown in the status bar."),
             bullet(k, pv, "yt-dlp auto-installs", "YouTube tracks are resolved with the external yt-dlp tool. Settings \u{2192} YouTube can install the official Windows release to config/tools/yt-dlp.exe automatically, or use yt-dlp on your PATH, beside the app, or at the path you set. Audio is streamed directly, never downloaded in full."),
-            bullet(k, pv, "Duplicates are skipped", "The library ignores a file path or YouTube URL that is already present, so you can safely re-import a folder."),
             bullet(k, pv, "Cover art", "Covers load lazily in the background: embedded art or folder/stem images for local files, and YouTube thumbnails for links. A neutral music placeholder shows until a cover is ready."),
         ],
     );
@@ -176,12 +180,13 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         "4",
         "Playlists & scenes",
         vec![
-            bullet(k, pv, "One playlist per scene", "Every OBS scene gets its own playlist automatically \u{2014} just add tracks to it. There is nothing to create, assign or delete. A scene whose playlist is empty stays silent."),
-            bullet(k, pv, "Edit the playlist", "The Scene Playlist panel shows the playlist of the selected scene. Rename it with the pencil and choose what happens when the scene becomes active: Fresh track, Resume where it left off, or Restart playlist. Shuffle / Ordered and Paused live in the transport bar."),
+            bullet(k, pv, "One playlist per scene", "Every OBS scene gets its own playlist automatically \u{2014} just add tracks to it. There is nothing to create, assign or delete. The playlist is always named after its OBS scene. A scene whose playlist is empty stays silent."),
+            bullet(k, pv, "Edit the playlist", "The Scene Playlist panel shows the playlist of the selected scene. Choose what happens when the scene becomes active: Fresh track, Resume where it left off, or Restart playlist. Shuffle / Ordered and Paused live in the transport bar; the Pause/Play icon in the transport shows the paused state."),
             bullet(k, pv, "Add, reorder, remove", "Drag library tracks (or the current multi-selection) onto the Scene Playlist panel to add them, and drag playlist items to reorder them (the \u{2191}/\u{2193} buttons still work). Remove items with \u{00d7}. The same track can live in any number of playlists."),
+            bullet(k, pv, "Select & clear", "Click an item in Scene Playlist to select/highlight it; click empty space in the panel or press Esc to clear the selection. Clicking empty space in Library or pressing Esc clears the library selection too."),
             bullet(k, pv, "Shuffle & Ordered", "Shuffle uses a bag: every item plays once per cycle, and across a cycle boundary the track just played never comes next (unless it is the only item). Ordered plays the list top to bottom and wraps around."),
             bullet(k, pv, "Pause persists", "A paused playlist stays silent whenever its scene returns, until you unpause it from the transport bar. Switching modes keeps the current track playing."),
-            bullet(k, pv, "Scene transitions", "Settings \u{2192} Playback picks Cut or Crossfade and the crossfade length (default 500 ms) used when OBS switches scenes. Transitions never apply to a natural track end, Next/Previous, seeking or device changes."),
+            bullet(k, pv, "Scene transitions & crossfades", "Settings \u{2192} Playback picks Cut or Crossfade for scene switches and one shared crossfade duration (default 500 ms; 0 ms disables fades). Toggles enable crossfades for Play/Pause (fade out on pause, fade back in on resume) and track changes (Next/Previous fade out the old track then fade the new one in; a natural advance fades in the new track since the old has already ended)."),
         ],
     );
 
@@ -189,13 +194,14 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         k,
         pv,
         "5",
-        "Library, groups, covers & views",
+        "Library, groups, covers, views & themes",
         vec![
-            bullet(k, pv, "Multi-select", "Click a track to select only it. Ctrl+click (Cmd+click) toggles single tracks, Shift+click extends the selection from the last anchor. The footer shows how many tracks are selected."),
+            bullet(k, pv, "Multi-select", "Click a track to select only it. Ctrl+click (Cmd+click) toggles single tracks, Shift+click extends the selection from the last anchor. The footer shows how many tracks are selected. Click empty space in the Library or press Esc to clear the selection."),
             bullet(k, pv, "Discord-style groups", "With tracks selected, press New group and type a name. Group headers collapse/expand with the chevron; the \u{22ef} menu renames or deletes a group (its tracks stay in the library as Ungrouped)."),
             bullet(k, pv, "Groups are library-only", "Groups are folders for browsing the library \u{2014} they never add tracks to playlists and playlists ignore them. Use the Show dropdown to filter to one group, All music, or Ungrouped."),
             bullet(k, pv, "List and Box views", "Settings \u{2192} Appearance switches the Library and Scene Playlist between List (rows with a small cover) and Box (a cover-card grid). Covers are requested lazily as items become visible."),
             bullet(k, pv, "Remove tracks", "Delete removes the selected tracks from the library and from every playlist. Audio files on disk are never touched."),
+            bullet(k, pv, "Themes (built-in + custom)", "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes in Settings \u{2192} Appearance. Import a theme JSON file, create a template, reload, or delete a custom theme. Custom themes live in config/themes/*.json using the same palette tokens; the chosen theme is saved in settings.json."),
         ],
     );
 
@@ -205,11 +211,11 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         "6",
         "Panes, docks & shortcuts",
         vec![
-            bullet(k, pv, "Select and maximize a pane", "Click a pane to select it \u{2014} its header shows an accent highlight. Press ~ (or Docks \u{2192} Fullscreen selected pane) to maximize it and ~ again to restore the split."),
+            bullet(k, pv, "Select and maximize a pane", "Click a pane to select it \u{2014} its header shows an accent highlight. Press the fullscreen shortcut (default ~, the unshifted backquote key) or Docks \u{2192} Fullscreen selected pane to maximize it and press it again to restore the split."),
             bullet(k, pv, "Rearrange docks", "Drag a pane header (the grip and title area) onto another pane\u{2019}s edge to split beside it, or onto its middle to swap. The accent preview shows where it will land. Panes never shrink below 220 px."),
             bullet(k, pv, "Resize & persistence", "Drag the dividers to resize; double-click a divider to reset it to 50/50. The layout is saved to config/dock_layout.json and restored on launch. Docks \u{2192} Reset docks rebuilds the default layout of the active workspace preset (OMM_UI_LAYOUT=v1..v4, default v2: Scenes | Scene Playlist | Library)."),
-            bullet(k, pv, "Menus & shortcuts", "File \u{2192} Settings, Help, Keyboard shortcuts, Exit. Docks \u{2192} Reset docks, Fullscreen selected pane, Guide. File \u{2192} Keyboard shortcuts lists every key, including Space, Ctrl+Alt+P (global Play/Pause), the media keys, Ctrl+, and F1."),
-            bullet(k, pv, "Background & tray", "Closing the window hides it to the system tray when \u{201c}Minimize to tray when closing\u{201d} is on in Settings \u{2192} Appearance: playback keeps running, Ctrl+Alt+P and the media keys still play/pause and skip while hidden, and the tray menu brings the window back, pauses/resumes or exits. File \u{2192} Exit and Ctrl+Q always quit completely."),
+            bullet(k, pv, "Menus & shortcuts", "File \u{2192} Settings, Help, Keyboard shortcuts (default F2), Exit. Docks \u{2192} Reset docks, Fullscreen selected pane, Guide. File \u{2192} Keyboard shortcuts lets you click Change and record a new shortcut for any action, toggle the global shortcut, or reset defaults. Media keys are fixed (Media Play/Pause, Next, Previous). The pane fullscreen default is the backquote/`~` key (unshifted)."),
+            bullet(k, pv, "Background & tray", "Closing the window hides it to the system tray when \u{201c}Minimize to tray when closing\u{201d} is on in Settings \u{2192} Appearance: playback keeps running, the configurable global Play/Pause shortcut (default Ctrl+Alt+P) and the media keys still play/pause and skip while hidden, and the tray menu brings the window back, pauses/resumes or exits. File \u{2192} Exit and the Quit shortcut (default Ctrl+Q) always quit completely."),
             bullet(k, pv, "Status bar & log", "The bottom bar shows OBS, scene, audio device, active jobs and the last log line. Press Log for the last 200 lines, or Settings to jump to configuration."),
         ],
     );
@@ -277,7 +283,155 @@ fn shortcut_card(k: &Kit, p: &Pal, title: &str, rows: &[(&str, &str)]) -> El {
         .child(body)
 }
 
-/// Keyboard shortcuts screen: a prominent Play/Pause button plus shortcut tables.
+fn action_slug(action: ShortcutAction) -> &'static str {
+    match action {
+        ShortcutAction::PlayPause => "play-pause",
+        ShortcutAction::GlobalPlayPause => "global-play-pause",
+        ShortcutAction::Prev => "prev",
+        ShortcutAction::Next => "next",
+        ShortcutAction::Stop => "stop",
+        ShortcutAction::Fullscreen => "fullscreen",
+        ShortcutAction::Settings => "settings",
+        ShortcutAction::Help => "help",
+        ShortcutAction::Shortcuts => "shortcuts",
+        ShortcutAction::Quit => "quit",
+    }
+}
+
+fn action_description(action: ShortcutAction) -> &'static str {
+    match action {
+        ShortcutAction::PlayPause => "Toggle playback while the main screen is focused",
+        ShortcutAction::GlobalPlayPause => {
+            "Toggle playback even while the window is hidden to the tray"
+        }
+        ShortcutAction::Prev => "Play the previous track in the current playlist",
+        ShortcutAction::Next => "Play the next track in the current playlist",
+        ShortcutAction::Stop => "Stop playback and clear the now-playing track",
+        ShortcutAction::Fullscreen => "Maximize or restore the selected pane",
+        ShortcutAction::Settings => "Open the Settings screen from anywhere",
+        ShortcutAction::Help => "Open the Help & Guide screen",
+        ShortcutAction::Shortcuts => "Open this Keyboard shortcuts screen",
+        ShortcutAction::Quit => "Quit completely, even when the window hides to the tray",
+    }
+}
+
+/// One editable action row on the Keyboard shortcuts screen: label/description on the left,
+/// current keycap (or recording prompt), optional global enable switch and Change button.
+fn shortcut_action_row(s: &AppState, action: ShortcutAction, k: &Kit, p: &Pal) -> El {
+    let sc = &s.snap().settings.shortcuts;
+    let slug = action_slug(action);
+    let recording = s.recording_shortcut == Some(action);
+    let enabled = sc.is_enabled(action);
+    let raw = sc.binding(action);
+    let display = display_binding(raw);
+    let is_global = action == ShortcutAction::GlobalPlayPause;
+
+    let mut title_row = row()
+        .gap(Space::SM)
+        .center_y()
+        .child(text(action.label()).font(k.ty.ui_medium).color(p.text));
+    if is_global {
+        title_row = title_row.child(pill(
+            "Global",
+            p.purple.alpha(0.16),
+            p.purple_text(),
+            k.ty.small,
+        ));
+    }
+    if !enabled {
+        title_row = title_row.child(pill("Disabled", p.card, p.muted, k.ty.small));
+    }
+    let left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(Space::XXS)
+        .child(title_row)
+        .child(
+            text(action_description(action))
+                .font(k.ty.small)
+                .color(p.muted)
+                .wrap(),
+        );
+
+    let shortcut_el = if recording {
+        text("Press a key combination\u{2026} (Esc cancels)")
+            .key(format!("shortcut-recording-{slug}"))
+            .font(k.ty.small)
+            .color(p.accent_text())
+            .nowrap()
+    } else {
+        let label = if display.is_empty() {
+            "Not set".to_string()
+        } else {
+            display.clone()
+        };
+        keycap(&label, k, p)
+    };
+
+    let mut right = row()
+        .gap(Space::SM)
+        .center_y()
+        .shrink_by(0.0)
+        .child(shortcut_el);
+    if is_global {
+        let on = sc.global_play_pause_enabled;
+        right = right
+            .child(text("Enabled").font(k.ty.small).color(p.muted).nowrap())
+            .child(
+                Switch::new(on)
+                    .label("Enabled")
+                    .hide_label()
+                    .on_toggle(move |s: &mut AppState| {
+                        let next = !on;
+                        s.update_settings(move |st| st.shortcuts.global_play_pause_enabled = next);
+                    })
+                    .build(k)
+                    .key("shortcut-global-enabled"),
+            );
+    }
+    let change_btn = Button::new(if recording {
+        "Recording\u{2026}"
+    } else {
+        "Change"
+    })
+    .variant(if recording {
+        ButtonVariant::Submit
+    } else {
+        ButtonVariant::Outline
+    })
+    .control_size(ControlSize::Small)
+    .icon(&widgets::KEYBOARD)
+    .on_press(move |s: &mut AppState| {
+        if s.recording_shortcut == Some(action) {
+            s.recording_shortcut = None;
+        } else {
+            s.recording_shortcut = Some(action);
+        }
+        s.shortcut_error = None;
+    })
+    .build(k)
+    .key(format!("shortcut-change-{slug}"));
+    right = right.child(change_btn);
+
+    row()
+        .key(format!("shortcut-row-{slug}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::MD)
+        .center_y()
+        .padding(Space::MD)
+        .radius(Radius::LG)
+        .fill(if recording { p.selected_fill() } else { p.card })
+        .border(
+            if recording { 1.5 } else { 1.0 },
+            if recording { p.accent } else { p.border_soft },
+        )
+        .child(left)
+        .child(right)
+}
+
+/// Keyboard shortcuts screen: a prominent Play/Pause button, editable per-action bindings
+/// (with recording + error banner) and a fixed reference card.
 pub fn shortcuts_view(s: &AppState, k: &Kit, p: &Pal) -> El {
     let snap = s.snap();
     let pb = &snap.playback;
@@ -318,11 +472,60 @@ pub fn shortcuts_view(s: &AppState, k: &Kit, p: &Pal) -> El {
                 .icon(&widgets::MUSIC)
                 .on_press(|s: &mut AppState| {
                     s.screen = Screen::Help;
+                    s.recording_shortcut = None;
+                    s.shortcut_error = None;
                     sync_drafts(s);
                 })
                 .build(k)
                 .key("shortcuts-open-help"),
         );
+
+    let sc = &snap.settings.shortcuts;
+    let global_enabled = sc.global_play_pause_enabled;
+    let global_display = shortcut_display(s, ShortcutAction::GlobalPlayPause);
+    let playback_hint = if !global_enabled {
+        "Global Play / Pause is disabled. Turn it on in the Global Play / Pause row below to play or pause while the window is hidden to the tray."
+    } else if global_display.is_empty() {
+        "No global Play / Pause shortcut is set. Click Change in the Global Play / Pause row below to record one."
+    } else {
+        "Works even when the window is minimized to the tray using the global shortcut below, the tray menu\u{2019}s Play / Pause item, or the media Play / Pause key."
+    };
+    let global_row = if global_enabled && !global_display.is_empty() {
+        row()
+            .key("shortcuts-global-summary")
+            .gap(Space::XS)
+            .center_y()
+            .child(keycap(&global_display, k, p))
+            .child(
+                text("Global \u{2014} works while the window is hidden to the tray")
+                    .font(k.ty.small)
+                    .color(p.faint),
+            )
+    } else {
+        row()
+            .key("shortcuts-global-summary")
+            .gap(Space::XS)
+            .center_y()
+            .child(pill(
+                if global_enabled {
+                    "Not set"
+                } else {
+                    "Disabled"
+                },
+                p.card,
+                p.muted,
+                k.ty.small,
+            ))
+            .child(
+                text(if global_enabled {
+                    "No global shortcut is bound"
+                } else {
+                    "Global shortcut is turned off"
+                })
+                .font(k.ty.small)
+                .color(p.faint),
+            )
+    };
 
     let playback_card = col()
         .key("shortcuts-playback-card")
@@ -369,87 +572,138 @@ pub fn shortcuts_view(s: &AppState, k: &Kit, p: &Pal) -> El {
                         ),
                 ),
         )
-        .child(
-            text("Works even when the window is minimized to the tray using the global shortcut Ctrl+Alt+P, the tray menu\u{2019}s Play / Pause item, or the media Play / Pause key.")
-                .font(k.ty.ui)
-                .color(p.muted)
-                .wrap(),
-        )
+        .child(text(playback_hint).font(k.ty.ui).color(p.muted).wrap())
+        .child(global_row);
+
+    let mut rows = col()
+        .key("shortcut-rows")
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::SM);
+    for action in ShortcutAction::ALL {
+        rows = rows.child(shortcut_action_row(s, action, k, p));
+    }
+
+    let reset_btn = Button::new("Reset to defaults")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .icon(&widgets::REFRESH)
+        .help("Restore every shortcut to its default binding")
+        .on_press(|s: &mut AppState| {
+            s.update_settings(|st| st.shortcuts.reset_defaults());
+            s.recording_shortcut = None;
+            s.shortcut_error = None;
+        })
+        .build(k)
+        .key("shortcuts-reset-defaults");
+
+    let actions_card = col()
+        .key("shortcuts-actions-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::MD)
+        .padding(Space::XL)
+        .radius(Radius::XL)
+        .fill(p.panel)
+        .border(1.0, p.border_soft)
         .child(
             row()
-                .gap(Space::XS)
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::MD)
                 .center_y()
-                .child(keycap("Ctrl+Alt+P", k, p))
                 .child(
-                    text("Global \u{2014} works while the window is hidden to the tray")
-                        .font(k.ty.small)
-                        .color(p.faint),
-                ),
-        );
+                    text("Configurable shortcuts")
+                        .font(k.ty.ui_medium)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(reset_btn),
+        )
+        .child(
+            text(
+                "Changes save immediately. Click Change, then press a key combination; Esc cancels recording. Media keys are fixed (Media Play/Pause, Next, Previous). Esc closes dialogs or clears selection.",
+            )
+            .font(k.ty.small)
+            .color(p.muted)
+            .wrap(),
+        )
+        .child(rows);
 
-    let playback = shortcut_card(
+    let fixed = shortcut_card(
         k,
         p,
-        "Playback",
+        "Fixed keys & gestures",
         &[
-            (
-                "Ctrl+Alt+P",
-                "Play / Pause (global \u{2014} works while hidden to tray)",
-            ),
-            ("Space", "Play / Pause (window focused)"),
             ("Media Play/Pause", "Play / Pause (hardware media key)"),
             ("Media Next", "Next track"),
             ("Media Previous", "Previous track"),
-        ],
-    );
-
-    let panes = shortcut_card(
-        k,
-        p,
-        "Panes & layout",
-        &[
+            (
+                "Esc",
+                "Cancel recording, close a menu or dialog, clear selection or go back",
+            ),
             (
                 "Click a pane",
                 "Select it (accent outline and header highlight)",
             ),
-            ("~", "Maximize / restore the selected pane"),
             (
                 "Drag pane header",
                 "Redock or split the pane; the accent preview shows where it lands",
             ),
             (
-                "Docks \u{2192} Reset docks",
-                "Reset the layout to the default preset",
+                "Click empty space",
+                "Clear the Library or Scene Playlist selection (Esc does the same)",
             ),
         ],
     );
 
-    let app = shortcut_card(
-        k,
-        p,
-        "App",
-        &[
-            ("F1", "Help & Guide"),
-            ("Ctrl+,", "Settings"),
-            (
-                "Ctrl+Q",
-                "Quit completely (even when the window hides to tray)",
-            ),
-            ("Esc", "Close a dialog or go back"),
-        ],
-    );
-
-    let content = col()
+    let mut content = col()
         .key("shortcuts-content")
         .w_full()
         .max_w(880.0)
         .gap(Space::LG)
         .padding(Space::XXL)
-        .child(header)
+        .child(header);
+
+    if let Some(err) = &s.shortcut_error {
+        content = content.child(
+            col()
+                .key("shortcuts-error")
+                .role("alert")
+                .label(err.clone())
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::XS)
+                .padding(Space::LG)
+                .radius(Radius::LG)
+                .fill(p.red.alpha(0.12))
+                .border(1.0, p.red.alpha(0.65))
+                .child(
+                    row()
+                        .gap(Space::SM)
+                        .center_y()
+                        .child(icon(&widgets::WARNING, 14.0).color(p.red_text()))
+                        .child(
+                            text("Shortcut problem")
+                                .font(k.ty.ui_medium)
+                                .color(p.red_text()),
+                        ),
+                )
+                .child(
+                    text(err.clone())
+                        .key("shortcuts-error-text")
+                        .font(k.ty.small)
+                        .color(p.text)
+                        .wrap(),
+                ),
+        );
+    }
+
+    content = content
         .child(playback_card)
-        .child(playback)
-        .child(panes)
-        .child(app);
+        .child(actions_card)
+        .child(fixed);
 
     scroll_screen("screen-shortcuts", "shortcuts-scroll", p, content, k)
 }

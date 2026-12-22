@@ -19,14 +19,15 @@ mod widgets;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Cursor, Cx, DragPayload, El,
-    Key, KeyEvent, MediaKey, Pixels, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem,
-    TraySpec, Tx, WindowOptions,
+    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Cx,
+    DragPayload, El, Key, KeyEvent, MediaKey, Pixels, ShortcutError, ShortcutId, TextEdit,
+    Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowOptions,
 };
 use rune_kit::shell::{
     Dock, DockDropTarget, DockEdge, DockLayout, DockOutcome, WindowTitlebar,
@@ -35,8 +36,9 @@ use rune_kit::shell::{
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem};
 
 use crate::api::{
-    Command, CoverImage, GroupId, ItemView, Playlist, PlaylistId, Settings, Snapshot, TrackId,
-    YtdlpInstallState, YtdlpInstallView,
+    Command, CoverImage, CustomTheme, GroupId, ItemView, Playlist, PlaylistId, Settings,
+    ShortcutAction, ShortcutSettings, Snapshot, ThemePalette, TrackId, YtdlpInstallState,
+    YtdlpInstallView,
 };
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
@@ -127,6 +129,23 @@ pub enum Confirm {
     DeleteGroup(GroupId),
 }
 
+/// Severity of a transient toast notification.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToastKind {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+/// One transient toast: message, severity and clock time when it disappears.
+#[derive(Clone, Debug)]
+pub struct ToastState {
+    pub message: String,
+    pub kind: ToastKind,
+    pub expires_at: f64,
+}
+
 pub struct AppState {
     pub handle: CoreHandle,
     pub app: AppHandle<AppState>,
@@ -138,20 +157,24 @@ pub struct AppState {
     pub scene_search: TextEdit,
     pub library_selection: BTreeSet<TrackId>,
     pub library_anchor: Option<TrackId>,
+    pub selected_playlist_item: Option<TrackId>,
     pub library_filter: LibraryFilter,
     pub url_input_open: bool,
     pub url_input: TextEdit,
     pub group_create_open: bool,
     pub group_input: TextEdit,
     pub rename_group: Option<(GroupId, TextEdit)>,
-    pub rename_playlist: Option<TextEdit>,
     /// Key of the currently open rune-kit `Menu` (dropdown or row actions).
     pub open_menu: Option<String>,
     /// Key of the currently open rune-kit `Select` listbox.
     pub open_select: Option<String>,
     pub confirm: Option<Confirm>,
     pub log_open: bool,
-    pub toast: Option<(String, f64)>,
+    pub toast: Option<ToastState>,
+    /// The action whose shortcut is currently being recorded on the Keyboard shortcuts screen.
+    pub recording_shortcut: Option<ShortcutAction>,
+    /// Human-readable shortcut validation or global-registration error shown on the shortcuts screen.
+    pub shortcut_error: Option<String>,
     pub devices: DeviceList,
     pub device_seq: u64,
     pub theme_name: String,
@@ -172,7 +195,7 @@ pub struct AppState {
     pub volume_drag: Option<f32>,
     /// Scene-transition slider value while the user is dragging it in Settings → Playback.
     pub transition_ms_drag: Option<u32>,
-    /// The pane selected for `~` maximize/restore (accent outline + header highlight).
+    /// The pane selected for fullscreen maximize/restore (accent outline + header highlight).
     pub selected_pane: PanelId,
     /// Decoded cover images converted to GPU-ready pixels, keyed by track id (bounded cache).
     pub cover_pixels: HashMap<TrackId, Pixels>,
@@ -183,14 +206,29 @@ pub struct AppState {
     pub demo_frozen: bool,
     /// Tray / background runtime shared with the tray callback. `None` in headless runs.
     pub tray: Option<Arc<TrayShared>>,
+    /// True in headless snapshot runs: OS global shortcuts are never registered or released.
+    pub is_headless: bool,
+    /// Runtime registration of the configurable global Play/Pause shortcut.
+    pub global_shortcut_id: Option<ShortcutId>,
+    /// Canonical chord currently registered (or last attempted) for the global shortcut;
+    /// `None` when disabled/unbound. Used to skip redundant re-registration on every poll.
+    registered_global_binding: Option<String>,
+    /// Last global-shortcut error toasted, so repeated polls do not spam the same toast.
+    last_shortcut_error_toast: Option<String>,
+    /// Custom themes the current palette was resolved against (edits/imports reapply it).
+    applied_custom_themes: Vec<CustomTheme>,
+    /// Sequence number of the last theme import/reload/delete notice shown as a toast.
+    last_theme_notice_seq: u64,
 }
 
 impl AppState {
     fn new(handle: CoreHandle, app: AppHandle<AppState>, tray: Option<Arc<TrayShared>>) -> Self {
         let last_snapshot = handle.snapshot();
         let theme_name = last_snapshot.settings.theme.trim().to_lowercase();
-        let pal = theme::palette(&theme_name);
+        let custom_themes = last_snapshot.custom_themes.clone();
+        let pal = theme::resolve_palette(&theme_name, &custom_themes);
         let kit = theme::make_kit(&pal);
+        let is_headless = tray.is_none();
         let mut s = AppState {
             handle,
             app,
@@ -202,18 +240,20 @@ impl AppState {
             scene_search: TextEdit::new(""),
             library_selection: BTreeSet::new(),
             library_anchor: None,
+            selected_playlist_item: None,
             library_filter: LibraryFilter::All,
             url_input_open: false,
             url_input: TextEdit::new(""),
             group_create_open: false,
             group_input: TextEdit::new(""),
             rename_group: None,
-            rename_playlist: None,
             open_menu: None,
             open_select: None,
             confirm: None,
             log_open: false,
             toast: None,
+            recording_shortcut: None,
+            shortcut_error: None,
             devices: DeviceList::Unloaded,
             device_seq: 0,
             theme_name: theme_name.clone(),
@@ -234,6 +274,12 @@ impl AppState {
             cover_requested: BTreeSet::new(),
             demo_frozen: false,
             tray,
+            is_headless,
+            global_shortcut_id: None,
+            registered_global_binding: None,
+            last_shortcut_error_toast: None,
+            applied_custom_themes: custom_themes,
+            last_theme_notice_seq: 0,
         };
         fix_selected_scene(&mut s);
         sync_drafts(&mut s);
@@ -473,7 +519,6 @@ pub(super) fn text_editing(s: &AppState) -> bool {
         || (s.url_input_open && s.url_input.focused)
         || (s.group_create_open && s.group_input.focused)
         || s.rename_group.is_some()
-        || s.rename_playlist.is_some()
         || s.obs_host.focused
         || s.obs_port.focused
         || s.obs_password.focused
@@ -536,7 +581,7 @@ pub(super) fn panel_header(
 
 pub(super) fn apply_theme(s: &mut AppState, name: &str) {
     let name = name.trim().to_ascii_lowercase();
-    let pal = theme::palette(&name);
+    let pal = theme::resolve_palette(&name, &s.last_snapshot.custom_themes);
     s.kit = theme::make_kit(&pal);
     s.pal = pal;
     s.theme_name = name;
@@ -578,8 +623,32 @@ fn sync_drafts(s: &mut AppState) {
     }
 }
 
+fn push_toast(s: &mut AppState, tx: &mut Tx, kind: ToastKind, secs: f64, msg: impl Into<String>) {
+    s.toast = Some(ToastState {
+        message: msg.into(),
+        kind,
+        expires_at: tx.clock() + secs,
+    });
+}
+
+/// Short success confirmation (3.2 s, accent).
 pub fn toast(s: &mut AppState, tx: &mut Tx, msg: impl Into<String>) {
-    s.toast = Some((msg.into(), tx.clock() + 3.2));
+    push_toast(s, tx, ToastKind::Success, 3.2, msg);
+}
+
+/// Informational notice (4.5 s, purple).
+pub fn toast_info(s: &mut AppState, tx: &mut Tx, msg: impl Into<String>) {
+    push_toast(s, tx, ToastKind::Info, 4.5, msg);
+}
+
+/// Warning that needs reading time (8.0 s, amber).
+pub fn toast_warn(s: &mut AppState, tx: &mut Tx, msg: impl Into<String>) {
+    push_toast(s, tx, ToastKind::Warning, 8.0, msg);
+}
+
+/// Error report kept on screen longest (9.5 s, red).
+pub fn toast_error(s: &mut AppState, tx: &mut Tx, msg: impl Into<String>) {
+    push_toast(s, tx, ToastKind::Error, 9.5, msg);
 }
 
 pub fn toggle_menu(s: &mut AppState, key: &str) {
@@ -633,6 +702,7 @@ pub fn active_playlist_id(snap: &Snapshot) -> Option<PlaylistId> {
 fn load_demo(s: &mut AppState) {
     s.demo_frozen = true;
     s.last_snapshot = Arc::new(Snapshot::demo());
+    s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
     let theme = s.last_snapshot.settings.theme.clone();
     apply_theme(s, &theme);
     fix_selected_scene(s);
@@ -741,9 +811,28 @@ const SCENES: &[SceneEntry] = &[
         s.library_selection.insert(2);
         s.group_create_open = true;
     }),
-    ("demo-rename", |s| {
+    ("demo-playlist-selected", |s| {
         scene_demo(s);
-        s.rename_playlist = Some(widgets::focused_edit("Just Chatting"));
+        s.selected_scene = Some("Scene 1".into());
+        s.selected_playlist_item = Some(3);
+    }),
+    ("demo-toast-error", |s| {
+        scene_demo(s);
+        s.toast = Some(ToastState {
+            message: "Could not import local files: D:\\Music\\Very Long Folder Name That Keeps Going\\Artist Collection\\Album (Deluxe Edition) [2024 Remaster]\\Disc 2\\Bonus Tracks\\01 - A Track With A Very Long File Name That Should Wrap Inside The Toast Without Being Cut Off.flac (unsupported format or unreadable file; check that the path exists and the file is not open in another program)".into(),
+            kind: ToastKind::Error,
+            expires_at: f64::INFINITY,
+        });
+    }),
+    ("demo-toast-warning", |s| {
+        scene_demo(s);
+        s.toast = Some(ToastState {
+            message:
+                "The saved global shortcut could not be registered because another app is using it."
+                    .into(),
+            kind: ToastKind::Warning,
+            expires_at: f64::INFINITY,
+        });
     }),
     ("demo-log", |s| {
         scene_demo(s);
@@ -823,6 +912,51 @@ const SCENES: &[SceneEntry] = &[
     ("demo-shortcuts", |s| {
         scene_demo(s);
         s.screen = Screen::Shortcuts;
+    }),
+    ("demo-shortcuts-recording", |s| {
+        scene_demo(s);
+        s.screen = Screen::Shortcuts;
+        s.recording_shortcut = Some(ShortcutAction::PlayPause);
+    }),
+    ("demo-shortcuts-error", |s| {
+        scene_demo(s);
+        s.screen = Screen::Shortcuts;
+        s.shortcut_error = Some(
+            "Global shortcut \"Ctrl+Alt+P\" could not be registered: shortcut is already registered (already in use by another app?)".into(),
+        );
+    }),
+    ("demo-custom-theme", |s| {
+        scene_demo(s);
+        let mut snap = (*s.last_snapshot).clone();
+        snap.custom_themes = vec![CustomTheme {
+            id: "ocean-custom".into(),
+            palette: ThemePalette {
+                name: "Ocean Custom".into(),
+                light: false,
+                bg: "#08111F".into(),
+                panel: "#0E1B2E".into(),
+                panel_deep: "#0A1423".into(),
+                card: "#15263D".into(),
+                card_hover: "#1E3452".into(),
+                field: "#0A1423".into(),
+                border: "#2C4A6E".into(),
+                border_soft: "#1E3452".into(),
+                text: "#E6F3FF".into(),
+                muted: "#9BB4CF".into(),
+                faint: "#6B86A3".into(),
+                accent: "#22D3EE".into(),
+                accent_soft: "#0D3B4A".into(),
+                purple: "#A78BFA".into(),
+                amber: "#FBBF24".into(),
+                red: "#F87171".into(),
+            },
+        }];
+        snap.settings.theme = "ocean-custom".into();
+        s.last_snapshot = Arc::new(snap);
+        s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
+        s.screen = Screen::Settings;
+        s.settings_tab = SettingsTab::Appearance;
+        apply_theme(s, "ocean-custom");
     }),
     ("demo-theme-macchiato", |s| {
         scene_demo(s);
@@ -911,8 +1045,16 @@ const SCENES: &[SceneEntry] = &[
         s.library_selection.insert(2);
         s.group_create_open = true;
     }),
-    ("rename-playlist", |s| {
-        s.rename_playlist = Some(widgets::focused_edit("Just Chatting"));
+    ("playlist-selected", |s| {
+        s.selected_scene = Some("Scene 1".into());
+        s.selected_playlist_item = Some(3);
+    }),
+    ("toast-error", |s| {
+        s.toast = Some(ToastState {
+            message: "Could not import local files: D:\\Music\\Very Long Folder Name That Keeps Going\\Artist Collection\\Album (Deluxe Edition) [2024 Remaster]\\Disc 2\\Bonus Tracks\\01 - A Track With A Very Long File Name That Should Wrap Inside The Toast Without Being Cut Off.flac (unsupported format or unreadable file; check that the path exists and the file is not open in another program)".into(),
+            kind: ToastKind::Error,
+            expires_at: f64::INFINITY,
+        });
     }),
     ("log", |s| {
         s.log_open = true;
@@ -1136,11 +1278,10 @@ pub fn run(handle: CoreHandle) {
     if !headless && std::env::var_os("RUNE_CPU_FIRST").is_none() {
         app = app.cpu_first(rune::CpuFirst::Only);
     }
-    // Global Play/Pause hotkey and hardware media keys (headless runs register no OS hooks).
+    // Hardware media keys; the configurable global Play/Pause shortcut is registered and
+    // replaced dynamically from `poll` (`sync_global_shortcut`). Headless runs register no OS hooks.
     if !headless {
-        app = app
-            .media_keys()
-            .global_shortcut("ctrl+alt+p", global_play_pause);
+        app = app.media_keys();
     }
 
     let tray_state = Arc::new(TrayShared {
@@ -1247,20 +1388,44 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.last_snapshot = snap;
         changed = true;
 
-        // Theme: follow settings.theme unless an optimistic UI choice is still pending.
+        // Theme: follow settings.theme unless an optimistic UI choice is still pending. When the
+        // custom theme list changed (import/edit/reload/delete), re-resolve the current theme
+        // even if its name stayed the same so palette edits apply immediately.
         let desired = s.last_snapshot.settings.theme.trim().to_ascii_lowercase();
+        let custom_changed = s.applied_custom_themes != s.last_snapshot.custom_themes;
+        if custom_changed {
+            s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
+        }
         match s.pending_theme.as_deref() {
             Some(p) if p == desired => {
                 s.pending_theme = None;
-                if s.theme_name != desired {
+                if s.theme_name != desired || custom_changed {
                     apply_theme(s, &desired);
                 }
             }
-            Some(_) => {}
+            Some(_) => {
+                if custom_changed {
+                    let current = s.theme_name.clone();
+                    apply_theme(s, &current);
+                }
+            }
             None => {
-                if s.theme_name != desired {
+                if s.theme_name != desired || custom_changed {
                     apply_theme(s, &desired);
                 }
+            }
+        }
+
+        // Theme import/reload/delete/template notice: shown once per new sequence number.
+        if let Some(notice) = s.last_snapshot.theme_notice.clone() {
+            if notice.seq > s.last_theme_notice_seq {
+                s.last_theme_notice_seq = notice.seq;
+                if notice.ok {
+                    toast(s, tx, notice.message);
+                } else {
+                    toast_error(s, tx, notice.message);
+                }
+                changed = true;
             }
         }
 
@@ -1286,10 +1451,13 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 s.rename_group = None;
             }
         }
-        if s.rename_playlist.is_some()
-            && playlist_for_scene(&s.last_snapshot, s.selected_scene.as_deref()).is_none()
-        {
-            s.rename_playlist = None;
+        // Drop the playlist item selection when the selected scene's playlist no longer has it.
+        if let Some(tid) = s.selected_playlist_item {
+            let still_there = playlist_for_scene(&s.last_snapshot, s.selected_scene.as_deref())
+                .is_some_and(|pl| pl.items.contains(&tid));
+            if !still_there {
+                s.selected_playlist_item = None;
+            }
         }
         // Finish a scrubbing gesture once the core reports the seeked position close by.
         if let Some(target) = s.scrubbing_ms {
@@ -1314,6 +1482,11 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // Keep the OS global Play/Pause registration in sync with settings.shortcuts.
+    if sync_global_shortcut(s, tx) {
+        changed = true;
+    }
+
     // Cover cache: convert newly received covers, prune removed tracks and request the next
     // batch of wanted covers (bounded so memory and in-flight requests stay small).
     let covers_changed = sync_covers(s);
@@ -1327,8 +1500,8 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    if let Some((_, until)) = &s.toast {
-        if now >= *until {
+    if let Some(t) = &s.toast {
+        if now >= t.expires_at {
             s.toast = None;
             changed = true;
         }
@@ -1406,20 +1579,530 @@ fn request_missing_covers(s: &mut AppState) {
     }
 }
 
-/// Global Play/Pause shortcut (`Ctrl+Alt+P`) and media Play/Pause handler.
+/// Global Play/Pause shortcut handler (registered dynamically by [`sync_global_shortcut`]).
 fn global_play_pause(s: &mut AppState, _tx: &mut Tx) {
     s.app.wake();
     s.send(Command::TogglePause);
 }
 
-fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key == Key::Command('q') {
-        // Ctrl+Q on Windows/Linux (Cmd+Q on macOS): quit for real, even when close hides to tray.
-        s.save_layout();
-        tx.quit();
+// ---------------------------------------------------------------------------------------------
+// Shortcut bindings: canonical text, event matching, display
+// ---------------------------------------------------------------------------------------------
+
+/// A parsed shortcut chord: canonical key token plus held modifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ParsedBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+    pub key: String,
+}
+
+impl ParsedBinding {
+    /// Canonical storage/registration string: `ctrl+alt+shift+super+key` (lowercase).
+    fn canonical(&self) -> String {
+        let mut out = String::new();
+        for (on, name) in [
+            (self.ctrl, "ctrl"),
+            (self.alt, "alt"),
+            (self.shift, "shift"),
+            (self.super_key, "super"),
+        ] {
+            if on {
+                out.push_str(name);
+                out.push('+');
+            }
+        }
+        out.push_str(&self.key);
+        out
+    }
+
+    fn has_command_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.super_key
+    }
+
+    /// Function keys and Print Screen may be bound globally without a modifier (Rune rule).
+    fn is_standalone_global_key(&self) -> bool {
+        self.key == "printscreen"
+            || self
+                .key
+                .strip_prefix('f')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
+/// Maps a key token (with the aliases accepted in settings JSON) to Rune's canonical key name.
+fn canonical_key(token: &str) -> Option<String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let c = lower.as_bytes()[0];
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            return Some(lower);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if !rest.is_empty()
+            && rest.len() <= 2
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && !rest.starts_with('0')
+        {
+            if let Ok(n) = rest.parse::<u8>() {
+                if (1..=24).contains(&n) {
+                    return Some(format!("f{n}"));
+                }
+            }
+        }
+    }
+    let key = match lower.as_str() {
+        "space" | "spacebar" => "space",
+        "backquote" | "`" | "grave" | "tilde" | "~" => "backquote",
+        "comma" | "," | "<" => "comma",
+        "period" | "." | "dot" | ">" => "period",
+        "slash" | "/" | "?" => "slash",
+        "minus" | "-" | "_" => "minus",
+        "equal" | "=" | "plus" | "+" => "equal",
+        "semicolon" | ";" | ":" => "semicolon",
+        "quote" | "'" | "\"" => "quote",
+        "bracketleft" | "[" | "{" => "bracketleft",
+        "bracketright" | "]" | "}" => "bracketright",
+        "backslash" | "\\" | "|" => "backslash",
+        "left" | "arrowleft" => "left",
+        "right" | "arrowright" => "right",
+        "up" | "arrowup" => "up",
+        "down" | "arrowdown" => "down",
+        "home" => "home",
+        "end" => "end",
+        "pageup" | "pgup" => "pageup",
+        "pagedown" | "pgdn" => "pagedown",
+        "insert" | "ins" => "insert",
+        "delete" | "del" => "delete",
+        "backspace" | "back" => "backspace",
+        "enter" | "return" => "enter",
+        "tab" => "tab",
+        "escape" | "esc" => "escape",
+        "printscreen" | "print" | "prtsc" => "printscreen",
+        _ => return None,
+    };
+    Some(key.to_string())
+}
+
+/// Parses a binding string (any accepted alias) into a [`ParsedBinding`]. `None` if empty or
+/// invalid. Modifier order in the input does not matter; duplicates are rejected.
+pub(super) fn parse_binding(raw: &str) -> Option<ParsedBinding> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut sup = false;
+    let mut key: Option<String> = None;
+    for part in raw.split('+') {
+        let p = part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return None;
+        }
+        match p.as_str() {
+            "ctrl" | "control" => {
+                if ctrl {
+                    return None;
+                }
+                ctrl = true;
+            }
+            "alt" | "option" | "opt" => {
+                if alt {
+                    return None;
+                }
+                alt = true;
+            }
+            "shift" => {
+                if shift {
+                    return None;
+                }
+                shift = true;
+            }
+            "super" | "win" | "windows" | "meta" | "logo" | "cmd" | "command" => {
+                if sup {
+                    return None;
+                }
+                sup = true;
+            }
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(canonical_key(&p)?);
+            }
+        }
+    }
+    let key = key?;
+    Some(ParsedBinding {
+        ctrl,
+        alt,
+        shift,
+        super_key: sup,
+        key,
+    })
+}
+
+/// Canonical storage form of `raw`, or `None` if it is empty/invalid.
+pub(super) fn canonical_binding(raw: &str) -> Option<String> {
+    parse_binding(raw).map(|b| b.canonical())
+}
+
+/// Canonical key token plus whether the typed character itself implies Shift.
+fn char_key(c: char) -> Option<(String, bool)> {
+    let lower = c.to_ascii_lowercase();
+    if lower.is_ascii_lowercase() {
+        return Some((lower.to_string(), c.is_ascii_uppercase()));
+    }
+    if lower.is_ascii_digit() {
+        return Some((lower.to_string(), false));
+    }
+    let (key, shift) = match c {
+        ' ' => ("space", false),
+        '`' => ("backquote", false),
+        '~' => ("backquote", true),
+        ',' => ("comma", false),
+        '<' => ("comma", true),
+        '.' => ("period", false),
+        '>' => ("period", true),
+        '/' => ("slash", false),
+        '?' => ("slash", true),
+        '-' => ("minus", false),
+        '_' => ("minus", true),
+        '=' => ("equal", false),
+        '+' => ("equal", true),
+        ';' => ("semicolon", false),
+        ':' => ("semicolon", true),
+        '\'' => ("quote", false),
+        '"' => ("quote", true),
+        '[' => ("bracketleft", false),
+        '{' => ("bracketleft", true),
+        ']' => ("bracketright", false),
+        '}' => ("bracketright", true),
+        '\\' => ("backslash", false),
+        '|' => ("backslash", true),
+        '!' => ("1", true),
+        '@' => ("2", true),
+        '#' => ("3", true),
+        '$' => ("4", true),
+        '%' => ("5", true),
+        '^' => ("6", true),
+        '&' => ("7", true),
+        '*' => ("8", true),
+        '(' => ("9", true),
+        ')' => ("0", true),
+        _ => return None,
+    };
+    Some((key.to_string(), shift))
+}
+
+/// Canonical chord for a key event, or `None` for modifier-only keys, media keys and keys that
+/// cannot be bound. A shifted symbol such as `~` (Shift+`) always carries `shift+`.
+pub(super) fn key_event_binding(ev: &KeyEvent) -> Option<String> {
+    let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    let alt = ev.mods.alt;
+    let sup = ev.mods.logo;
+    let (key, implied_shift) = match &ev.key {
+        Key::Command(c) => char_key(*c)?,
+        Key::Text(t) => {
+            let mut chars = t.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            char_key(c)?
+        }
+        Key::Function(n) if (1..=24).contains(n) => (format!("f{n}"), false),
+        Key::Enter => ("enter".into(), false),
+        Key::Backspace => ("backspace".into(), false),
+        Key::Delete => ("delete".into(), false),
+        Key::Left => ("left".into(), false),
+        Key::Right => ("right".into(), false),
+        Key::Up => ("up".into(), false),
+        Key::Down => ("down".into(), false),
+        Key::Home => ("home".into(), false),
+        Key::End => ("end".into(), false),
+        Key::PageUp => ("pageup".into(), false),
+        Key::PageDown => ("pagedown".into(), false),
+        Key::Insert => ("insert".into(), false),
+        Key::Tab => ("tab".into(), false),
+        Key::Escape => ("escape".into(), false),
+        Key::PrintScreen => ("printscreen".into(), false),
+        _ => return None,
+    };
+    let shift = ev.mods.shift || implied_shift;
+    Some(
+        ParsedBinding {
+            ctrl,
+            alt,
+            shift,
+            super_key: sup,
+            key,
+        }
+        .canonical(),
+    )
+}
+
+/// True when `ev` is exactly the chord in `binding` (modifiers must match).
+pub(super) fn binding_matches(ev: &KeyEvent, binding: &str) -> bool {
+    if binding.trim().is_empty() {
+        return false;
+    }
+    match (key_event_binding(ev), canonical_binding(binding)) {
+        (Some(ev_b), Some(want)) => ev_b == want,
+        _ => false,
+    }
+}
+
+fn binding_has_command_mod(raw: &str) -> bool {
+    parse_binding(raw).is_some_and(|b| b.has_command_modifier())
+}
+
+fn display_key(key: &str) -> String {
+    match key {
+        "space" => "Space".into(),
+        "backquote" => "~".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "slash" => "/".into(),
+        "minus" => "-".into(),
+        "equal" => "=".into(),
+        "semicolon" => ";".into(),
+        "quote" => "'".into(),
+        "bracketleft" => "[".into(),
+        "bracketright" => "]".into(),
+        "backslash" => "\\".into(),
+        "left" => "Left".into(),
+        "right" => "Right".into(),
+        "up" => "Up".into(),
+        "down" => "Down".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" => "PgUp".into(),
+        "pagedown" => "PgDn".into(),
+        "insert" => "Ins".into(),
+        "delete" => "Del".into(),
+        "backspace" => "Backspace".into(),
+        "enter" => "Enter".into(),
+        "tab" => "Tab".into(),
+        "escape" => "Esc".into(),
+        "printscreen" => "PrtSc".into(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+/// Human-readable keycap text for a binding (`backquote` shows as `~`, so the fullscreen
+/// default reads `~`). Returns `""` for an empty binding; invalid text is shown as written.
+pub(super) fn display_binding(raw: &str) -> String {
+    let Some(b) = parse_binding(raw) else {
+        return raw.trim().to_string();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if b.ctrl {
+        parts.push("Ctrl".into());
+    }
+    if b.alt {
+        parts.push("Alt".into());
+    }
+    if b.shift {
+        parts.push("Shift".into());
+    }
+    if b.super_key {
+        parts.push("Win".into());
+    }
+    parts.push(display_key(&b.key));
+    parts.join("+")
+}
+
+/// Display text for `action` from the current settings (`""` when unbound).
+pub(super) fn shortcut_display(s: &AppState, action: ShortcutAction) -> String {
+    display_binding(s.snap().settings.shortcuts.binding(action))
+}
+
+fn is_global_shortcut_error(msg: &str) -> bool {
+    msg.starts_with("Global shortcut \"")
+}
+
+/// Keeps the OS-level global Play/Pause registration in sync with `settings.shortcuts`.
+/// Called every poll; no-ops when the desired chord (or disabled state) has not changed.
+/// Returns true when visible state (the shortcut error or a toast) changed.
+fn sync_global_shortcut(s: &mut AppState, tx: &mut Tx) -> bool {
+    if s.is_headless {
+        return false;
+    }
+    let shortcuts = s.snap().settings.shortcuts.clone();
+    let raw = shortcuts.global_play_pause.trim().to_ascii_lowercase();
+    let desired = if shortcuts.global_play_pause_enabled && !raw.is_empty() {
+        Some(canonical_binding(&raw).unwrap_or(raw))
+    } else {
+        None
+    };
+    if s.registered_global_binding == desired {
+        return false;
+    }
+    let mut changed = false;
+    // Always release the previous registration first: the same chord cannot be registered twice,
+    // and a different chord must not stay active beside the new one.
+    if let Some(id) = s.global_shortcut_id.take() {
+        let _ = s.app.unregister_shortcut(id);
+    }
+    s.registered_global_binding = desired.clone();
+
+    let Some(binding) = desired else {
+        if s.shortcut_error
+            .as_deref()
+            .is_some_and(is_global_shortcut_error)
+        {
+            s.shortcut_error = None;
+            changed = true;
+        }
+        s.last_shortcut_error_toast = None;
+        return changed;
+    };
+
+    let shortcut: rune::Shortcut = match binding.parse() {
+        Ok(sc) => sc,
+        Err(e) => {
+            let msg = format!(
+                "Global shortcut \"{}\" is not valid: {e}",
+                display_binding(&binding)
+            );
+            s.shortcut_error = Some(msg.clone());
+            if s.last_shortcut_error_toast.as_deref() != Some(msg.as_str()) {
+                s.last_shortcut_error_toast = Some(msg.clone());
+                toast_error(s, tx, msg);
+            }
+            return true;
+        }
+    };
+    let owner_check = shortcut.clone();
+    let result = s
+        .app
+        .register_shortcut(shortcut, |s: &mut AppState, tx: &mut Tx| {
+            global_play_pause(s, tx)
+        });
+    match result {
+        Ok(id) => {
+            s.global_shortcut_id = Some(id);
+            if s.shortcut_error
+                .as_deref()
+                .is_some_and(is_global_shortcut_error)
+            {
+                s.shortcut_error = None;
+                changed = true;
+            }
+            s.last_shortcut_error_toast = None;
+        }
+        Err(e) => {
+            let detail = match &e {
+                ShortcutError::Conflict => match s.app.shortcut_owner(&owner_check) {
+                    Some(owner) => format!("{e} (already in use by {owner})"),
+                    None => format!("{e} (already in use by another app?)"),
+                },
+                _ => e.to_string(),
+            };
+            let msg = format!(
+                "Global shortcut \"{}\" could not be registered: {detail}",
+                display_binding(&binding)
+            );
+            s.shortcut_error = Some(msg.clone());
+            if s.last_shortcut_error_toast.as_deref() != Some(msg.as_str()) {
+                s.last_shortcut_error_toast = Some(msg.clone());
+                toast_error(s, tx, msg);
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// While recording a shortcut, translates the key event into a binding, validates it and
+/// saves it. Swallows every key so nothing else fires during recording.
+fn capture_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx, action: ShortcutAction) -> bool {
+    match &ev.key {
+        Key::Modifier { .. } | Key::Media(_) => return true,
+        Key::Escape => {
+            s.recording_shortcut = None;
+            s.shortcut_error = None;
+            return true;
+        }
+        _ => {}
+    }
+    let Some(canon) = key_event_binding(ev) else {
+        s.shortcut_error = Some(
+            "That key can't be used as a shortcut. Try a letter, digit, function key, Space, arrow or punctuation with optional Ctrl/Alt/Shift."
+                .into(),
+        );
+        return true;
+    };
+    let Some(parsed) = parse_binding(&canon) else {
+        s.shortcut_error = Some("That key can't be used as a shortcut.".into());
+        return true;
+    };
+    if parsed.key == "escape" {
+        s.shortcut_error = Some(
+            "Escape is reserved for closing dialogs, clearing selection and going back. Press another combination or Esc to cancel."
+                .into(),
+        );
         return true;
     }
-    // Hardware media transport keys (text fields ignore them, so they reach here while typing).
+    if action == ShortcutAction::GlobalPlayPause
+        && !parsed.has_command_modifier()
+        && !parsed.is_standalone_global_key()
+    {
+        s.shortcut_error =
+            Some("Global shortcuts need Ctrl, Alt or Win/Super (F-keys can be used alone).".into());
+        return true;
+    }
+    if let Err(e) = canon.parse::<rune::Shortcut>() {
+        s.shortcut_error = Some(format!(
+            "That key combination can't be used as a shortcut: {e}"
+        ));
+        return true;
+    }
+    // Conflicts with any other enabled action (a disabled global shortcut does not conflict).
+    let shortcuts: ShortcutSettings = s.snap().settings.shortcuts.clone();
+    for other in ShortcutAction::ALL {
+        if other == action || !shortcuts.is_enabled(other) {
+            continue;
+        }
+        let raw = shortcuts.binding(other);
+        if canonical_binding(raw).as_deref() == Some(canon.as_str()) {
+            let shown = display_binding(&canon);
+            s.shortcut_error = Some(format!(
+                "\"{shown}\" is already used by {}. Press another combination or Esc to cancel.",
+                other.label()
+            ));
+            return true;
+        }
+    }
+    let shown = display_binding(&canon);
+    let mut st = s.snap().settings.clone();
+    *st.shortcuts.binding_mut(action) = canon;
+    st.normalize();
+    s.send(Command::UpdateSettings(Box::new(st)));
+    s.recording_shortcut = None;
+    s.shortcut_error = None;
+    s.last_shortcut_error_toast = None;
+    toast(s, tx, format!("{} set to {shown}", action.label()));
+    true
+}
+
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // 1. Recording a new shortcut captures every key first (Escape cancels, modifiers are ignored).
+    if let Some(action) = s.recording_shortcut {
+        return capture_shortcut(s, ev, tx, action);
+    }
+
+    // 2. Hardware media transport keys are fixed (text fields ignore them, so they work while typing).
     if ev.key == Key::Media(MediaKey::PlayPause) {
         s.app.wake();
         s.send(Command::TogglePause);
@@ -1435,19 +2118,82 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.send(Command::Prev);
         return true;
     }
-    // Ctrl+, opens Settings from anywhere; F1 opens Help & Guide.
-    if ev.is_command(',') {
+
+    // 3. Configurable app shortcuts. Global Play/Pause is OS-registered only and never matched
+    //    here, so it cannot double-fire or fire locally when unregistered.
+    let shortcuts = s.snap().settings.shortcuts.clone();
+    let editing = text_editing(s);
+
+    if shortcuts.is_enabled(ShortcutAction::Quit)
+        && binding_matches(ev, &shortcuts.quit)
+        && !(editing && !binding_has_command_mod(&shortcuts.quit))
+    {
+        s.save_layout();
+        tx.quit();
+        return true;
+    }
+    if shortcuts.is_enabled(ShortcutAction::Settings)
+        && binding_matches(ev, &shortcuts.settings)
+        && !(editing && !binding_has_command_mod(&shortcuts.settings))
+    {
         close_overlays(s);
+        s.recording_shortcut = None;
+        s.shortcut_error = None;
         sync_drafts(s);
         s.settings_tab = SettingsTab::Obs;
         s.screen = Screen::Settings;
         return true;
     }
-    if ev.key == Key::Function(1) {
+    if shortcuts.is_enabled(ShortcutAction::Help)
+        && binding_matches(ev, &shortcuts.help)
+        && !(editing && !binding_has_command_mod(&shortcuts.help))
+    {
         close_overlays(s);
         s.screen = Screen::Help;
         return true;
     }
+    if shortcuts.is_enabled(ShortcutAction::Shortcuts)
+        && binding_matches(ev, &shortcuts.shortcuts)
+        && !(editing && !binding_has_command_mod(&shortcuts.shortcuts))
+    {
+        close_overlays(s);
+        s.recording_shortcut = None;
+        s.screen = Screen::Shortcuts;
+        return true;
+    }
+    if s.screen == Screen::Main && !overlays_open(s) && !editing {
+        if shortcuts.is_enabled(ShortcutAction::PlayPause)
+            && binding_matches(ev, &shortcuts.play_pause)
+        {
+            s.app.wake();
+            s.send(Command::TogglePause);
+            return true;
+        }
+        if shortcuts.is_enabled(ShortcutAction::Next) && binding_matches(ev, &shortcuts.next) {
+            s.app.wake();
+            s.send(Command::Next);
+            return true;
+        }
+        if shortcuts.is_enabled(ShortcutAction::Prev) && binding_matches(ev, &shortcuts.prev) {
+            s.app.wake();
+            s.send(Command::Prev);
+            return true;
+        }
+        if shortcuts.is_enabled(ShortcutAction::Stop) && binding_matches(ev, &shortcuts.stop) {
+            s.app.wake();
+            s.send(Command::Stop);
+            return true;
+        }
+        if shortcuts.is_enabled(ShortcutAction::Fullscreen)
+            && binding_matches(ev, &shortcuts.fullscreen)
+        {
+            let id = s.selected_pane;
+            toggle_pane_maximize(s, id);
+            return true;
+        }
+    }
+
+    // 4. Escape: close overlays, dialogs, screens, then clear selections.
     if ev.key == Key::Escape {
         if s.open_menu.is_some() || s.open_select.is_some() {
             close_overlays(s);
@@ -1462,24 +2208,18 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.screen != Screen::Main {
             s.screen = Screen::Main;
+            s.recording_shortcut = None;
+            s.shortcut_error = None;
+            return true;
+        }
+        let had_playlist_item = s.selected_playlist_item.take().is_some();
+        if had_playlist_item || !s.library_selection.is_empty() || s.library_anchor.is_some() {
+            s.library_selection.clear();
+            s.library_anchor = None;
+            s.selected_playlist_item = None;
             return true;
         }
         return false;
-    }
-    // Single-key shortcuts only on the main screen, with no overlay/dialog and not typing.
-    let no_chord_mods = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo;
-    if s.screen == Screen::Main && !overlays_open(s) && !text_editing(s) && no_chord_mods {
-        if matches!(&ev.key, Key::Text(t) if t == " ") && !ev.mods.shift {
-            s.app.wake();
-            s.send(Command::TogglePause);
-            return true;
-        }
-        // `~` arrives with Shift held on most layouts, so Shift is allowed here.
-        if matches!(&ev.key, Key::Text(t) if t == "~") {
-            let id = s.selected_pane;
-            toggle_pane_maximize(s, id);
-            return true;
-        }
     }
     false
 }
@@ -1509,30 +2249,93 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .fill(p.bg)
         .child(top)
+        .child(
+            el().key("titlebar-divider")
+                .w_full()
+                .h(Heights::DIVIDER)
+                .fill(p.border)
+                .shrink_by(0.0),
+        )
         .child(body);
 
-    let mut root = el().key("app").w_full().h_full().fill(p.bg).child(main_col);
+    // Root accepts file/folder drops anywhere in the window (core scans folders recursively).
+    let mut root = el()
+        .key("app")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(main_col)
+        .on_drop_files(|s: &mut AppState, paths: &[PathBuf], tx: &mut Tx| {
+            if paths.is_empty() {
+                return;
+            }
+            let n = paths.len();
+            s.send(Command::ImportLocalFiles(paths.to_vec()));
+            toast_info(
+                s,
+                tx,
+                format!(
+                    "Importing {n} dropped item{}\u{2026}",
+                    if n == 1 { "" } else { "s" }
+                ),
+            );
+        })
+        .accepts_files(|path: &std::path::Path| path.is_file() || path.is_dir());
 
-    // Toast (transient confirmation) floats at the top-right.
-    if let Some((msg, _)) = &s.toast {
+    // Toast floats below the titlebar at the top-right: responsive width (max 560 px), always
+    // on-screen inside margins at the 960 px minimum window width, wrapping long messages.
+    if let Some(t) = &s.toast {
         let (ww, _) = cx.window_size();
-        let x = (ww - 336.0).max(Space::LG);
+        let max_w = 560.0;
+        let w = (ww - Space::XXL * 2.0).min(max_w).max(240.0);
+        let x = (ww - w - Space::XL).max(Space::LG);
+        let y = TOP_BAR_H + Heights::DIVIDER + Space::MD;
+        let (glyph, tone, border_w, fill): (&'static rune::Icon, Color, f32, Color) = match t.kind {
+            ToastKind::Success => (&widgets::CHECK, p.accent, 1.0, p.card),
+            ToastKind::Info => (&widgets::MUSIC, p.purple, 1.0, p.card),
+            ToastKind::Warning => (&widgets::WARNING, p.amber, 1.0, p.card.mix(p.amber, 0.08)),
+            ToastKind::Error => (&widgets::WARNING, p.red, 1.5, p.card.mix(p.red, 0.16)),
+        };
         root = root.child(
             row()
                 .key("toast")
                 .role("status")
-                .label(msg.clone())
-                .absolute(x, TOP_BAR_H + Space::MD)
-                .w(324.0)
+                .label(t.message.clone())
+                .absolute(x, y)
+                .w(w)
                 .px(Space::LG)
                 .py(Space::MD)
                 .radius(Radius::LG)
-                .fill(p.card)
-                .border(1.0, p.accent)
-                .center_y()
+                .fill(fill)
+                .border(border_w, tone)
+                .items_start()
                 .gap(Space::MD)
-                .child(icon(&widgets::CHECK, 14.0).color(p.accent))
-                .child(text(msg.clone()).font(k.ty.ui).color(p.text).wrap()),
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut AppState| s.toast = None)
+                .child(icon(glyph, 16.0).color(tone).shrink_by(0.0))
+                .child(
+                    text(t.message.clone())
+                        .key("toast-message")
+                        .font(k.ty.ui)
+                        .color(p.text)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key("toast-close")
+                        .role("button")
+                        .label("Dismiss notification")
+                        .focusable(true)
+                        .size(Heights::BUTTON_SM, Heights::BUTTON_SM)
+                        .center()
+                        .radius(Radius::SM)
+                        .hover(p.hover())
+                        .press(p.press())
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut AppState| s.toast = None)
+                        .child(icon(&widgets::CLOSE, 12.0).color(p.muted)),
+                ),
         );
     }
 
@@ -1557,37 +2360,62 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
         .gap(Space::XS);
 
     if s.screen == Screen::Main {
+        let sc_settings = shortcut_display(s, ShortcutAction::Settings);
+        let sc_help = shortcut_display(s, ShortcutAction::Help);
+        let sc_shortcuts = shortcut_display(s, ShortcutAction::Shortcuts);
+        let sc_quit = shortcut_display(s, ShortcutAction::Quit);
+        let sc_fullscreen = shortcut_display(s, ShortcutAction::Fullscreen);
+        let mut settings_item = MenuItem::new("Settings").on_select(|s: &mut AppState| {
+            s.open_menu = None;
+            s.recording_shortcut = None;
+            s.shortcut_error = None;
+            s.screen = Screen::Settings;
+            s.settings_tab = SettingsTab::Obs;
+            sync_drafts(s);
+        });
+        if !sc_settings.is_empty() {
+            settings_item = settings_item.shortcut(sc_settings);
+        }
+        let mut help_item = MenuItem::new("Help").on_select(|s: &mut AppState| {
+            s.open_menu = None;
+            s.screen = Screen::Help;
+        });
+        if !sc_help.is_empty() {
+            help_item = help_item.shortcut(sc_help);
+        }
+        let mut shortcuts_item =
+            MenuItem::new("Keyboard shortcuts").on_select(|s: &mut AppState| {
+                s.open_menu = None;
+                s.recording_shortcut = None;
+                s.screen = Screen::Shortcuts;
+            });
+        if !sc_shortcuts.is_empty() {
+            shortcuts_item = shortcuts_item.shortcut(sc_shortcuts);
+        }
+        let mut exit_item = MenuItem::new("Exit").on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+            s.open_menu = None;
+            tx.quit();
+        });
+        if !sc_quit.is_empty() {
+            exit_item = exit_item.shortcut(sc_quit);
+        }
         let file = top_menu(
             "menu-file",
             "File",
             s,
             k,
-            vec![
-                MenuItem::new("Settings")
-                    .shortcut("Ctrl+,")
-                    .on_select(|s: &mut AppState| {
-                        s.open_menu = None;
-                        s.screen = Screen::Settings;
-                        s.settings_tab = SettingsTab::Obs;
-                        sync_drafts(s);
-                    }),
-                MenuItem::new("Help")
-                    .shortcut("F1")
-                    .on_select(|s: &mut AppState| {
-                        s.open_menu = None;
-                        s.screen = Screen::Help;
-                    }),
-                MenuItem::new("Keyboard shortcuts").on_select(|s: &mut AppState| {
-                    s.open_menu = None;
-                    s.screen = Screen::Shortcuts;
-                }),
-                MenuItem::new("Exit").on_select_tx(|s: &mut AppState, tx: &mut Tx| {
-                    s.open_menu = None;
-                    tx.quit();
-                }),
-            ],
+            vec![settings_item, help_item, shortcuts_item, exit_item],
             layer,
         );
+        let mut fullscreen_item =
+            MenuItem::new("Fullscreen selected pane").on_select(|s: &mut AppState| {
+                s.open_menu = None;
+                let id = s.selected_pane;
+                toggle_pane_maximize(s, id);
+            });
+        if !sc_fullscreen.is_empty() {
+            fullscreen_item = fullscreen_item.shortcut(sc_fullscreen);
+        }
         let docks = top_menu(
             "menu-docks",
             "Docks",
@@ -1598,13 +2426,7 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
                     s.open_menu = None;
                     reset_docks(s);
                 }),
-                MenuItem::new("Fullscreen selected pane")
-                    .shortcut("~")
-                    .on_select(|s: &mut AppState| {
-                        s.open_menu = None;
-                        let id = s.selected_pane;
-                        toggle_pane_maximize(s, id);
-                    }),
+                fullscreen_item,
                 MenuItem::new("Guide").on_select(|s: &mut AppState| {
                     s.open_menu = None;
                     s.screen = Screen::Help;
@@ -1653,6 +2475,8 @@ fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Ve
                 .on_press(|s: &mut AppState| {
                     s.screen = Screen::Main;
                     close_overlays(s);
+                    s.recording_shortcut = None;
+                    s.shortcut_error = None;
                 })
                 .build(k)
                 .key("back"),
@@ -1880,6 +2704,7 @@ fn confirm_dialog(snap: &Snapshot, confirm: Confirm, k: &Kit, p: &Pal, layer: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::Mods;
     use rune_kit::shell::{DockAxis, DockBranch, DockNode};
 
     #[test]
@@ -2044,5 +2869,163 @@ mod tests {
         assert_ne!(v2, v3);
         assert_ne!(v2, v4);
         assert_ne!(v3, v4);
+    }
+
+    fn key_ev(key: Key, mods: Mods) -> KeyEvent {
+        KeyEvent { key, mods }
+    }
+
+    #[test]
+    fn shortcut_bindings_canonicalize_aliases_and_reject_garbage() {
+        assert_eq!(
+            canonical_binding("Control+Shift+A").as_deref(),
+            Some("ctrl+shift+a")
+        );
+        assert_eq!(
+            canonical_binding("Alt+Ctrl+P").as_deref(),
+            Some("ctrl+alt+p")
+        );
+        assert_eq!(
+            canonical_binding("Win+Space").as_deref(),
+            Some("super+space")
+        );
+        assert_eq!(canonical_binding("Ctrl+, ").as_deref(), Some("ctrl+comma"));
+        assert_eq!(canonical_binding("ctrl+.").as_deref(), Some("ctrl+period"));
+        assert_eq!(canonical_binding("backquOTE").as_deref(), Some("backquote"));
+        assert_eq!(canonical_binding("f12").as_deref(), Some("f12"));
+        assert_eq!(canonical_binding(""), None);
+        assert_eq!(canonical_binding("   "), None);
+        assert_eq!(canonical_binding("ctrl+ctrl+a"), None);
+        assert_eq!(canonical_binding("ctrl+a+b"), None);
+        assert_eq!(canonical_binding("f25"), None);
+        assert_eq!(canonical_binding("f01"), None);
+        assert_eq!(canonical_binding("ctrl+unknown"), None);
+
+        let standalone = parse_binding("f5").unwrap();
+        assert!(standalone.is_standalone_global_key());
+        assert!(!standalone.has_command_modifier());
+        assert!(parse_binding("printscreen")
+            .unwrap()
+            .is_standalone_global_key());
+        assert!(!parse_binding("space").unwrap().is_standalone_global_key());
+        assert!(!parse_binding("ctrl+space")
+            .unwrap()
+            .is_standalone_global_key());
+        assert!(parse_binding("ctrl+space").unwrap().has_command_modifier());
+    }
+
+    #[test]
+    fn shortcut_display_and_defaults_are_valid() {
+        assert_eq!(display_binding("backquote"), "~");
+        assert_eq!(display_binding("ctrl+comma"), "Ctrl+,");
+        assert_eq!(display_binding("ctrl+alt+p"), "Ctrl+Alt+P");
+        assert_eq!(display_binding("f1"), "F1");
+        assert_eq!(display_binding("f2"), "F2");
+        assert_eq!(display_binding("ctrl+right"), "Ctrl+Right");
+        assert_eq!(display_binding("shift+backquote"), "Shift+~");
+        assert_eq!(display_binding(""), "");
+
+        let defaults = ShortcutSettings::default();
+        assert_eq!(display_binding(&defaults.fullscreen), "~");
+        assert_eq!(display_binding(&defaults.help), "F1");
+        assert_eq!(display_binding(&defaults.shortcuts), "F2");
+        assert_eq!(defaults.shortcuts, "f2");
+        for action in ShortcutAction::ALL {
+            let raw = defaults.binding(action);
+            let canon = canonical_binding(raw).unwrap_or_else(|| panic!("{action:?}: {raw}"));
+            assert_eq!(canon, raw, "{action:?} default is already canonical");
+            assert!(
+                canon.parse::<rune::Shortcut>().is_ok(),
+                "{action:?} default parses as a Rune accelerator: {canon}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_event_matching_handles_modifiers_and_shifted_backquote() {
+        let space = key_ev(Key::Text(" ".into()), Mods::NONE);
+        assert_eq!(key_event_binding(&space).as_deref(), Some("space"));
+        assert!(binding_matches(&space, "space"));
+
+        // Unmodified backtick triggers the default fullscreen binding.
+        let backtick = key_ev(Key::Text("`".into()), Mods::NONE);
+        assert_eq!(key_event_binding(&backtick).as_deref(), Some("backquote"));
+        assert!(binding_matches(&backtick, "backquote"));
+
+        // Shift+` (typed "~") must NOT trigger the unshifted backquote default.
+        let tilde = key_ev(Key::Text("~".into()), Mods::SHIFT);
+        assert_eq!(
+            key_event_binding(&tilde).as_deref(),
+            Some("shift+backquote")
+        );
+        assert!(!binding_matches(&tilde, "backquote"));
+        assert!(binding_matches(&tilde, "shift+backquote"));
+
+        // Ctrl+, arrives as Key::Command(',') with ctrl+cmd on Windows.
+        let ctrl_comma = key_ev(
+            Key::Command(','),
+            Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(
+            key_event_binding(&ctrl_comma).as_deref(),
+            Some("ctrl+comma")
+        );
+        assert!(binding_matches(&ctrl_comma, "ctrl+comma"));
+
+        // Ctrl+Alt+P can arrive as Text with AltGr modifiers or as Command('p').
+        let ctrl_alt_p = key_ev(
+            Key::Text("p".into()),
+            Mods {
+                ctrl: true,
+                cmd: true,
+                alt: true,
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(
+            key_event_binding(&ctrl_alt_p).as_deref(),
+            Some("ctrl+alt+p")
+        );
+        let ctrl_alt_p_cmd = key_ev(
+            Key::Command('p'),
+            Mods {
+                ctrl: true,
+                cmd: true,
+                alt: true,
+                ..Mods::NONE
+            },
+        );
+        assert!(binding_matches(&ctrl_alt_p_cmd, "ctrl+alt+p"));
+
+        let f1 = key_ev(Key::Function(1), Mods::NONE);
+        assert_eq!(key_event_binding(&f1).as_deref(), Some("f1"));
+        assert!(binding_matches(&f1, "f1"));
+
+        let ctrl_right = key_ev(Key::Right, Mods::CTRL);
+        assert_eq!(
+            key_event_binding(&ctrl_right).as_deref(),
+            Some("ctrl+right")
+        );
+
+        // Modifier-only and media events cannot be recorded as a chord.
+        let modifier = key_ev(
+            Key::Modifier {
+                modifier: rune::Modifier::ShiftLeft,
+                pressed: true,
+            },
+            Mods::SHIFT,
+        );
+        assert_eq!(key_event_binding(&modifier), None);
+        let media = key_ev(Key::Media(MediaKey::PlayPause), Mods::NONE);
+        assert_eq!(key_event_binding(&media), None);
+
+        // Exact modifier matching: extra modifiers do not match.
+        let shift_space = key_ev(Key::Text(" ".into()), Mods::SHIFT);
+        assert!(!binding_matches(&shift_space, "space"));
+        assert!(binding_matches(&shift_space, "shift+space"));
     }
 }

@@ -1,7 +1,10 @@
 //! Settings screen with six tabs: OBS, Audio, Playback, YouTube, Appearance, About.
 //! Toggles, pickers and sliders apply immediately; text fields apply on Enter or Save.
 
-use rune::{col, el, icon, row, text, Align, Color, Cursor, El, ScrollSpec, TextStyle, Tx};
+use rune::{
+    col, el, icon, row, text, Align, Color, Cursor, El, FileDialogOptions, ScrollSpec, TextStyle,
+    Tx,
+};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Select, SelectAppearance,
     SelectOption, Slider, Spinner, Switch, TextInput,
@@ -9,7 +12,10 @@ use rune_kit::{
 
 use super::theme::{self, Heights, Pal, Radius, Space, THEMES};
 use super::widgets::{self, *};
-use super::{spawn_devices, toast, toggle_select, AppState, DeviceList, Screen, SettingsTab};
+use super::{
+    spawn_devices, toast, toast_error, toast_info, toggle_select, AppState, DeviceList, Screen,
+    SettingsTab,
+};
 use crate::api::{
     Command, ItemView, OnEnter, SceneTransition, YtdlpInstallState, SCENE_TRANSITION_MAX_MS,
 };
@@ -99,7 +105,7 @@ fn info_card(k: &Kit, p: &Pal, body: &str) -> El {
 }
 
 fn divider(p: &Pal) -> El {
-    el().w_full().h(1.0).fill(p.border_soft)
+    el().w_full().h(Heights::DIVIDER).fill(p.border_soft)
 }
 
 fn credit_group(k: &Kit, p: &Pal, title: &str, subtitle: &str, items: &[(&str, &str, &str)]) -> El {
@@ -152,7 +158,7 @@ fn save_obs(s: &mut AppState, tx: &mut Tx) -> bool {
     let port_txt = s.obs_port.text.trim().to_string();
     let port = match port_txt.parse::<u16>() {
         Ok(0) | Err(_) => {
-            toast(s, tx, "Port must be a number from 1 to 65535");
+            toast_error(s, tx, "Port must be a number from 1 to 65535");
             return false;
         }
         Ok(p) => p,
@@ -181,13 +187,35 @@ fn apply_ytdlp(s: &mut AppState, tx: &mut Tx) {
     toast(s, tx, "YouTube settings saved");
 }
 
-fn choose_theme(s: &mut AppState, name: &str) {
-    s.pending_theme = Some(name.to_string());
-    super::apply_theme(s, name);
+fn choose_theme(s: &mut AppState, name: impl Into<String>) {
+    let name: String = name.into();
+    s.pending_theme = Some(name.clone());
+    super::apply_theme(s, &name);
     let mut st = s.snap().settings.clone();
-    st.theme = name.to_string();
+    st.theme = name;
     st.normalize();
     s.send(Command::UpdateSettings(Box::new(st)));
+}
+
+fn import_theme_dialog(_s: &mut AppState, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Import theme JSON".into(),
+        confirm_label: Some("Import".into()),
+        filters: vec![("Theme JSON".into(), vec!["json".into()])],
+        ..Default::default()
+    };
+    tx.open_files(options, |s: &mut AppState, result, tx| match result {
+        Ok(Some(files)) => {
+            if let Some(path) = files.into_iter().next() {
+                s.send(Command::ImportCustomTheme { path });
+                toast_info(s, tx, "Importing theme\u{2026}");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            toast_error(s, tx, format!("Theme import dialog failed: {e}"));
+        }
+    });
 }
 
 fn tab_slug(t: SettingsTab) -> &'static str {
@@ -349,7 +377,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         if save_obs(s, tx) {
                             s.send(Command::ReconnectObs);
-                            toast(s, tx, "Reconnecting to OBS\u{2026}");
+                            toast_info(s, tx, "Reconnecting to OBS\u{2026}");
                         }
                     })
                     .build(k)
@@ -362,7 +390,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     .help("Ask OBS for the current scene list")
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.send(Command::RefreshObsScenes);
-                        toast(s, tx, "Requested the scene list from OBS");
+                        toast_info(s, tx, "Requested the scene list from OBS");
                     })
                     .build(k)
                     .key("obs-refresh-scenes"),
@@ -471,7 +499,7 @@ fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             if save_obs(s, tx) {
                                 s.send(Command::SetupObsSource);
-                                toast(s, tx, "Setting up the OBS source\u{2026}");
+                                toast_info(s, tx, "Setting up the OBS source\u{2026}");
                             }
                         })
                         .build(k)
@@ -820,13 +848,57 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         .build(k)
         .key("settings-transition-slider");
 
+    let switch_row = |title: &str, desc: &str, control: El| -> El {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(Space::MD)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(Space::XXS)
+                    .child(text(title.to_string()).font(k.ty.ui_medium).color(p.text))
+                    .child(
+                        text(desc.to_string())
+                            .font(k.ty.small)
+                            .color(p.muted)
+                            .wrap(),
+                    ),
+            )
+            .child(control)
+    };
+
+    let pause_on = st.pause_crossfade;
+    let pause_switch = Switch::new(pause_on)
+        .label("Crossfade Play / Pause")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| {
+            let next = !pause_on;
+            s.update_settings(move |st| st.pause_crossfade = next);
+        })
+        .build(k)
+        .key("settings-pause-crossfade");
+
+    let track_on = st.track_crossfade;
+    let track_switch = Switch::new(track_on)
+        .label("Crossfade track changes")
+        .hide_label()
+        .on_toggle(move |s: &mut AppState| {
+            let next = !track_on;
+            s.update_settings(move |st| st.track_crossfade = next);
+        })
+        .build(k)
+        .key("settings-track-crossfade");
+
     let transition_card = card(p)
         .key("playback-transition-card")
         .child(section_title(
             k,
             p,
-            "Scene switch transition",
-            "Applies when OBS switches the program scene. Cut replaces immediately; Crossfade fades the old track out, then fades the new track in over the duration (sequential; a target scene that is empty or paused fades out to silence). Only scene switches \u{2014} not natural track changes, Next/Previous, Seek or device changes. 0 ms behaves like Cut.",
+            "Transitions & crossfades",
+            "All crossfades share the same duration below. Scene switches use the Cut/Crossfade choice; Play/Pause fades out on pause and back in on resume; track changes fade out/in for Next and Previous and fade in on natural advance. 0 ms disables fades (scene switches cut immediately).",
         ))
         .child(
             row()
@@ -876,12 +948,23 @@ fn tab_playback(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                         ),
                 )
                 .child(
-                    text("The duration applies to Crossfade only; 0 ms behaves like Cut.")
+                    text("The duration applies to every crossfade; 0 ms disables fades (scene switches cut immediately).")
                         .font(k.ty.small)
                         .color(p.faint)
                         .wrap(),
                 ),
-        );
+        )
+        .child(divider(p))
+        .child(switch_row(
+            "Play / Pause",
+            "On pause, fade out; on resume, fade back in over the transition duration.",
+            pause_switch,
+        ))
+        .child(switch_row(
+            "Track changes",
+            "Next and Previous fade out the current track, then fade the next track in. A natural track end fades in the next track.",
+            track_switch,
+        ));
 
     col()
         .key("settings-playback")
@@ -1053,7 +1136,7 @@ fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         .disabled(downloading)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             s.send(Command::InstallYtdlp);
-            toast(s, tx, "Downloading yt-dlp\u{2026}");
+            toast_info(s, tx, "Downloading yt-dlp\u{2026}");
         })
         .build(k)
         .key("ytdlp-install");
@@ -1132,16 +1215,33 @@ fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
 // ---------------------------------------------------------------------------------------------
 
 fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
-    let st = &s.snap().settings;
+    let snap = s.snap();
+    let st = &snap.settings;
+    let mut entries: Vec<_> = THEMES
+        .iter()
+        .map(|(id, label)| {
+            (
+                (*id).to_string(),
+                (*label).to_string(),
+                theme::palette(id),
+                false,
+            )
+        })
+        .collect();
+    for t in &snap.custom_themes {
+        if let Some(pal) = theme::custom_palette(t) {
+            entries.push((t.id.clone(), t.palette.display_name(&t.id), pal, true));
+        }
+    }
+
     let mut swatches = row()
         .key("theme-swatches")
         .w_full()
         .gap(Space::LG)
         .flex_wrap()
         .items_start();
-    for (id, label) in THEMES {
-        let tp = theme::palette(id);
-        let active = s.theme_name == id;
+    for (id, label, tp, is_custom) in entries {
+        let active = s.theme_name.eq_ignore_ascii_case(&id);
         let preview = row()
             .w_full()
             .h(Heights::ROW)
@@ -1164,12 +1264,44 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
             .child(dot(tp.purple, 9.0))
             .child(dot(tp.amber, 9.0))
             .child(dot(tp.red, 9.0));
-        let name: &'static str = id;
+
+        let mut title_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(Space::XS)
+            .center_y()
+            .child(
+                text(label.clone())
+                    .font(k.ty.ui_medium)
+                    .color(if active { p.text } else { p.muted })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(if active {
+                icon(&widgets::CHECK, 13.0).color(p.accent)
+            } else {
+                el()
+            });
+        if is_custom {
+            let del_id = id.clone();
+            title_row = title_row.child(
+                icon_btn(&widgets::TRASH, &format!("Delete custom theme {label}"))
+                    .on_press(move |s: &mut AppState| {
+                        s.send(Command::DeleteCustomTheme { id: del_id.clone() });
+                    })
+                    .build(k)
+                    .key(format!("theme-delete-{id}")),
+            );
+        }
+
+        let choose_id = id.clone();
         swatches = swatches.child(
             col()
                 .key(format!("theme-card-{id}"))
                 .role("button")
                 .label(format!("Theme {label}"))
+                .help(format!("Apply the {label} theme"))
                 .a11y_selected(active)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
@@ -1184,28 +1316,53 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 )
                 .hover(p.hover())
                 .press(p.press())
-                .on_press(move |s: &mut AppState| choose_theme(s, name))
+                .on_press(move |s: &mut AppState| choose_theme(s, choose_id.clone()))
                 .child(preview)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(Space::XS)
-                        .center_y()
-                        .child(
-                            text(label.to_string())
-                                .font(k.ty.ui_medium)
-                                .color(if active { p.text } else { p.muted })
-                                .grow(1.0),
-                        )
-                        .child(if active {
-                            icon(&widgets::CHECK, 13.0).color(p.accent)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(text(id.to_string()).font(k.ty.small).color(p.faint)),
+                .child(title_row),
         );
     }
+
+    let theme_controls = row()
+        .key("theme-actions")
+        .w_full()
+        .gap(Space::MD)
+        .center_y()
+        .child(
+            Button::new("Import theme\u{2026}")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&widgets::IMPORT)
+                .help("Import a theme JSON file into config/themes")
+                .on_press(import_theme_dialog)
+                .build(k)
+                .key("theme-import"),
+        )
+        .child(
+            Button::new("New theme template")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .icon(&widgets::PLUS)
+                .help("Create an editable theme JSON template in config/themes")
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.send(Command::CreateCustomThemeTemplate);
+                    toast_info(s, tx, "Creating a theme template\u{2026}");
+                })
+                .build(k)
+                .key("theme-template"),
+        )
+        .child(
+            Button::new("Reload")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .icon(&widgets::REFRESH)
+                .help("Reload custom themes from config/themes")
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.send(Command::ReloadCustomThemes);
+                    toast_info(s, tx, "Reloading custom themes\u{2026}");
+                })
+                .build(k)
+                .key("theme-reload"),
+        );
 
     let lib_idx = if st.library_view == ItemView::Box {
         1
@@ -1260,9 +1417,10 @@ fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     k,
                     p,
                     "Theme",
-                    "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte). The choice is saved in settings and applies to every screen immediately.",
+                    "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes. The choice is saved in settings and applies to every screen immediately. Custom themes live in config/themes/*.json using the same palette tokens (name, light, bg, panel, panel_deep, card, card_hover, field, border, border_soft, text, muted, faint, accent, accent_soft, purple, amber, red); import a JSON file, start from the template, or reload without restarting.",
                 ))
-                .child(swatches),
+                .child(swatches)
+                .child(theme_controls),
         )
         .child(
             card(p)
@@ -1442,7 +1600,7 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
             k,
             p,
             "User interface",
-            "Window, widgets, dock workspace and dialogs.",
+            "Window, widgets, dock workspace, dialogs and theme palettes.",
             &[
                 ("Rune", "MIT", "UI framework"),
                 ("rune-kit", "MIT", "Widgets, dock workspace and dialogs"),
@@ -1594,7 +1752,7 @@ fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 ),
         )
         .child(
-            text("Settings are stored in config/settings.json beside the executable. Built-in palettes: graphite, macchiato, mocha, frappe, latte.")
+            text("Settings are stored in config/settings.json beside the executable. Built-in palettes (graphite, macchiato, mocha, frappe, latte) can be extended with custom themes in config/themes/.")
                 .font(k.ty.small)
                 .color(p.faint)
                 .wrap()

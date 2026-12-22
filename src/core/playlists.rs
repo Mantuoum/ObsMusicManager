@@ -20,52 +20,18 @@ pub fn normalize_scene(scene: Option<String>) -> Option<String> {
     })
 }
 
-fn name_taken(playlists: &[Playlist], name: &str, except: Option<PlaylistId>) -> bool {
-    playlists
-        .iter()
-        .any(|p| Some(p.id) != except && p.name.eq_ignore_ascii_case(name))
-}
-
-/// Trimmed, non-empty, unique (case-insensitive) playlist name. Falls back to
-/// `fallback` and appends " 2", " 3", … when taken.
-pub fn unique_playlist_name(
-    playlists: &[Playlist],
-    wanted: &str,
-    fallback: &str,
-    except: Option<PlaylistId>,
-) -> String {
-    let trimmed = wanted.trim();
-    let base = if trimmed.is_empty() {
-        fallback
-    } else {
-        trimmed
-    }
-    .to_string();
-    if !name_taken(playlists, &base, except) {
-        return base;
-    }
-    let mut n = 2u32;
-    loop {
-        let candidate = format!("{base} {n}");
-        if !name_taken(playlists, &candidate, except) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
 /// Ensure the single playlist that owns `scene` exists; returns `(id, created)`.
 ///
 /// Every OBS scene has exactly one playlist, so there is no unbound state: a blank
 /// scene name yields `None`, and a scene that already has a playlist returns that
 /// playlist unchanged (`created = false`, the first owner wins). A new playlist gets
-/// id = max + 1, a unique name (from `wanted_name` when given, otherwise from the
-/// scene name; "Playlist" when blank), `mode: Shuffle`, `on_enter: default_on_enter`,
-/// no items and `paused: false`.
+/// id = max + 1, `name` equal to the trimmed scene (`wanted_name` is kept for
+/// signature compatibility only and ignored), `mode: Shuffle`,
+/// `on_enter: default_on_enter`, no items and `paused: false`.
 pub fn ensure_scene_playlist(
     playlists: &mut Vec<Playlist>,
     scene: &str,
-    wanted_name: Option<&str>,
+    _wanted_name: Option<&str>,
     default_on_enter: OnEnter,
 ) -> Option<(PlaylistId, bool)> {
     let scene = normalize_scene(Some(scene.to_string()))?;
@@ -76,10 +42,7 @@ pub fn ensure_scene_playlist(
         return Some((existing.id, false));
     }
     let id = playlists.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-    let name = match wanted_name {
-        Some(wanted) => unique_playlist_name(playlists, wanted, "Playlist", None),
-        None => unique_playlist_name(playlists, &scene, "Playlist", None),
-    };
+    let name = scene.clone();
     playlists.push(Playlist {
         id,
         name,
@@ -92,18 +55,10 @@ pub fn ensure_scene_playlist(
     Some((id, true))
 }
 
-/// Rename a playlist. Empty names become "Playlist"; duplicate names get a numeric
-/// suffix. Returns true when the name actually changed.
-pub fn rename_playlist(playlists: &mut [Playlist], id: PlaylistId, name: &str) -> bool {
-    let Some(idx) = playlists.iter().position(|p| p.id == id) else {
-        return false;
-    };
-    let new_name = unique_playlist_name(playlists, name, "Playlist", Some(id));
-    if playlists[idx].name == new_name {
-        return false;
-    }
-    playlists[idx].name = new_name;
-    true
+/// Retired: playlist names always equal their scene, so a rename is ignored.
+/// Kept as a compatibility no-op that always returns `false`.
+pub fn rename_playlist(_playlists: &mut [Playlist], _id: PlaylistId, _name: &str) -> bool {
+    false
 }
 
 /// Add track ids to a playlist, preserving order. Unknown track ids (not in the
@@ -255,8 +210,10 @@ pub fn apply_mode_change<F: Fn(TrackId) -> bool>(
 ///   belongs to exactly one OBS scene;
 /// - scene bindings are unique: the first playlist for a scene keeps it, later
 ///   duplicates are dropped;
-/// - scene names are trimmed; `mode`, `on_enter`, `paused` and `items` are left as
-///   they are (items are pruned by the core against the library).
+/// - scene names are trimmed and each playlist's `name` is set to its trimmed
+///   scene (playlist name = scene; custom names are not kept);
+/// - `mode`, `on_enter`, `paused` and `items` are left as they are (items are
+///   pruned by the core against the library).
 pub fn normalize_playlists(playlists: &mut Vec<Playlist>) {
     let mut seen_ids = HashSet::new();
     let mut seen_scenes = HashSet::new();
@@ -270,6 +227,7 @@ pub fn normalize_playlists(playlists: &mut Vec<Playlist>) {
         if !seen_scenes.insert(scene.clone()) {
             return false;
         }
+        p.name = scene.clone();
         p.scene = Some(scene);
         true
     });
@@ -358,43 +316,34 @@ mod tests {
     }
 
     #[test]
-    fn ensure_scene_playlist_name_fallback_and_uniqueness() {
-        let mut pls = vec![pl(1, "Scene 1", Some("Other"), &[])];
-        let (a, _) = ensure_scene_playlist(&mut pls, "Scene 1", None, OnEnter::Fresh).unwrap();
+    fn ensure_scene_playlist_is_named_after_the_scene_and_ignores_wanted_name() {
+        let mut pls = vec![pl(1, "Old Name", Some("Other"), &[])];
+        let (a, _) = ensure_scene_playlist(&mut pls, " Scene 1 ", None, OnEnter::Fresh).unwrap();
         let (b, _) =
             ensure_scene_playlist(&mut pls, "Scene 2", Some("  "), OnEnter::Fresh).unwrap();
         let (c, _) =
-            ensure_scene_playlist(&mut pls, "Scene 3", Some("Scene 1"), OnEnter::Fresh).unwrap();
+            ensure_scene_playlist(&mut pls, "Scene 3", Some("Custom"), OnEnter::Fresh).unwrap();
         let name = |pls: &[Playlist], id| pls.iter().find(|p| p.id == id).unwrap().name.clone();
-        assert_eq!(name(&pls, a), "Scene 1 2", "scene name collision suffixed");
-        assert_eq!(
-            name(&pls, b),
-            "Playlist",
-            "blank custom name falls back to Playlist"
-        );
+        assert_eq!(name(&pls, a), "Scene 1", "name is the trimmed scene");
+        assert_eq!(name(&pls, b), "Scene 2", "blank wanted name is ignored");
         assert_eq!(
             name(&pls, c),
-            "Scene 1 3",
-            "custom name is trimmed and deduped"
+            "Scene 3",
+            "custom wanted name is ignored; name = scene"
         );
-        let _ = (b, c);
     }
 
     #[test]
-    fn rename_playlist_rules() {
-        let mut pls = vec![pl(1, "A", None, &[]), pl(2, "B", None, &[])];
-        assert!(rename_playlist(&mut pls, 1, "  Chill "));
-        assert_eq!(pls[0].name, "Chill");
-        assert!(
-            !rename_playlist(&mut pls, 1, "Chill"),
-            "same name is a no-op"
-        );
-        assert!(rename_playlist(&mut pls, 1, "b"), "collision gets a suffix");
-        assert_eq!(pls[0].name, "b 2");
+    fn rename_playlist_is_a_retired_noop() {
+        let mut pls = vec![
+            pl(1, "Scene A", Some("Scene A"), &[]),
+            pl(2, "B", None, &[]),
+        ];
+        assert!(!rename_playlist(&mut pls, 1, "  Chill "));
+        assert!(!rename_playlist(&mut pls, 1, ""));
+        assert!(!rename_playlist(&mut pls, 42, "X"));
+        assert_eq!(pls[0].name, "Scene A", "name stays tied to the scene");
         assert_eq!(pls[1].name, "B", "other playlist untouched");
-        assert!(rename_playlist(&mut pls, 1, "   "));
-        assert_eq!(pls[0].name, "Playlist");
-        assert!(!rename_playlist(&mut pls, 42, "X"), "unknown id");
     }
 
     // ------------------------------------------------------------ items
@@ -705,12 +654,16 @@ mod tests {
             vec![1, 4],
             "unbound and duplicate-scene/duplicate-id playlists are dropped"
         );
-        assert_eq!(pls[0].name, "A", "first occurrence of duplicate id kept");
+        assert_eq!(
+            pls[0].name, "Scene 1",
+            "name is overwritten with the trimmed scene"
+        );
         assert_eq!(pls[0].scene.as_deref(), Some("Scene 1"), "trimmed");
         assert_eq!(pls[0].items, vec![1, 2]);
         assert_eq!(pls[0].mode, PlaybackMode::Ordered);
         assert_eq!(pls[0].on_enter, OnEnter::Resume);
         assert!(pls[0].paused);
+        assert_eq!(pls[1].name, "Scene 2", "old custom name replaced by scene");
         assert_eq!(
             pls[1].scene.as_deref(),
             Some("Scene 2"),
@@ -730,6 +683,7 @@ mod tests {
         normalize_playlists(&mut pls);
         let ids: Vec<PlaylistId> = pls.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![2]);
+        assert_eq!(pls[0].name, "Scene 2");
         assert_eq!(pls[0].scene.as_deref(), Some("Scene 2"));
     }
 

@@ -1,9 +1,9 @@
 //! Transport bar, status bar and the activity-log dialog.
 
-use rune::{col, el, icon, row, text, El};
+use rune::{col, el, icon, row, text, Cursor, El};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Slider, Spinner,
+    Button, ButtonVariant, ControlSize, Dialog, IconButtonVariant, Kit, SegmentedControl,
+    SegmentedLook, Slider, Spinner,
 };
 
 use super::theme::{Heights, Pal, Radius, Space};
@@ -52,7 +52,10 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         subtitle_parts.push(scene.clone());
     }
     if let Some(pl) = playing_pl {
-        subtitle_parts.push(pl.name.clone());
+        // The core keeps one playlist per scene, named after the scene, so don't repeat it.
+        if !subtitle_parts.iter().any(|part| part == &pl.name) {
+            subtitle_parts.push(pl.name.clone());
+        }
     }
     let subtitle = if subtitle_parts.is_empty() {
         "No active scene playlist".to_string()
@@ -76,15 +79,12 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .help(title),
         );
-    if pb.state == PlayState::Paused && !nothing {
-        title_row = title_row.child(paused_pill(k, p));
-    }
     if let Some(err) = &pb.last_error {
         title_row = title_row.child(
             row()
                 .key("transport-error")
-                .role("status")
-                .label(format!("Playback error: {err}"))
+                .role("button")
+                .label(format!("Playback error: {err}. Open the activity log."))
                 .shrink()
                 .gap(Space::XS)
                 .px(Space::SM)
@@ -93,14 +93,18 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .radius(Radius::SM)
                 .fill(p.red.alpha(0.16))
                 .border(1.0, p.red.alpha(0.55))
-                .help(err.clone())
+                .hover(p.hover())
+                .press(p.press())
+                .cursor(Cursor::Pointer)
+                .focusable(true)
+                .help(format!("{err}\nClick to open the activity log"))
+                .on_press(|s: &mut AppState| s.log_open = true)
                 .child(icon(&widgets::WARNING, 11.0).color(p.red_text()))
-                .child(text("Error").font(k.ty.small_medium).color(p.red_text()))
                 .child(
-                    text(widgets::shorten(err, 28))
-                        .font(k.ty.small)
+                    text("Playback error")
+                        .font(k.ty.small_medium)
                         .color(p.red_text())
-                        .truncate(),
+                        .nowrap(),
                 ),
         );
     }
@@ -204,8 +208,27 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let mode = active_pl.map(|pl| pl.mode).unwrap_or(PlaybackMode::Shuffle);
     let mode_idx = if mode == PlaybackMode::Ordered { 1 } else { 0 };
     let mode_pick_id = active_id;
+    // Selected segment: accent fill with a high-contrast ink (dark blue on light themes so
+    // latte stays readable; bg ink on dark themes). Unselected/hovered inks stay legible on the
+    // recessed track.
+    let mode_fill = if p.light { p.accent_text() } else { p.accent };
+    let mode_ink = p.bg;
+    let mode_look = SegmentedLook {
+        track_fill: p.panel_deep,
+        track_border_width: 0.0,
+        track_border_color: p.border,
+        indicator_fill: mode_fill,
+        indicator_border_width: 0.0,
+        indicator_border_color: mode_fill,
+        active_ink: p.text,
+        inactive_ink: p.muted,
+        flat: true,
+    };
     let mode_seg = SegmentedControl::new(&["Shuffle", "Ordered"], Some(mode_idx))
         .label("Playlist mode")
+        .look(mode_look)
+        .segment_active_tint(0, mode_fill, mode_ink)
+        .segment_active_tint(1, mode_fill, mode_ink)
         .on_pick(move |s: &mut AppState, i, _| {
             if let Some(id) = mode_pick_id {
                 let mode = if i == 1 {
@@ -225,9 +248,10 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     } else {
         (&widgets::PLAY, "Play")
     };
-    let play_btn = IconButton::new(play_icon)
-        .label(play_label)
-        .help(format!("{play_label} (Space, Ctrl+Alt+P)"))
+    let play_btn = transport_icon_btn(play_icon, play_label)
+        .help(format!(
+            "{play_label} (shortcuts are configurable in File \u{2192} Keyboard shortcuts)"
+        ))
         .variant(IconButtonVariant::Contrast)
         .disabled(!has_live)
         .on_press(|s: &mut AppState| s.send(Command::TogglePause))
@@ -240,7 +264,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .gap(Space::SM)
         .center_y()
         .child(
-            icon_btn_ghost(&widgets::PREV, "Previous track")
+            transport_icon_btn(&widgets::PREV, "Previous track")
                 .disabled(!has_live)
                 .on_press(|s: &mut AppState| s.send(Command::Prev))
                 .build(k)
@@ -248,14 +272,14 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         )
         .child(play_btn)
         .child(
-            icon_btn_ghost(&widgets::STOP, "Stop")
+            transport_icon_btn(&widgets::STOP, "Stop")
                 .disabled(!has_live)
                 .on_press(|s: &mut AppState| s.send(Command::Stop))
                 .build(k)
                 .key("transport-stop"),
         )
         .child(
-            icon_btn_ghost(&widgets::NEXT, "Next track")
+            transport_icon_btn(&widgets::NEXT, "Next track")
                 .disabled(!has_live)
                 .on_press(|s: &mut AppState| s.send(Command::Next))
                 .build(k)

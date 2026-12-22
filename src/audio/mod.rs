@@ -41,6 +41,36 @@
 //!   or advancing `frames_played`; `Play` keeps the gate as-is, while `Stop`,
 //!   a completed voice and `SetDevice` return the mixer to an unpaused idle.
 //!   Send `SetPaused(false)` to resume.
+//! - The pause gate is an output gain in `0..=1` independent of volume and of
+//!   the voice fade-in/out envelopes (`output = voice * volume * envelope *
+//!   gate`). `SetPaused(bool)` sets it instantly (gate `0` / `1`) and cancels
+//!   any gate fade. `FadePause { duration_ms }` ramps the gate linearly from
+//!   its current level to `0` over `N = duration_ms * SAMPLE_RATE / 1000`
+//!   frames while still consuming audio, then holds the voice paused (render
+//!   silence, no consumption, `frames_played` frozen) without emitting
+//!   `TrackEnded`; once the gate reaches `0` (possibly mid-chunk) the rest of
+//!   that chunk is silence and the voice is not consumed further.
+//!   `duration_ms == 0` behaves like `SetPaused(true)`; with no voice or
+//!   already held paused it safely stays held paused. `FadeResume
+//!   { duration_ms }` unfreezes the voice and ramps the gate from its current
+//!   level (`0` when held paused) up to `1` over `N` frames while consuming
+//!   audio normally; `0` behaves like `SetPaused(false)`. Reversing direction
+//!   mid-fade (or repeating a same-direction fade) starts linearly from the
+//!   current gate level, so the output never jumps. `FadeResume` with no
+//!   voice settles the gate to `1` (unpaused); it is a no-op when already at
+//!   full gate.
+//! - Gate-fade interactions: `Stop` / `FadeOut` cancel any gate-fade intent
+//!   (a held pause still ends the voice immediately; otherwise the voice
+//!   fades/stops normally and emits `TrackEnded` once). `Play` cancels a gate
+//!   fade and starts at gate `1` when unpaused, or keeps gate `0` when held
+//!   paused. `Transition` cancels a gate fade (unpaused gate `1`, held paused
+//!   gate `0`; a pending voice waits while paused). A natural EOF during a
+//!   fade-pause still ends the voice and emits `TrackEnded` once. Every voice
+//!   end (`TrackEnded` or silent drop), `SetDevice`, device failure and idle
+//!   `Stop`/`FadeOut` reset the gate and pause state so no stale gate dims
+//!   future playback. `frames_played` advances only for frames actually
+//!   rendered: it advances during the fade to silence, freezes at held pause
+//!   and continues from the same frame on resume.
 //! - `SetVolume` is clamped to 0..=1 (non-finite values are ignored) and ramps
 //!   over one 5 ms chunk.
 //! - `FadeOut { duration_ms }` is a customizable `Stop` (`Stop` stays a 10 ms
@@ -118,7 +148,21 @@ pub enum AudioCommand {
     /// Fade out and stop the voice; emits `AudioEvent::TrackEnded`.
     Stop,
     /// Freeze/resume consumption of the current voice (silence while paused).
+    /// Sets the pause gate instantly (0 / 1) and cancels any gate fade.
     SetPaused(bool),
+    /// Fade the output pause gate linearly to silence over `duration_ms`, then
+    /// hold the voice paused (silence, no consumption, `frames_played` frozen)
+    /// without emitting `TrackEnded`. `duration_ms == 0` behaves like
+    /// `SetPaused(true)`. Reverses smoothly from the current gate level.
+    FadePause {
+        duration_ms: u32,
+    },
+    /// Unfreeze a paused or fade-pausing voice and ramp the output pause gate
+    /// from its current level up to full over `duration_ms`, consuming audio
+    /// normally. `duration_ms == 0` behaves like `SetPaused(false)`.
+    FadeResume {
+        duration_ms: u32,
+    },
     SetVolume(f32),
     /// Open the given render endpoint id (None = Windows default). Applies to
     /// subsequent playback; may be called while idle.

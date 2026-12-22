@@ -1,15 +1,27 @@
 //! Pure library rules: tracks, local imports, YouTube entries, groups.
-//! No UI or I/O side effects beyond `Path::is_file` checks; everything is testable
-//! with plain values.
+//!
+//! The only filesystem access is in [`import_local_files`], which reads metadata and
+//! directory listings to expand folder inputs and check that paths exist. Imported files
+//! are referenced in place: they are never copied, moved or modified.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::api::{Group, GroupId, Library, Track, TrackId, TrackSource};
+use crate::api::{normalized_path, Group, GroupId, Library, Track, TrackId, TrackSource};
 use crate::source::YoutubeEntry;
 
 /// Extensions accepted by `ImportLocalFiles` (case-insensitive).
-pub const SUPPORTED_EXTENSIONS: [&str; 7] = ["mp3", "wav", "flac", "ogg", "m4a", "aac", "aiff"];
+///
+/// `aif` is the short alias of `aiff`. `mp4`/`mkv` are accepted because Symphonia is built
+/// with the `isomp4` and `mkv` features (audio tracks only are decoded). There is no `opus`
+/// entry: Symphonia has no Opus decoder.
+pub const SUPPORTED_EXTENSIONS: [&str; 10] = [
+    "mp3", "wav", "flac", "ogg", "m4a", "aac", "aiff", "aif", "mp4", "mkv",
+];
+
+/// Maximum directory nesting scanned below each directory input.
+pub const MAX_SCAN_DEPTH: usize = 32;
 
 /// Case-insensitive extension check (no filesystem access).
 pub fn is_supported_extension(path: &Path) -> bool {
@@ -43,11 +55,14 @@ fn file_stem_title(path: &Path) -> String {
 pub struct ImportOutcome {
     /// Tracks appended to the library.
     pub added: usize,
-    /// Files whose normalized path is already in the library.
+    /// Files whose normalized path is already in the library or was already added in
+    /// this import (including files reached twice through overlapping inputs).
     pub duplicates: usize,
-    /// Unsupported extensions (or a path without an extension).
+    /// Unsupported extensions (or a path without an extension), including unsupported
+    /// files found inside scanned directories.
     pub unsupported: usize,
-    /// Missing paths, directories, or non-files.
+    /// Missing paths, unreadable entries, non-file entries, or directories skipped by
+    /// the depth cap. Plain directory inputs are not counted here: they are expanded.
     pub not_files: usize,
 }
 
@@ -58,35 +73,167 @@ impl ImportOutcome {
     }
 }
 
-/// Import local audio files. Directories and non-files are ignored; duplicates are
-/// detected by normalized path; title = file stem. Files are never moved or altered.
+/// Import local audio files and/or directories. Directories are scanned recursively
+/// (nested folders and multiple roots), entries sorted case-insensitively by file name
+/// for a deterministic order. Symbolic links/junctions to directories are never
+/// followed; canonical directory paths already visited during one traversal are skipped;
+/// nesting is capped at [`MAX_SCAN_DEPTH`]. Duplicates are detected by normalized path
+/// (against the library and within the batch). Titles come from the file stem. Files are
+/// referenced by their original path: never copied, moved or altered, and paths are not
+/// canonicalized before being stored.
 pub fn import_local_files(library: &mut Library, paths: &[PathBuf]) -> ImportOutcome {
     let mut outcome = ImportOutcome::default();
+    let mut seen: HashSet<String> = library
+        .tracks
+        .iter()
+        .filter_map(|t| t.local_path())
+        .map(normalized_path)
+        .collect();
+
     for path in paths {
-        if !path.is_file() {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                outcome.not_files += 1;
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            scan_directory(path, library, &mut seen, &mut outcome);
+        } else if meta.is_file() {
+            import_file(path, library, &mut seen, &mut outcome);
+        } else {
             outcome.not_files += 1;
-            continue;
         }
-        if !is_supported_extension(path) {
-            outcome.unsupported += 1;
-            continue;
-        }
-        if library.has_local_path(path) {
-            outcome.duplicates += 1;
-            continue;
-        }
-        let id = library.next_track_id();
-        library.tracks.push(Track {
-            id,
-            source: TrackSource::Local { path: path.clone() },
-            title: file_stem_title(path),
-            channel: None,
-            duration_ms: None,
-            group_id: None,
-        });
-        outcome.added += 1;
     }
     outcome
+}
+
+/// Add one existing, supported audio file unless its normalized path was already seen.
+fn import_file(
+    path: &Path,
+    library: &mut Library,
+    seen: &mut HashSet<String>,
+    outcome: &mut ImportOutcome,
+) {
+    if !is_supported_extension(path) {
+        outcome.unsupported += 1;
+        return;
+    }
+    if !seen.insert(normalized_path(path)) {
+        outcome.duplicates += 1;
+        return;
+    }
+    let id = library.next_track_id();
+    library.tracks.push(Track {
+        id,
+        source: TrackSource::Local {
+            path: path.to_path_buf(),
+        },
+        title: file_stem_title(path),
+        channel: None,
+        duration_ms: None,
+        group_id: None,
+    });
+    outcome.added += 1;
+}
+
+enum ScanWork {
+    File(PathBuf),
+    Dir(PathBuf, usize),
+}
+
+/// Recursively expand one directory input using an explicit stack (no recursion).
+fn scan_directory(
+    root: &Path,
+    library: &mut Library,
+    seen: &mut HashSet<String>,
+    outcome: &mut ImportOutcome,
+) {
+    // Never follow a symlinked/junction root: a directory input must be a real directory.
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(_) => {}
+        Err(_) => {
+            outcome.not_files += 1;
+            return;
+        }
+    }
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<ScanWork> = vec![ScanWork::Dir(root.to_path_buf(), 0)];
+
+    while let Some(work) = stack.pop() {
+        match work {
+            ScanWork::File(path) => import_file(&path, library, seen, outcome),
+            ScanWork::Dir(dir, depth) => {
+                // Track canonical directory paths so junctions/aliases cannot loop.
+                let canonical = match fs::canonicalize(&dir) {
+                    Ok(canonical) => canonical,
+                    Err(_) => {
+                        outcome.not_files += 1;
+                        continue;
+                    }
+                };
+                if !visited_dirs.insert(canonical) {
+                    continue;
+                }
+
+                let mut entries = Vec::new();
+                match fs::read_dir(&dir) {
+                    Ok(iter) => {
+                        for entry in iter {
+                            match entry {
+                                Ok(entry) => entries.push(entry),
+                                Err(_) => outcome.not_files += 1,
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        outcome.not_files += 1;
+                        continue;
+                    }
+                }
+                // Case-insensitive name order, raw name as tie-break, so the result is
+                // deterministic on every filesystem.
+                entries.sort_by_cached_key(|entry| {
+                    let name = entry.file_name();
+                    (name.to_string_lossy().to_lowercase(), name)
+                });
+
+                // Push in reverse so the stack pops entries in sorted order (DFS).
+                for entry in entries.into_iter().rev() {
+                    let path = entry.path();
+                    let file_type = match entry.file_type() {
+                        Ok(file_type) => file_type,
+                        Err(_) => {
+                            outcome.not_files += 1;
+                            continue;
+                        }
+                    };
+                    if file_type.is_symlink() {
+                        // Follow a symlink only when it points at a regular file;
+                        // symlinked directories/junctions are never descended.
+                        match fs::metadata(&path) {
+                            Ok(meta) if meta.is_file() => stack.push(ScanWork::File(path)),
+                            Ok(_) => {}
+                            Err(_) => outcome.not_files += 1,
+                        }
+                    } else if file_type.is_dir() {
+                        if depth + 1 > MAX_SCAN_DEPTH {
+                            outcome.not_files += 1;
+                        } else {
+                            stack.push(ScanWork::Dir(path, depth + 1));
+                        }
+                    } else if file_type.is_file() {
+                        stack.push(ScanWork::File(path));
+                    } else {
+                        outcome.not_files += 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Add one YouTube track (dedupe by exact trimmed URL). Returns the new id, or `None`
@@ -328,14 +475,73 @@ mod tests {
         }
     }
 
+    fn try_create_dir_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// Windows directory junctions (mount points) need no special privilege.
+    fn try_create_dir_junction(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
     #[test]
     fn supported_extensions_are_case_insensitive() {
         for name in [
-            "a.mp3", "b.WAV", "c.Flac", "d.ogg", "e.m4a", "f.AAC", "g.aiff",
+            "a.mp3", "b.WAV", "c.Flac", "d.ogg", "e.m4a", "f.AAC", "g.aiff", "h.AIF", "i.mp4",
+            "j.MKV",
         ] {
             assert!(is_supported_extension(Path::new(name)), "{name}");
         }
-        for name in ["a.txt", "b.mp4", "c", "d.mp3.bak", "e.opus", "f.jpg"] {
+        assert_eq!(SUPPORTED_EXTENSIONS.len(), 10);
+        for ext in SUPPORTED_EXTENSIONS {
+            assert!(is_supported_extension(&PathBuf::from(format!("x.{ext}"))));
+            assert!(is_supported_extension(&PathBuf::from(format!(
+                "x.{}",
+                ext.to_uppercase()
+            ))));
+        }
+        for name in [
+            "a.txt",
+            "c",
+            "d.mp3.bak",
+            "e.opus",
+            "f.jpg",
+            "g.webm",
+            "h.aiff2",
+        ] {
             assert!(!is_supported_extension(Path::new(name)), "{name}");
         }
     }
@@ -367,8 +573,11 @@ mod tests {
         assert_eq!(out.added, 2);
         assert_eq!(out.duplicates, 1);
         assert_eq!(out.unsupported, 1);
-        assert_eq!(out.not_files, 2);
-        assert_eq!(out.skipped(), 4);
+        assert_eq!(
+            out.not_files, 1,
+            "only the missing file; directories expand"
+        );
+        assert_eq!(out.skipped(), 3);
         assert_eq!(lib.tracks.len(), 2);
         assert_eq!(lib.tracks[0].title, "Song One");
         assert_eq!(lib.tracks[1].title, "second");
@@ -379,7 +588,7 @@ mod tests {
             TrackSource::Local { path: f1.clone() }
         );
 
-        // Re-importing in any case / separator style is a duplicate.
+        // Re-importing in other case / separator style is a duplicate.
         let out2 = import_local_files(
             &mut lib,
             &[PathBuf::from(f1.to_string_lossy().to_uppercase())],
@@ -394,6 +603,278 @@ mod tests {
         assert_eq!(lib.tracks.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_scans_nested_directories_and_multiple_roots_deterministically() {
+        let root = temp_dir("recursive");
+        let dir_a = root.join("albums");
+        let dir_b = root.join("singles");
+        fs::create_dir_all(dir_a.join("sub1").join("deep")).unwrap();
+        fs::create_dir_all(dir_a.join("sub2")).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        for (path, bytes) in [
+            (dir_a.join("a_root.mp3"), b"a".as_slice()),
+            (dir_a.join("B_root.wav"), b"b".as_slice()),
+            (dir_a.join("notes.txt"), b"x".as_slice()),
+            (dir_a.join("sub1").join("b.mp3"), b"c".as_slice()),
+            (
+                dir_a.join("sub1").join("deep").join("c.flac"),
+                b"d".as_slice(),
+            ),
+            (dir_a.join("sub2").join("d.ogg"), b"e".as_slice()),
+            (dir_b.join("y.mp3"), b"f".as_slice()),
+            (dir_b.join("x.m4a"), b"g".as_slice()),
+        ] {
+            fs::write(&path, bytes).unwrap();
+        }
+
+        let mut lib = Library::default();
+        let out = import_local_files(&mut lib, &[dir_a.clone(), dir_b.clone()]);
+        assert_eq!(out.added, 7);
+        assert_eq!(out.unsupported, 1, "notes.txt inside the folder is counted");
+        assert_eq!(out.duplicates, 0);
+        assert_eq!(out.not_files, 0, "directory inputs are not not_files");
+        let titles: Vec<&str> = lib.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["a_root", "B_root", "b", "c", "d", "x", "y"],
+            "case-insensitive name order, depth-first, roots in input order"
+        );
+        let stored: Vec<PathBuf> = lib
+            .tracks
+            .iter()
+            .map(|t| t.local_path().unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                dir_a.join("a_root.mp3"),
+                dir_a.join("B_root.wav"),
+                dir_a.join("sub1").join("b.mp3"),
+                dir_a.join("sub1").join("deep").join("c.flac"),
+                dir_a.join("sub2").join("d.ogg"),
+                dir_b.join("x.m4a"),
+                dir_b.join("y.mp3"),
+            ],
+            "stored paths are the original references, not canonicalized"
+        );
+        // Source files stayed where they were, with unchanged contents.
+        assert_eq!(
+            fs::read(dir_a.join("sub1").join("deep").join("c.flac")).unwrap(),
+            b"d"
+        );
+        assert_eq!(fs::read(dir_a.join("notes.txt")).unwrap(), b"x");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_dedupes_across_roots_folders_and_direct_file_inputs() {
+        let root = temp_dir("dedupe");
+        let folder = root.join("folder");
+        let sub = folder.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let a = folder.join("a.mp3");
+        let b = sub.join("b.wav");
+        fs::write(&a, b"").unwrap();
+        fs::write(&b, b"").unwrap();
+
+        // Direct file first, then its containing folder in the same batch.
+        let mut lib = Library::default();
+        let out = import_local_files(&mut lib, &[a.clone(), folder.clone()]);
+        assert_eq!(out.added, 2);
+        assert_eq!(
+            out.duplicates, 1,
+            "a.mp3 reached directly and through the folder scan"
+        );
+        assert_eq!(out.unsupported, 0);
+        assert_eq!(out.not_files, 0);
+        assert_eq!(lib.tracks.len(), 2);
+        assert_eq!(lib.tracks[0].local_path(), Some(a.as_path()));
+        assert_eq!(lib.tracks[1].local_path(), Some(b.as_path()));
+
+        // Re-importing the same folder hits every file as a duplicate.
+        let out = import_local_files(&mut lib, std::slice::from_ref(&folder));
+        assert_eq!(out.added, 0);
+        assert_eq!(out.duplicates, 2);
+        assert_eq!(out.skipped(), 2);
+
+        // The same folder twice in one batch dedupes the second pass too.
+        let mut lib_twice = Library::default();
+        let out = import_local_files(&mut lib_twice, &[folder.clone(), folder.clone()]);
+        assert_eq!(out.added, 2);
+        assert_eq!(out.duplicates, 2);
+        assert_eq!(lib_twice.tracks.len(), 2);
+
+        // Overlapping roots in one batch: the nested folder's file dedupes.
+        let mut lib2 = Library::default();
+        let out = import_local_files(&mut lib2, &[folder.clone(), sub.clone()]);
+        assert_eq!(out.added, 2);
+        assert_eq!(out.duplicates, 1);
+        assert_eq!(lib2.tracks.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_stores_original_path_reference_and_never_touches_files() {
+        let root = temp_dir("path-ref");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let real = root.join("Song One.MP3");
+        fs::write(&real, b"original-bytes").unwrap();
+        let before: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+
+        // Direct input with a `..` component must be stored verbatim (not canonicalized).
+        let weird = sub.join("..").join("Song One.MP3");
+        assert_ne!(weird, real);
+        let mut lib = Library::default();
+        let out = import_local_files(&mut lib, std::slice::from_ref(&weird));
+        assert_eq!(out.added, 1);
+        assert_eq!(
+            lib.tracks[0].source,
+            TrackSource::Local { path: weird },
+            "stored path is the input path, not a canonicalized or copied one"
+        );
+        assert_eq!(lib.tracks[0].title, "Song One");
+        // File still exists at its original location with unchanged contents.
+        assert_eq!(fs::read(&real).unwrap(), b"original-bytes");
+        let mut after: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let mut before_sorted = before;
+        before_sorted.sort();
+        after.sort();
+        assert_eq!(
+            before_sorted, after,
+            "no files copied or created beside the original"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_missing_and_unusable_paths_are_counted_without_panicking() {
+        let root = temp_dir("missing");
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let mut lib = Library::default();
+        let out = import_local_files(
+            &mut lib,
+            &[
+                root.join("does-not-exist.mp3"),
+                root.join("missing-dir").join("also-missing.wav"),
+                empty.clone(),
+                root.join("no-such-folder"),
+            ],
+        );
+        assert_eq!(out.added, 0);
+        assert_eq!(out.not_files, 3);
+        assert_eq!(out.unsupported, 0);
+        assert_eq!(out.duplicates, 0);
+        assert_eq!(out.skipped(), 3);
+        assert!(lib.tracks.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_never_follows_directory_symlinks_or_loops() {
+        let root = temp_dir("symlink-loop");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let song = real.join("song.mp3");
+        fs::write(&song, b"tone").unwrap();
+        let loop_link = real.join("loop");
+        let created = try_create_dir_symlink(&real, &loop_link);
+        // Symlinks need a privilege on Windows; junctions do not, so fall back to a
+        // self-referencing junction to exercise the loop guard there.
+        let junction_link = real.join("loop-junction");
+        let created_junction = !created && try_create_dir_junction(&real, &junction_link);
+
+        let mut lib = Library::default();
+        let out = import_local_files(&mut lib, std::slice::from_ref(&real));
+        assert_eq!(out.added, 1);
+        assert_eq!(out.duplicates, 0, "no symlink loop expansion");
+        assert_eq!(out.unsupported, 0);
+        assert_eq!(out.not_files, 0);
+        assert_eq!(lib.tracks.len(), 1);
+        assert_eq!(
+            lib.tracks[0].source,
+            TrackSource::Local { path: song.clone() }
+        );
+
+        if created_junction {
+            // A junction root may resolve to its target, but the junction cycle inside it
+            // must never be re-entered.
+            let mut libj = Library::default();
+            let outj = import_local_files(&mut libj, std::slice::from_ref(&junction_link));
+            assert!(outj.added <= 1);
+            assert_eq!(outj.duplicates, 0);
+            assert_eq!(libj.tracks.len(), outj.added);
+        }
+
+        if created {
+            // A symlinked directory input is not followed either.
+            let mut lib2 = Library::default();
+            let out2 = import_local_files(&mut lib2, std::slice::from_ref(&loop_link));
+            assert_eq!(out2.added, 0);
+            assert_eq!(out2.not_files, 0);
+            assert!(lib2.tracks.is_empty());
+
+            // A symlink pointing at a regular file is still a valid file reference.
+            let file_link = root.join("link.mp3");
+            if try_create_file_symlink(&song, &file_link) {
+                let mut lib3 = Library::default();
+                let out3 = import_local_files(&mut lib3, std::slice::from_ref(&file_link));
+                assert_eq!(out3.added, 1);
+                assert_eq!(
+                    lib3.tracks[0].source,
+                    TrackSource::Local {
+                        path: file_link.clone()
+                    }
+                );
+            }
+        }
+        // When the environment cannot create symlinks (Windows without privilege), the
+        // plain-directory half above still runs; cycle safety is also enforced by the
+        // canonical-path visited set and the depth cap.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_depth_cap_skips_very_deep_directories() {
+        let root = temp_dir("depth");
+        fs::write(root.join("top.mp3"), b"").unwrap();
+        // One shared chain of short names: a shallow file at depth 5 and a too-deep file
+        // past MAX_SCAN_DEPTH.
+        let mut shallow_dir = root.clone();
+        for _ in 0..5 {
+            shallow_dir = shallow_dir.join("d");
+        }
+        fs::create_dir_all(&shallow_dir).unwrap();
+        fs::write(shallow_dir.join("shallow.mp3"), b"").unwrap();
+
+        let mut deep_dir = root.clone();
+        for _ in 0..(MAX_SCAN_DEPTH + 2) {
+            deep_dir = deep_dir.join("d");
+        }
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::write(deep_dir.join("too-deep.mp3"), b"").unwrap();
+
+        let mut lib = Library::default();
+        let out = import_local_files(&mut lib, std::slice::from_ref(&root));
+        assert_eq!(out.added, 2);
+        assert_eq!(out.unsupported, 0);
+        assert_eq!(out.duplicates, 0);
+        assert_eq!(out.not_files, 1, "over-deep directory skipped and counted");
+        let titles: Vec<&str> = lib.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["shallow", "top"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

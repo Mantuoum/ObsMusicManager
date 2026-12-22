@@ -5,7 +5,7 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 2. The behaviour contract is [`SPEC.md`](SPEC.md);
+**Status:** MVP, review round 3. The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
 ## Build & run
@@ -30,13 +30,19 @@ The first build compiles Rune from git and takes a while (5–15+ minutes); late
    **Set up OBS source**. The app creates (or reuses) an Audio Input Capture source named
    *Scene Music* on the `CABLE Output` device, turns its monitoring off, and adds it to every scene
    so music keeps playing across scene switches.
-3. **Library:** *Import* local audio files and/or *Add URL* for YouTube videos or playlists.
-   Organize tracks into groups, select one or more tracks, and add them to a scene's playlist with
-   **Add selected** or by dragging them onto the Scene Playlist panel.
+3. **Library:** *Import* local audio files, *Import folder* for a whole folder (scanned
+   recursively), or drag files/folders onto the window. Only the path reference is stored in
+   `config/library.json` — files are never copied or moved, and playback streams from the
+   original location. Supported formats: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF and
+   MP4/MKV audio containers (no Opus); duplicates are skipped. You can also *Add URL* for
+   YouTube videos or playlists. Organize tracks into groups, select one or more tracks, and
+   add them to a scene's playlist with **Add selected** or by dragging them onto the Scene
+   Playlist panel.
 4. **Scenes:** every OBS scene gets its own playlist automatically (an empty playlist plays
-   silence). In the Scenes panel pick the scene to edit (default = the live scene), rename its
-   playlist if you like, add tracks, and choose what happens when the scene becomes active (fresh
-   track, resume, restart). Shuffle/Ordered and pause live in the transport bar.
+   silence). The playlist is always named after its scene and cannot be renamed. In the
+   Scenes panel pick the scene to edit (default = the live scene), add tracks, and choose
+   what happens when the scene becomes active (fresh track, resume, restart). Shuffle/Ordered
+   and pause live in the transport bar.
 5. **Hear it (optional):** nothing plays on your speakers. To listen locally, right-click the
    *Scene Music* source in OBS → Advanced Audio Properties → Audio Monitoring → *Monitor and Output*
    (set it back to *Monitor Off* to keep it stream-only). Discord screen shares still only hear the
@@ -49,10 +55,11 @@ The first build compiles Rune from git and takes a while (5–15+ minutes); late
 ### Layout variants
 
 The panels are a Rune dock workspace: drag panes to redock or split, click a pane to select it
-(accent outline), then press `~` or **Docks → Fullscreen selected pane** to maximize/restore it.
-The minimum pane width is 220 px. **Docks → Reset docks** restores the default. The default layout
-is **V2 — Scenes first**; any saved layout wins, and `OMM_UI_LAYOUT=v1|v2|v3|v4` picks a different
-default/reset preset:
+(accent outline), then press `~` (the unshifted backquote key; configurable) or
+**Docks → Fullscreen selected pane** to maximize/restore it. Pane selection and the minimum
+pane width (220 px) are unchanged. **Docks → Reset docks** restores the default. The default
+layout is **V2 — Scenes first**; any saved layout wins, and `OMM_UI_LAYOUT=v1|v2|v3|v4` picks a
+different default/reset preset:
 
 | Variant | Shape | Snapshot |
 | --- | --- | --- |
@@ -63,46 +70,87 @@ default/reset preset:
 
 ### Keyboard shortcuts
 
-File → **Keyboard shortcuts** opens the in-app list (with a Play/Pause button).
+File → **Keyboard shortcuts** (default `F2`) opens the in-app screen (with a Play/Pause
+button). Every non-media shortcut is configurable: click **Change**, press the key
+combination (**Esc** cancels recording), and it saves immediately. Invalid combinations,
+conflicts with another enabled action, unmodified global shortcuts and `Esc` are rejected
+with an inline error. The Global Play/Pause row has an **Enabled** switch, and **Reset to
+defaults** restores the bindings below. Global registration errors appear on the screen and
+as an error toast. Hardware media keys are fixed and not rebindable.
 
-| Key | Action |
+| Default binding | Action |
 | --- | --- |
 | `Space` (window focused) | Play / pause |
 | `Ctrl+Alt+P` (global, works while hidden to tray) | Play / pause |
-| Media Play/Pause · Next · Previous | Play/pause · next · previous |
-| `~` | Maximize / restore the selected pane |
+| Media Play/Pause · Next · Previous (fixed) | Play/pause · next · previous |
+| `Ctrl+Left` · `Ctrl+Right` | Previous · next track |
+| `Ctrl+.` | Stop |
+| `~` (unshifted backquote `` ` ``) | Maximize / restore the selected pane |
 | `Ctrl+,` | Settings |
 | `F1` | Help |
+| `F2` | Open this Keyboard shortcuts screen |
 | `Ctrl+Q` | Quit |
-| `Esc` | Back / close overlay |
+| `Esc` (fixed) | Close overlay/dialog/log, leave screen, or clear selection |
 
-The tray icon also has Show/Hide, Play/Pause and Exit.
+`Esc` closes an open menu/dialog/log first, then leaves Settings/Help/Shortcuts back to the
+main screen, then clears the Scene Playlist item selection and the Library selection.
+Clicking blank space in the Scene Playlist or Library panel also clears the selection.
+The tray icon has Show/Hide, Play/Pause and Exit.
 
-### Views, covers & transitions
+### Views, covers, crossfades & themes
 
 - **List vs Box:** Library and Scene Playlist each switch between **List** (rows with a small
   cover thumbnail) and **Box** (a cover-card grid) in Settings → Appearance. The choice is saved.
 - **Covers:** cover art loads lazily — embedded art or a folder/stem image for local files, the
-  YouTube thumbnail for videos — and is cached under `config/covers/`. A placeholder shows while
-  a cover is missing.
-- **Scene-switch transition:** Settings → Playback offers **Cut** or **Crossfade** (default
-  500 ms, 0–2000 ms). Crossfade fades the old track out, then fades the new scene's track in; a
-  scene with no music fades out to silence. It applies to OBS scene switches only, not to track
-  changes or Next/Prev.
-- **Playlist editing:** drag rows/cards up and down (or use ↑/↓) to reorder; drag a track/card
-  (or the selection) from Library onto Scene Playlist to add it.
+  YouTube thumbnail for videos — and is cached under `config/covers/` (files are
+  `{hash16}-{size}.rgba`, read from cache across restarts). A placeholder shows while a cover is
+  missing; removing the last library track that uses a cached cover deletes its cache files.
+- **Crossfades:** Settings → Playback has a **Cut / Crossfade** choice for OBS scene
+  switches plus one shared duration (default 500 ms, 0–2000 ms). Two switches share that
+  duration: **Play / Pause** (default on — pause fades out, resume fades back in; the paused
+  voice is held silent, not skipped, and pause/resume never fire track-end) and **Track
+  changes** (default on — Next/Previous fade the old track out then the new one in; a
+  natural track end fades the next one in). `0` ms or a switch off makes the change instant.
+  Seek, device changes and failed-track skips never fade. A scene with no music fades out to
+  silence; an outgoing held-paused voice is cut silently instead of being woken.
+- **Custom themes:** Settings → Appearance lists the five built-in palettes plus custom
+  themes from `config/themes/*.json`. Use **Import theme…** to add a JSON file, **New theme
+  template** to create `config/themes/custom-theme.json` from Graphite, **Reload** to pick
+  up hand edits without restarting, and the delete button on a custom card to remove it. A
+  custom theme uses the same template as the built-ins — `name` (optional), `light`, and 16
+  `#RRGGBB` tokens: `bg`, `panel`, `panel_deep`, `card`, `card_hover`, `field`, `border`,
+  `border_soft`, `text`, `muted`, `faint`, `accent`, `accent_soft`, `purple`, `amber`,
+  `red`. The file name (lowercase letters, digits, `-`, `_`) becomes the theme id; built-in
+  ids are reserved, invalid files are skipped with a log warning, and a missing selected
+  theme falls back to Graphite.
 
-### Resource usage (measured on the dev PC, release build)
+![Settings — Appearance with built-in and custom themes](docs/screenshots/settings-appearance.png)
+
+- **Playlist editing:** drag rows/cards up and down (or use ↑/↓) to reorder; drag a track/card
+  (or the selection) from Library onto Scene Playlist to add it. Clicking an item highlights
+  it; clicking blank space or pressing `Esc` clears the selection.
+- **Custom titlebar & status:** the titlebar has a full-width 1 px bottom divider; the OBS
+  connection status lives in the status bar only (not duplicated in the Scenes panel), and
+  the Scenes cards show just the track count (`♪ Empty` / `♪ N tracks`). Toasts appear at the
+  top-right below the titlebar, wrap long messages, and dismiss on click or the close button;
+  a playback error chip shows "Playback error" (full text in its tooltip) and opens the Log.
+
+### Resource usage (measured on the dev PC, release build, review round 3)
 
 | State | Private working set | Notes |
 | --- | --- | --- |
-| Window open, streaming a local file | ~17.9 MB | flat; no track is ever buffered whole |
-| Hidden in tray, still streaming | ~18.0 MB | CPython-free, no webview; playback continues |
-| CPU while streaming | ~0.4–1.0 % of one core | sampled over 3 s windows |
+| Window open + streaming a local file | ~18.0 MB | live probe; CPU measured while capture probe active |
+| Hidden in tray + still streaming | ~18.0 MB | live probe; CPython-free, no webview; playback continues |
+| CPU while streaming | ~1.6% of one core | measured during the hidden live-probe window with the cable capture active (probe-inclusive ~1.8%) |
+
+Measured with `temp\live_probe.py` on the release exe (CPU-first, mock OBS, temp config loaded
+from v1 fixture files and migrated correctly): cable output was AUDIBLE on Scene A, SILENT on
+Scene B, then AUDIBLE again on Scene A. Private bytes were 22.3–22.4 MB and total working set
+was 64.8–65.2 MB including shared system DLLs.
 
 The UI defaults to Rune's CPU painter for the lowest memory (set `RUNE_CPU_FIRST=auto` or
 `0` to use the GPU renderer instead: ~54 MB private working set on this PC). Total working
-set is ~54 MB including shared system DLLs.
+set is ~65 MB including shared system DLLs (round 3 live probe).
 
 ### Tests
 
@@ -112,21 +160,27 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-`tests/mvp_flow.rs` drives the real core, audio mixer, decoder and OBS worker against a mock
-obs-websocket server: scene switch playback, shuffle/ordered, pause persistence, resume/restart,
-seek, OBS source setup and persistence. It expects VB-Audio Virtual Cable to be installed.
+Current verified counts: 384 library tests passed (5 ignored live YouTube) + doc tests;
+`tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
+core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
+playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
+persistence. It expects VB-Audio Virtual Cable to be installed.
 
 ## Hard requirements
 
 - **Scene-aware playback.** Switching the OBS program scene switches the playlist, with a
-  crossfade by default (configurable to Cut). A scene with no music (empty playlist) fades out and
-  stays silent.
-- **One playlist per scene**, created automatically for every OBS scene; one track can sit in
-  several scene playlists.
-- **Library.** Every imported track lives here, even when it is in no playlist. Local files are
-  referenced by path, never copied. YouTube URLs are saved as playable items and streamed; playlist
-  URLs expand into one item per video when added. Tracks can be organized into Discord-style
-  collapsible groups (library only), shown as List rows or a Box cover grid with lazy covers.
+  crossfade by default (configurable to Cut, shared duration default 500 ms). A scene with no
+  music fades out and stays silent. Play/Pause and track changes also crossfade by default
+  (each switchable in Settings → Playback).
+- **One playlist per scene**, created automatically for every OBS scene and always named after
+  the scene (no rename); one track can sit in several scene playlists.
+- **Library.** Every imported track lives here, even when it is in no playlist. Import audio
+  files or whole folders (scanned recursively) with the buttons or by dragging files/folders
+  onto the window; local files are referenced by path, never copied or moved. Supported:
+  MP3, WAV, FLAC, OGG, M4A/AAC, AIFF/AIF, MP4/MKV audio (no Opus). YouTube URLs are saved as
+  playable items and streamed; playlist URLs expand into one item per video when added.
+  Tracks can be organized into Discord-style collapsible groups (library only), shown as
+  List rows or a Box cover grid with lazy covers.
 - **Per-playlist options.** Shuffle or ordered playback (with no immediate repeat), Pause (stays
   paused until unpaused), and what happens when the scene becomes active again: fresh track
   (default), resume where it left off, or restart the playlist. Mode and pause live in the
@@ -140,14 +194,18 @@ seek, OBS source setup and persistence. It expects VB-Audio Virtual Cable to be 
 - **Tiny footprint.** Rust, no webview, no Electron. Idle in the background, a handful of MB of
   private working set.
 - **OBS-style workspace.** Panels are docks: rearranged by dragging, click a pane then press `~`
-  to fill the workspace, and **Reset docks** restores the default layout.
-- **Look and feel:** dark, compact style with five built-in palettes (Graphite, Macchiato, Mocha,
-  Frappe, Latte), built with [Rune](https://github.com/anomalyco/rune).
+  (or the configured fullscreen shortcut) to fill the workspace, and **Reset docks** restores
+  the default layout.
+- **Look and feel:** dark, compact style with five built-in palettes (Graphite, Macchiato,
+  Mocha, Frappe, Latte) plus custom themes imported from JSON, built with
+  [Rune](https://github.com/anomalyco/rune).
 - **Menus.** Top-left: File → Settings, Help, Keyboard shortcuts, Exit. Docks → Reset docks,
   Fullscreen selected pane, Guide.
-- **Keyboard & media keys.** Global `Ctrl+Alt+P` play/pause works while hidden to tray; media
-  Play/Pause, Next and Previous keys work; in-window `Space`, `~`, `Ctrl+,`, `F1`, `Ctrl+Q` and
-  `Esc`.
+- **Keyboard & media keys.** Every non-media shortcut is configurable in File → Keyboard
+  shortcuts, including the global Play/Pause (default `Ctrl+Alt+P`, works while hidden to
+  tray; can be disabled) and the pane fullscreen (default unshifted backquote, shown as `~`).
+  Hardware media Play/Pause, Next and Previous keys are fixed. `Esc` closes overlays/screens
+  and clears selection.
 - **YouTube without manual setup.** Settings → YouTube downloads the official Windows `yt-dlp.exe`
   into `config/tools/` and verifies it; yt-dlp is never bundled in the repo.
 
