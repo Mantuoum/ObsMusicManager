@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Library tests
+        run: cargo test --lib
+
+      - name: Doc tests
+        run: cargo test --doc
+
+      # The live mvp_flow test plays audio through VB-Audio Virtual Cable and waits on a mock
+      # OBS server; CI only verifies that it compiles. Live YouTube tests are ignored as well.
+      - name: Compile end-to-end test
+        run: cargo test --test mvp_flow --no-run

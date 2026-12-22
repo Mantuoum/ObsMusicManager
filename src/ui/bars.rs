@@ -1,12 +1,12 @@
-//! Transport bar, status bar and the activity-log dialog.
+//! Transport bar, status bar and the log dialog.
 
-use rune::{col, el, icon, row, text, Cursor, El};
+use rune::{col, el, icon, row, text, Cursor, El, Tx};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButtonVariant, Kit, SegmentedControl,
     SegmentedLook, Slider, Spinner,
 };
 
-use super::theme::{Heights, Pal, Radius, Space};
+use super::theme::{Heights, Pal, Radius, Space, Widths};
 use super::widgets::{self, *};
 use super::{
     active_playlist_id, playlist_by_id, playlist_for_scene, sync_drafts, AppState, Screen,
@@ -47,20 +47,23 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     .and_then(|sc| playlist_for_scene(snap, Some(sc)))
             })
     };
-    let mut subtitle_parts: Vec<String> = Vec::new();
-    if let Some(scene) = &pb.scene {
-        subtitle_parts.push(scene.clone());
-    }
-    if let Some(pl) = playing_pl {
-        // The core keeps one playlist per scene, named after the scene, so don't repeat it.
-        if !subtitle_parts.iter().any(|part| part == &pl.name) {
-            subtitle_parts.push(pl.name.clone());
+    // Label the scene so the subtitle never reads like what is currently playing.
+    let subtitle = match &pb.scene {
+        Some(scene) => {
+            let mut parts = vec![format!("Scene: {scene}")];
+            // The core keeps one playlist per scene, named after the scene; only name a playlist
+            // when it somehow differs from the scene.
+            if let Some(pl) = playing_pl {
+                if &pl.name != scene {
+                    parts.push(format!("Playlist: {}", pl.name));
+                }
+            }
+            parts.join(" \u{00b7} ")
         }
-    }
-    let subtitle = if subtitle_parts.is_empty() {
-        "No active scene playlist".to_string()
-    } else {
-        subtitle_parts.join(" \u{00b7} ")
+        None => match playing_pl {
+            Some(pl) => format!("Playlist: {}", pl.name),
+            None => "No active scene playlist".to_string(),
+        },
     };
 
     let mut title_row = row()
@@ -80,33 +83,35 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .help(title),
         );
     if let Some(err) = &pb.last_error {
-        title_row = title_row.child(
-            row()
-                .key("transport-error")
-                .role("button")
-                .label(format!("Playback error: {err}. Open the activity log."))
-                .shrink()
-                .gap(Space::XS)
-                .px(Space::SM)
-                .h(Space::XL)
-                .center()
-                .radius(Radius::SM)
-                .fill(p.red.alpha(0.16))
-                .border(1.0, p.red.alpha(0.55))
-                .hover(p.hover())
-                .press(p.press())
-                .cursor(Cursor::Pointer)
-                .focusable(true)
-                .help(format!("{err}\nClick to open the activity log"))
-                .on_press(|s: &mut AppState| s.log_open = true)
-                .child(icon(&widgets::WARNING, 11.0).color(p.red_text()))
-                .child(
-                    text("Playback error")
-                        .font(k.ty.small_medium)
-                        .color(p.red_text())
-                        .nowrap(),
-                ),
-        );
+        let error_chip = row()
+            .key("transport-error")
+            .role("button")
+            .label(format!("Playback error: {err}. Open the log."))
+            .shrink()
+            .gap(Space::XS)
+            .px(Space::SM)
+            .h(Space::XL)
+            .center()
+            .radius(Radius::SM)
+            .fill(p.red.alpha(0.16))
+            .border(1.0, p.red.alpha(0.55))
+            .hover(p.hover())
+            .press(p.press())
+            .cursor(Cursor::Pointer)
+            .focusable(true)
+            .help(format!("{err}\nClick or press Enter to open the log"))
+            .on_press(|s: &mut AppState| s.log_open = true)
+            .child(icon(&widgets::WARNING, 11.0).color(p.red_text()))
+            .child(
+                text("Playback error")
+                    .font(k.ty.small_medium)
+                    .color(p.red_text())
+                    .nowrap(),
+            );
+        title_row = title_row.child(widgets::key_activate(
+            error_chip,
+            |s: &mut AppState, _tx: &mut Tx| s.log_open = true,
+        ));
     }
 
     let now_playing = col()
@@ -185,7 +190,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .gap(Space::MD)
         .center_y()
         .child(
-            row().w(48.0).justify_end().center_y().child(
+            row().w(Widths::TIME_LABEL).justify_end().center_y().child(
                 text(elapsed_text)
                     .key("elapsed")
                     .font(k.ty.small)
@@ -195,7 +200,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         )
         .child(seek_slider)
         .child(
-            row().w(48.0).center_y().child(
+            row().w(Widths::TIME_LABEL).center_y().child(
                 text(total_text)
                     .key("duration")
                     .font(k.ty.small)
@@ -227,6 +232,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let mode_seg = SegmentedControl::new(&["Shuffle", "Ordered"], Some(mode_idx))
         .label("Playlist mode")
         .look(mode_look)
+        .fit()
         .segment_active_tint(0, mode_fill, mode_ink)
         .segment_active_tint(1, mode_fill, mode_ink)
         .on_pick(move |s: &mut AppState, i, _| {
@@ -248,12 +254,19 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     } else {
         (&widgets::PLAY, "Play")
     };
+    // Play cannot start an empty playlist; Pause stays available while a track is active (even
+    // if its playlist was emptied).
+    let has_items = active_pl.is_some_and(|pl| !pl.items.is_empty());
+    let play_enabled = has_live && (has_items || pb.state != PlayState::Stopped);
+    let play_help = if has_live && !has_items && pb.state == PlayState::Stopped {
+        "Playlist is empty \u{2014} add tracks first".to_string()
+    } else {
+        format!("{play_label} (shortcuts are configurable in File \u{2192} Keyboard shortcuts)")
+    };
     let play_btn = transport_icon_btn(play_icon, play_label)
-        .help(format!(
-            "{play_label} (shortcuts are configurable in File \u{2192} Keyboard shortcuts)"
-        ))
+        .help(play_help)
         .variant(IconButtonVariant::Contrast)
-        .disabled(!has_live)
+        .disabled(!play_enabled)
         .on_press(|s: &mut AppState| s.send(Command::TogglePause))
         .build(k)
         .key("transport-play");
@@ -294,7 +307,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .range(0.0..=1.0)
         .label("Volume")
         .hide_label()
-        .width(88.0)
+        .width(Widths::SLIDER_VOLUME)
         .on_change(|s: &mut AppState, v, done| {
             let v = v.clamp(0.0, 1.0);
             s.volume_drag = Some(v);
@@ -316,7 +329,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .key("volume-label")
                 .font(k.ty.small)
                 .color(p.muted)
-                .w(34.0),
+                .w(Widths::VOLUME_LABEL),
         );
 
     let controls = row()
@@ -444,6 +457,8 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
         bar = bar.child(
             row()
                 .key(format!("job-{}", job.id))
+                .shrink()
+                .min_w(0.0)
                 .gap(Space::SM)
                 .center_y()
                 .child(Spinner::new().size(12.0).color(p.accent).build(k))
@@ -451,7 +466,9 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
                     text(job.label.clone())
                         .font(k.ty.small)
                         .color(p.muted)
-                        .truncate(),
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 ),
         );
     }
@@ -459,17 +476,20 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
     let last_log = snap
         .logs
         .last()
-        .map(|l| format!("{}: {}", l.level, l.text))
-        .unwrap_or_else(|| "No activity yet".to_string());
+        .map(|l| format!("Last log: {}: {}", l.level, l.text))
+        .unwrap_or_else(|| "No log lines yet".to_string());
     bar = bar.child(
-        el().key("status-log-wrap").grow(1.0).min_w(0.0).child(
-            text(last_log.clone())
-                .key("status-log")
-                .font(k.ty.small)
-                .color(p.faint)
-                .truncate()
-                .help(last_log),
-        ),
+        el().key("status-log-wrap")
+            .grow(1.0)
+            .min_w(Widths::STATUS_LOG)
+            .child(
+                text(last_log.clone())
+                    .key("status-log")
+                    .font(k.ty.small)
+                    .color(p.faint)
+                    .truncate()
+                    .help(last_log),
+            ),
     );
 
     bar = bar
@@ -477,7 +497,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
             Button::new("Log")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .help("Show the activity log")
+                .help("Show the log")
                 .on_press(|s: &mut AppState| s.log_open = true)
                 .build(k)
                 .key("open-log"),
@@ -529,7 +549,7 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
                         .key("lvl")
                         .font(k.ty.mono)
                         .color(p.faint)
-                        .w(46.0)
+                        .w(Widths::STATUS_LOG)
                         .nowrap(),
                 )
                 .child(
@@ -554,10 +574,10 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
                 .on_press(|s: &mut AppState| s.log_open = false)
                 .build(k),
         );
-    Dialog::new("log-dialog", "Activity log")
+    Dialog::new("log-dialog", "Log")
         .description(format!(
-            "Last {} log lines (newest at the bottom)",
-            lines.len()
+            "Last {} (newest at the bottom)",
+            widgets::plural(lines.len(), "log line")
         ))
         .width(760.0)
         .height(480.0)

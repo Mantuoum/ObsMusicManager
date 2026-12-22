@@ -1,15 +1,22 @@
 //! Pure library rules: tracks, local imports, YouTube entries, groups.
 //!
-//! The only filesystem access is in [`import_local_files`], which reads metadata and
-//! directory listings to expand folder inputs and check that paths exist. Imported files
-//! are referenced in place: they are never copied, moved or modified.
+//! The only filesystem access is in [`scan_local_audio`] and [`local_audio_duration_ms`],
+//! which read directory listings and audio properties to expand folder inputs, check
+//! that paths exist and probe track durations. Imported files are referenced in place:
+//! they are never copied, moved or modified.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use lofty::file::AudioFile;
+use lofty::probe::Probe;
+
 use crate::api::{normalized_path, Group, GroupId, Library, Track, TrackId, TrackSource};
 use crate::source::YoutubeEntry;
+
+/// Maximum number of skipped-path examples carried by a [`LocalScan`].
+pub const MAX_SKIPPED_EXAMPLES: usize = 3;
 
 /// Extensions accepted by `ImportLocalFiles` (case-insensitive).
 ///
@@ -73,69 +80,92 @@ impl ImportOutcome {
     }
 }
 
-/// Import local audio files and/or directories. Directories are scanned recursively
-/// (nested folders and multiple roots), entries sorted case-insensitively by file name
-/// for a deterministic order. Symbolic links/junctions to directories are never
-/// followed; canonical directory paths already visited during one traversal are skipped;
-/// nesting is capped at [`MAX_SCAN_DEPTH`]. Duplicates are detected by normalized path
-/// (against the library and within the batch). Titles come from the file stem. Files are
-/// referenced by their original path: never copied, moved or altered, and paths are not
-/// canonicalized before being stored.
-pub fn import_local_files(library: &mut Library, paths: &[PathBuf]) -> ImportOutcome {
-    let mut outcome = ImportOutcome::default();
-    let mut seen: HashSet<String> = library
-        .tracks
-        .iter()
-        .filter_map(|t| t.local_path())
-        .map(normalized_path)
-        .collect();
-
-    for path in paths {
-        let meta = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(_) => {
-                outcome.not_files += 1;
-                continue;
-            }
-        };
-        if meta.is_dir() {
-            scan_directory(path, library, &mut seen, &mut outcome);
-        } else if meta.is_file() {
-            import_file(path, library, &mut seen, &mut outcome);
-        } else {
-            outcome.not_files += 1;
-        }
+/// Duration of a local audio file in milliseconds, probed from its container/stream
+/// properties (no audio is decoded). Returns `None` for missing, unsupported, unreadable
+/// or zero-length files; never panics.
+pub fn local_audio_duration_ms(path: &Path) -> Option<u64> {
+    if !path.is_file() {
+        return None;
     }
-    outcome
+    let tagged = Probe::open(path).ok()?.read().ok()?;
+    let ms = tagged.properties().duration().as_millis();
+    if ms == 0 {
+        None
+    } else {
+        u64::try_from(ms).ok()
+    }
 }
 
-/// Add one existing, supported audio file unless its normalized path was already seen.
-fn import_file(
-    path: &Path,
-    library: &mut Library,
-    seen: &mut HashSet<String>,
-    outcome: &mut ImportOutcome,
-) {
+/// One supported local file found by [`scan_local_audio`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedLocalFile {
+    pub path: PathBuf,
+    /// Duration probed from the file's audio properties (`None` if unavailable).
+    pub duration_ms: Option<u64>,
+}
+
+/// Result of scanning a batch of local paths without touching the library or writing
+/// anything. Apply it with [`apply_local_scan`] on the engine thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalScan {
+    /// Supported files in deterministic scan order (duplicates are resolved at apply).
+    pub files: Vec<ScannedLocalFile>,
+    /// Unsupported extensions (or files without an extension).
+    pub unsupported: usize,
+    /// Missing paths, unreadable entries, non-file entries and over-deep folders.
+    pub not_files: usize,
+    /// Short labels/reasons for up to [`MAX_SKIPPED_EXAMPLES`] skipped paths.
+    pub skipped_examples: Vec<String>,
+}
+
+impl LocalScan {
+    /// Total number of paths skipped during the scan itself.
+    pub fn skipped(&self) -> usize {
+        self.unsupported + self.not_files
+    }
+}
+
+#[derive(Default)]
+struct ScanState {
+    files: Vec<ScannedLocalFile>,
+    unsupported: usize,
+    not_files: usize,
+    skipped_examples: Vec<String>,
+}
+
+impl ScanState {
+    fn add_example(&mut self, example: String) {
+        if self.skipped_examples.len() < MAX_SKIPPED_EXAMPLES {
+            self.skipped_examples.push(example);
+        }
+    }
+
+    fn skip_unsupported(&mut self, path: &Path) {
+        self.unsupported += 1;
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.add_example(format!("{label}: unsupported file type"));
+    }
+
+    fn skip_not_file(&mut self, path: &Path, reason: &str) {
+        self.not_files += 1;
+        self.add_example(format!("{}: {reason}", path.display()));
+    }
+
+    fn push_file(&mut self, path: PathBuf) {
+        let duration_ms = local_audio_duration_ms(&path);
+        self.files.push(ScannedLocalFile { path, duration_ms });
+    }
+}
+
+fn scan_file(path: &Path, state: &mut ScanState) {
     if !is_supported_extension(path) {
-        outcome.unsupported += 1;
+        state.skip_unsupported(path);
         return;
     }
-    if !seen.insert(normalized_path(path)) {
-        outcome.duplicates += 1;
-        return;
-    }
-    let id = library.next_track_id();
-    library.tracks.push(Track {
-        id,
-        source: TrackSource::Local {
-            path: path.to_path_buf(),
-        },
-        title: file_stem_title(path),
-        channel: None,
-        duration_ms: None,
-        group_id: None,
-    });
-    outcome.added += 1;
+    state.push_file(path.to_path_buf());
 }
 
 enum ScanWork {
@@ -144,18 +174,13 @@ enum ScanWork {
 }
 
 /// Recursively expand one directory input using an explicit stack (no recursion).
-fn scan_directory(
-    root: &Path,
-    library: &mut Library,
-    seen: &mut HashSet<String>,
-    outcome: &mut ImportOutcome,
-) {
+fn scan_directory(root: &Path, state: &mut ScanState) {
     // Never follow a symlinked/junction root: a directory input must be a real directory.
     match fs::symlink_metadata(root) {
         Ok(meta) if meta.file_type().is_symlink() => return,
         Ok(_) => {}
         Err(_) => {
-            outcome.not_files += 1;
+            state.skip_not_file(root, "missing or unreadable");
             return;
         }
     }
@@ -165,13 +190,13 @@ fn scan_directory(
 
     while let Some(work) = stack.pop() {
         match work {
-            ScanWork::File(path) => import_file(&path, library, seen, outcome),
+            ScanWork::File(path) => scan_file(&path, state),
             ScanWork::Dir(dir, depth) => {
                 // Track canonical directory paths so junctions/aliases cannot loop.
                 let canonical = match fs::canonicalize(&dir) {
                     Ok(canonical) => canonical,
                     Err(_) => {
-                        outcome.not_files += 1;
+                        state.skip_not_file(&dir, "missing or unreadable");
                         continue;
                     }
                 };
@@ -185,12 +210,12 @@ fn scan_directory(
                         for entry in iter {
                             match entry {
                                 Ok(entry) => entries.push(entry),
-                                Err(_) => outcome.not_files += 1,
+                                Err(_) => state.not_files += 1,
                             }
                         }
                     }
                     Err(_) => {
-                        outcome.not_files += 1;
+                        state.skip_not_file(&dir, "missing or unreadable");
                         continue;
                     }
                 }
@@ -207,7 +232,7 @@ fn scan_directory(
                     let file_type = match entry.file_type() {
                         Ok(file_type) => file_type,
                         Err(_) => {
-                            outcome.not_files += 1;
+                            state.not_files += 1;
                             continue;
                         }
                     };
@@ -217,23 +242,102 @@ fn scan_directory(
                         match fs::metadata(&path) {
                             Ok(meta) if meta.is_file() => stack.push(ScanWork::File(path)),
                             Ok(_) => {}
-                            Err(_) => outcome.not_files += 1,
+                            Err(_) => state.skip_not_file(&path, "missing or unreadable"),
                         }
                     } else if file_type.is_dir() {
                         if depth + 1 > MAX_SCAN_DEPTH {
-                            outcome.not_files += 1;
+                            state.skip_not_file(&path, "folder nesting too deep");
                         } else {
                             stack.push(ScanWork::Dir(path, depth + 1));
                         }
                     } else if file_type.is_file() {
                         stack.push(ScanWork::File(path));
                     } else {
-                        outcome.not_files += 1;
+                        state.skip_not_file(&path, "not a regular file");
                     }
                 }
             }
         }
     }
+}
+
+/// Scan local audio files and/or directories without mutating a library. Directories
+/// are scanned recursively (nested folders and multiple roots), entries sorted
+/// case-insensitively by file name for a deterministic order. Symbolic links/junctions
+/// to directories are never followed; canonical directory paths already visited during
+/// one traversal are skipped; nesting is capped at [`MAX_SCAN_DEPTH`]. Supported files
+/// carry their probed duration. Runs on a worker thread in the engine.
+pub fn scan_local_audio(paths: &[PathBuf]) -> LocalScan {
+    let mut state = ScanState::default();
+    for path in paths {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                state.skip_not_file(path, "missing or unreadable");
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            scan_directory(path, &mut state);
+        } else if meta.is_file() {
+            scan_file(path, &mut state);
+        } else {
+            state.skip_not_file(path, "not a regular file");
+        }
+    }
+    LocalScan {
+        files: state.files,
+        unsupported: state.unsupported,
+        not_files: state.not_files,
+        skipped_examples: state.skipped_examples,
+    }
+}
+
+/// Add the files from a [`LocalScan`] to the library. Duplicates are detected by
+/// normalized path against the library and within the scan itself. Titles come from
+/// the file stem, durations come from the scan. Files are referenced by their original
+/// path: never copied, moved or altered, and paths are not canonicalized before being
+/// stored.
+pub fn apply_local_scan(library: &mut Library, scan: &LocalScan) -> ImportOutcome {
+    let mut outcome = ImportOutcome {
+        unsupported: scan.unsupported,
+        not_files: scan.not_files,
+        ..ImportOutcome::default()
+    };
+    let mut seen: HashSet<String> = library
+        .tracks
+        .iter()
+        .filter_map(|t| t.local_path())
+        .map(normalized_path)
+        .collect();
+
+    for file in &scan.files {
+        if !seen.insert(normalized_path(&file.path)) {
+            outcome.duplicates += 1;
+            continue;
+        }
+        let id = library.next_track_id();
+        library.tracks.push(Track {
+            id,
+            source: TrackSource::Local {
+                path: file.path.clone(),
+            },
+            title: file_stem_title(&file.path),
+            channel: None,
+            duration_ms: file.duration_ms,
+            group_id: None,
+        });
+        outcome.added += 1;
+    }
+    outcome
+}
+
+/// Scan and apply local audio files and/or directories in one call (convenience for
+/// tests and simple callers). The engine splits this into [`scan_local_audio`] on a
+/// worker thread and [`apply_local_scan`] on the engine thread.
+pub fn import_local_files(library: &mut Library, paths: &[PathBuf]) -> ImportOutcome {
+    let scan = scan_local_audio(paths);
+    apply_local_scan(library, &scan)
 }
 
 /// Add one YouTube track (dedupe by exact trimmed URL). Returns the new id, or `None`
@@ -544,6 +648,136 @@ mod tests {
         ] {
             assert!(!is_supported_extension(Path::new(name)), "{name}");
         }
+    }
+
+    /// Writes a minimal valid 16-bit PCM mono WAV (no audio content) of `seconds`.
+    fn write_pcm_wav(path: &Path, seconds: u32) {
+        let sample_rate: u32 = 8_000;
+        let channels: u16 = 1;
+        let bits: u16 = 16;
+        let block_align = channels * (bits / 8);
+        let data_len = sample_rate * u32::from(block_align) * seconds;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+        fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn local_audio_duration_reads_wav_and_rejects_bad_files() {
+        let dir = temp_dir("duration");
+        let wav = dir.join("two-seconds.wav");
+        write_pcm_wav(&wav, 2);
+        let ms = local_audio_duration_ms(&wav).expect("wav duration");
+        assert!((1_900..=2_100).contains(&ms), "expected ~2000 ms, got {ms}");
+
+        // Missing, empty, garbage and non-audio-extension files yield None, never panic.
+        assert_eq!(local_audio_duration_ms(&dir.join("missing.wav")), None);
+        let empty = dir.join("empty.wav");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(local_audio_duration_ms(&empty), None);
+        let garbage = dir.join("garbage.mp3");
+        fs::write(&garbage, b"not an audio stream").unwrap();
+        assert_eq!(local_audio_duration_ms(&garbage), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_local_audio_collects_durations_and_skipped_examples() {
+        let root = temp_dir("scan");
+        let folder = root.join("album");
+        fs::create_dir_all(&folder).unwrap();
+        let wav = folder.join("real.wav");
+        write_pcm_wav(&wav, 1);
+        let empty = folder.join("empty.mp3");
+        fs::write(&empty, b"").unwrap();
+        let txt = folder.join("notes.txt");
+        fs::write(&txt, b"words").unwrap();
+
+        let scan = scan_local_audio(&[folder.clone(), root.join("missing.wav")]);
+        assert_eq!(scan.files.len(), 2, "supported files: wav + empty mp3");
+        let wav_entry = scan
+            .files
+            .iter()
+            .find(|f| f.path == wav)
+            .expect("wav scanned");
+        let ms = wav_entry.duration_ms.expect("wav duration in scan");
+        assert!((900..=1_100).contains(&ms), "expected ~1000 ms, got {ms}");
+        let empty_entry = scan
+            .files
+            .iter()
+            .find(|f| f.path == empty)
+            .expect("empty mp3 scanned");
+        assert_eq!(empty_entry.duration_ms, None);
+        assert_eq!(scan.unsupported, 1);
+        assert_eq!(scan.not_files, 1);
+        assert_eq!(scan.skipped(), 2);
+        assert_eq!(scan.skipped_examples.len(), 2);
+        assert!(
+            scan.skipped_examples
+                .iter()
+                .any(|e| e.contains("notes.txt") && e.contains("unsupported")),
+            "{:?}",
+            scan.skipped_examples
+        );
+        assert!(
+            scan.skipped_examples
+                .iter()
+                .any(|e| e.contains("missing.wav")),
+            "{:?}",
+            scan.skipped_examples
+        );
+
+        // Applying the scan stores durations and dedupes repeated entries.
+        let mut lib = Library::default();
+        let out = apply_local_scan(&mut lib, &scan);
+        assert_eq!(out.added, 2);
+        assert_eq!(out.unsupported, 1);
+        assert_eq!(out.not_files, 1);
+        assert_eq!(out.duplicates, 0);
+        let track = lib.tracks.iter().find(|t| t.title == "real").unwrap();
+        assert_eq!(track.duration_ms, wav_entry.duration_ms);
+        let empty_track = lib.tracks.iter().find(|t| t.title == "empty").unwrap();
+        assert_eq!(empty_track.duration_ms, None);
+
+        // Duplicate entries in the scan itself (same file via two inputs) are counted
+        // at apply time, not in the scan.
+        let scan_twice = scan_local_audio(&[folder.clone(), folder]);
+        assert_eq!(scan_twice.files.len(), 4);
+        let mut lib2 = Library::default();
+        let out2 = apply_local_scan(&mut lib2, &scan_twice);
+        assert_eq!(out2.added, 2);
+        assert_eq!(out2.duplicates, 2);
+        assert_eq!(lib2.tracks.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_local_audio_caps_skipped_examples_at_three() {
+        let root = temp_dir("scan-examples");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            fs::write(root.join(format!("skip{i}.txt")), b"x").unwrap();
+        }
+        let scan = scan_local_audio(std::slice::from_ref(&root));
+        assert!(scan.files.is_empty());
+        assert_eq!(scan.unsupported, 5);
+        assert_eq!(scan.skipped_examples.len(), MAX_SKIPPED_EXAMPLES);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

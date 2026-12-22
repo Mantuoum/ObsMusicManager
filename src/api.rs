@@ -1,7 +1,6 @@
 //! Shared data types and the boundary between the UI and the core.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -129,13 +128,6 @@ impl PlaybackMode {
             PlaybackMode::Ordered => "Ordered",
         }
     }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            PlaybackMode::Shuffle => PlaybackMode::Ordered,
-            PlaybackMode::Ordered => PlaybackMode::Shuffle,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -183,11 +175,35 @@ impl ItemView {
             ItemView::Box => "Box",
         }
     }
+}
 
-    pub fn toggled(self) -> Self {
+/// Universal item-size preset shared by the Library and Scene Playlist panels.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemScale {
+    Small,
+    #[default]
+    Mid,
+    Large,
+}
+
+impl ItemScale {
+    pub const ALL: [ItemScale; 3] = [ItemScale::Small, ItemScale::Mid, ItemScale::Large];
+
+    /// Scale factor applied to the item metrics for this preset.
+    pub fn factor(self) -> f32 {
         match self {
-            ItemView::List => ItemView::Box,
-            ItemView::Box => ItemView::List,
+            ItemScale::Small => 0.85,
+            ItemScale::Mid => 1.0,
+            ItemScale::Large => 1.25,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ItemScale::Small => "Small",
+            ItemScale::Mid => "Mid",
+            ItemScale::Large => "Large",
         }
     }
 }
@@ -206,13 +222,6 @@ impl SceneTransition {
         match self {
             SceneTransition::Cut => "Cut",
             SceneTransition::Crossfade => "Crossfade",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            SceneTransition::Cut => SceneTransition::Crossfade,
-            SceneTransition::Crossfade => SceneTransition::Cut,
         }
     }
 }
@@ -313,6 +322,24 @@ impl ShortcutSettings {
         }
     }
 
+    /// First other enabled action whose normalized binding equals `binding`
+    /// (empty bindings never conflict).
+    pub fn enabled_conflict(
+        &self,
+        action: ShortcutAction,
+        binding: &str,
+    ) -> Option<ShortcutAction> {
+        let wanted = binding.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return None;
+        }
+        ShortcutAction::ALL.into_iter().find(|&other| {
+            other != action
+                && self.is_enabled(other)
+                && self.binding(other).trim().eq_ignore_ascii_case(&wanted)
+        })
+    }
+
     pub fn reset_defaults(&mut self) {
         *self = ShortcutSettings::default();
     }
@@ -376,6 +403,153 @@ pub const BUILTIN_THEME_IDS: [&str; 5] = ["graphite", "macchiato", "mocha", "fra
 pub fn is_builtin_theme_id(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     BUILTIN_THEME_IDS.contains(&id.as_str())
+}
+
+/// Colour tokens of one built-in palette (single source of truth for the UI and
+/// the custom-theme template; all colours are `#RRGGBB`).
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinPalette {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub light: bool,
+    pub bg: &'static str,
+    pub panel: &'static str,
+    pub panel_deep: &'static str,
+    pub card: &'static str,
+    pub card_hover: &'static str,
+    pub field: &'static str,
+    pub border: &'static str,
+    pub border_soft: &'static str,
+    pub text: &'static str,
+    pub muted: &'static str,
+    pub faint: &'static str,
+    pub accent: &'static str,
+    pub accent_soft: &'static str,
+    pub purple: &'static str,
+    pub amber: &'static str,
+    pub red: &'static str,
+}
+
+/// The five built-in palettes in picker order (`graphite` is the default).
+/// `muted`/`faint` meet >= 4.5:1 WCAG contrast on `panel`/`panel_deep` (and `bg`),
+/// keeping the text > muted > faint hierarchy.
+pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
+    BuiltinPalette {
+        id: "graphite",
+        name: "Graphite",
+        light: false,
+        bg: "#0E1013",
+        panel: "#15171B",
+        panel_deep: "#111316",
+        card: "#1B1E23",
+        card_hover: "#20242A",
+        field: "#0C0E11",
+        border: "#30343C",
+        border_soft: "#252930",
+        text: "#E8ECEF",
+        muted: "#8A919A",
+        faint: "#7E8791",
+        accent: "#0097FF",
+        accent_soft: "#0A314E",
+        purple: "#8B78E6",
+        amber: "#D6A656",
+        red: "#DE6969",
+    },
+    BuiltinPalette {
+        id: "macchiato",
+        name: "Macchiato",
+        light: false,
+        bg: "#24273A",
+        panel: "#1E2030",
+        panel_deep: "#181926",
+        card: "#363A4F",
+        card_hover: "#494D64",
+        field: "#181926",
+        border: "#5B6078",
+        border_soft: "#494D64",
+        text: "#CAD3F5",
+        muted: "#AEB5D0",
+        faint: "#A1A7BA",
+        accent: "#0097FF",
+        accent_soft: "#1C3D61",
+        purple: "#C6A0F6",
+        amber: "#F5A97F",
+        red: "#ED8796",
+    },
+    BuiltinPalette {
+        id: "mocha",
+        name: "Mocha",
+        light: false,
+        bg: "#1E1E2E",
+        panel: "#181825",
+        panel_deep: "#11111B",
+        card: "#313244",
+        card_hover: "#45475A",
+        field: "#11111B",
+        border: "#585B70",
+        border_soft: "#45475A",
+        text: "#CDD6F4",
+        muted: "#A6ADC8",
+        faint: "#9A9EB1",
+        accent: "#0097FF",
+        accent_soft: "#183657",
+        purple: "#CBA6F7",
+        amber: "#FAB387",
+        red: "#F38BA8",
+    },
+    BuiltinPalette {
+        id: "frappe",
+        name: "Frappe",
+        light: false,
+        bg: "#303446",
+        panel: "#292C3C",
+        panel_deep: "#232634",
+        card: "#414559",
+        card_hover: "#51576D",
+        field: "#232634",
+        border: "#626880",
+        border_soft: "#51576D",
+        text: "#C6D0F5",
+        muted: "#BFC5DC",
+        faint: "#B2B7C8",
+        accent: "#0097FF",
+        accent_soft: "#26476B",
+        purple: "#CA9EE6",
+        amber: "#EF9F76",
+        red: "#E78284",
+    },
+    BuiltinPalette {
+        id: "latte",
+        name: "Latte",
+        light: true,
+        bg: "#EFF1F5",
+        panel: "#E6E9EF",
+        panel_deep: "#DCE0E8",
+        card: "#CCD0DA",
+        card_hover: "#BCC0CC",
+        field: "#E6E9EF",
+        border: "#ACB0BE",
+        border_soft: "#CCD0DA",
+        text: "#4C4F69",
+        muted: "#55586E",
+        faint: "#5C5F77",
+        accent: "#0097FF",
+        accent_soft: "#C3E0F6",
+        purple: "#8839EF",
+        amber: "#DF8E1D",
+        red: "#D20F39",
+    },
+];
+
+/// Built-in palette by id (trimmed, ASCII case-insensitive).
+pub fn builtin_palette(name: &str) -> Option<&'static BuiltinPalette> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    BUILTIN_PALETTES
+        .iter()
+        .find(|palette| palette.id.eq_ignore_ascii_case(name))
 }
 
 /// One theme's colour tokens, in the SoundDeck theme JSON shape.
@@ -457,11 +631,20 @@ pub struct CustomTheme {
     pub palette: ThemePalette,
 }
 
-/// Result/error notice from the last theme import/delete/template action.
+/// Severity of a transient [`Notice`] shown once as a toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+/// A transient result/error notice surfaced once to the user (theme actions, imports, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThemeNotice {
+pub struct Notice {
     pub seq: u64,
-    pub ok: bool,
+    pub level: NoticeLevel,
     pub message: String,
 }
 
@@ -511,6 +694,8 @@ pub struct Settings {
     pub track_crossfade: bool,
     /// Keyboard shortcut bindings.
     pub shortcuts: ShortcutSettings,
+    /// Universal item-size preset for both the Library and Scene Playlist panels.
+    pub item_scale: ItemScale,
 }
 
 impl Default for Settings {
@@ -535,6 +720,7 @@ impl Default for Settings {
             pause_crossfade: true,
             track_crossfade: true,
             shortcuts: ShortcutSettings::default(),
+            item_scale: ItemScale::Mid,
         }
     }
 }
@@ -665,8 +851,8 @@ pub struct Snapshot {
     pub ytdlp_install: Option<YtdlpInstallView>,
     /// User themes loaded from `config/themes/`.
     pub custom_themes: Vec<CustomTheme>,
-    /// Feedback from the most recent theme import/reload/delete/template action.
-    pub theme_notice: Option<ThemeNotice>,
+    /// Latest transient notice/result (theme actions, imports, failures).
+    pub notice: Option<Notice>,
 }
 
 impl Snapshot {
@@ -807,7 +993,7 @@ impl Snapshot {
             covers: Default::default(),
             ytdlp_install: None,
             custom_themes: Vec::new(),
-            theme_notice: None,
+            notice: None,
         }
     }
 }
@@ -837,20 +1023,7 @@ pub enum Command {
         collapsed: bool,
     },
 
-    // Playlists
-    CreatePlaylist {
-        name: String,
-        scene: Option<String>,
-    },
-    DeletePlaylist(PlaylistId),
-    RenamePlaylist {
-        id: PlaylistId,
-        name: String,
-    },
-    SetPlaylistScene {
-        id: PlaylistId,
-        scene: Option<String>,
-    },
+    // Playlists (one per OBS scene; created automatically from the scene list)
     SetPlaylistMode {
         id: PlaylistId,
         mode: PlaybackMode,
@@ -914,9 +1087,6 @@ pub enum Command {
     },
 }
 
-/// What the core publishes to the UI. One instance per change; cheap to clone (Arc).
-pub type SnapshotRef = Arc<Snapshot>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -959,5 +1129,164 @@ mod tests {
         }
         assert!(!is_builtin_theme_id("custom-theme"));
         assert!(!is_builtin_theme_id(""));
+    }
+
+    fn luminance(hex: &str) -> f64 {
+        let channel = |offset: usize| {
+            let value = u8::from_str_radix(&hex[offset..offset + 2], 16)
+                .expect("built-in palette hex must be #RRGGBB") as f64
+                / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn builtin_palettes_are_complete_and_lookup_is_case_insensitive() {
+        assert_eq!(BUILTIN_PALETTES.len(), BUILTIN_THEME_IDS.len());
+        for (palette, id) in BUILTIN_PALETTES.iter().zip(BUILTIN_THEME_IDS) {
+            assert_eq!(palette.id, id);
+            assert!(is_builtin_theme_id(palette.id));
+            assert!(!palette.name.is_empty());
+            let found = builtin_palette(&format!("  {} ", palette.id.to_ascii_uppercase()))
+                .expect("built-in id resolves");
+            assert_eq!(found.id, palette.id);
+            assert_eq!(found.name, palette.name);
+        }
+        assert_eq!(builtin_palette(" graphite ").unwrap().id, "graphite");
+        assert!(builtin_palette("").is_none());
+        assert!(builtin_palette("custom-theme").is_none());
+    }
+
+    #[test]
+    fn builtin_muted_and_faint_pass_wcag_aa_and_keep_text_hierarchy() {
+        for palette in &BUILTIN_PALETTES {
+            for (token, color) in [("muted", palette.muted), ("faint", palette.faint)] {
+                for (surface, bg) in [
+                    ("bg", palette.bg),
+                    ("panel", palette.panel),
+                    ("panel_deep", palette.panel_deep),
+                ] {
+                    let ratio = contrast(color, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} {token} on {surface} is {ratio:.2}:1 (needs >= 4.5)",
+                        palette.id
+                    );
+                }
+                if !palette.light {
+                    let ratio = contrast(color, palette.card);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} {token} on card is {ratio:.2}:1 (needs >= 4.5)",
+                        palette.id
+                    );
+                }
+            }
+            let text = contrast(palette.text, palette.panel);
+            let muted = contrast(palette.muted, palette.panel);
+            let faint = contrast(palette.faint, palette.panel);
+            assert!(
+                text > muted && muted > faint,
+                "{} hierarchy broken: text {text:.2} muted {muted:.2} faint {faint:.2}",
+                palette.id
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_conflict_flags_only_other_enabled_actions() {
+        let mut s = ShortcutSettings {
+            global_play_pause_enabled: false,
+            play_pause: "ctrl+alt+p".into(),
+            ..ShortcutSettings::default()
+        };
+        // Re-enabling the global shortcut now collides with the local Play/Pause.
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::GlobalPlayPause, "ctrl+alt+p"),
+            Some(ShortcutAction::PlayPause)
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::GlobalPlayPause, " Ctrl+Alt+P "),
+            Some(ShortcutAction::PlayPause)
+        );
+        // While global is disabled, binding it locally collides with nothing.
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "ctrl+alt+p"),
+            None
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "ctrl+shift+x"),
+            None
+        );
+        // Once enabled, the collision is reported from either side.
+        s.global_play_pause_enabled = true;
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "ctrl+alt+p"),
+            Some(ShortcutAction::GlobalPlayPause)
+        );
+        // Empty bindings and an action's own binding never conflict.
+        s.help = String::new();
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::GlobalPlayPause, ""),
+            None
+        );
+        assert_eq!(s.enabled_conflict(ShortcutAction::Shortcuts, "   "), None);
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "ctrl+alt+p"),
+            Some(ShortcutAction::GlobalPlayPause)
+        );
+        let defaults = ShortcutSettings::default();
+        for action in ShortcutAction::ALL {
+            assert_eq!(
+                defaults.enabled_conflict(action, defaults.binding(action)),
+                None,
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_scale_default_serde_and_presets() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.item_scale, ItemScale::Mid);
+        assert_eq!(ItemScale::default(), ItemScale::Mid);
+
+        assert_eq!(
+            ItemScale::ALL,
+            [ItemScale::Small, ItemScale::Mid, ItemScale::Large]
+        );
+        assert_eq!(ItemScale::Small.label(), "Small");
+        assert_eq!(ItemScale::Mid.label(), "Mid");
+        assert_eq!(ItemScale::Large.label(), "Large");
+        assert_eq!(ItemScale::Small.factor(), 0.85);
+        assert_eq!(ItemScale::Mid.factor(), 1.0);
+        assert_eq!(ItemScale::Large.factor(), 1.25);
+
+        for (scale, json) in [
+            (ItemScale::Small, "\"small\""),
+            (ItemScale::Mid, "\"mid\""),
+            (ItemScale::Large, "\"large\""),
+        ] {
+            assert_eq!(serde_json::to_string(&scale).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ItemScale>(json).unwrap(), scale);
+        }
+
+        let mut s = Settings {
+            item_scale: ItemScale::Large,
+            ..Settings::default()
+        };
+        s.normalize();
+        assert_eq!(s.item_scale, ItemScale::Large);
     }
 }

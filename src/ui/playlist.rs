@@ -4,11 +4,12 @@
 
 use std::cell::RefCell;
 
-use rune::{col, el, icon, row, text, Color, Cursor, DragPayload, El, ScrollSpec, Tx};
+use rune::{col, icon, row, text, Cursor, DragPayload, El, ScrollSpec, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance};
 
 use super::library::LibraryDrag;
-use super::theme::{Heights, Pal, Radius, Space};
+use super::theme::{ItemMetrics, Pal, Radius, Space};
+use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
 use super::{panel_header, playlist_for_scene, toggle_select, AppState, PanelId};
 use crate::api::{Command, ItemView, OnEnter, PlayState, Playlist, PlaylistId, TrackId};
@@ -20,9 +21,6 @@ pub struct PlaylistItemDrag {
     pub playlist_id: PlaylistId,
     pub from: usize,
 }
-
-/// Width of a playlist box-view card (fits `Heights::COVER_GRID` art plus padding/border).
-const CARD_W: f32 = 124.0;
 
 /// Selects a playlist item (accent border/fill) and marks the pane selected.
 fn select_item(s: &mut AppState, tid: TrackId) {
@@ -60,48 +58,29 @@ struct ItemParts {
     duration: String,
     /// `true` when this item's track is the live (playing or paused) one.
     is_playing: bool,
-    /// Play/pause glyph for box cards; list rows rely on the highlight fill only.
-    indicator: Option<El>,
     /// `true` when the track is missing from the library.
     missing: bool,
 }
 
-fn item_parts(s: &AppState, tid: TrackId, k: &Kit, p: &Pal) -> ItemParts {
+fn item_parts(s: &AppState, tid: TrackId, ctx: &ItemCtx) -> ItemParts {
+    let (k, p, m) = (ctx.k, ctx.p, ctx.m);
     let snap = s.snap();
     let pb = &snap.playback;
     let track = snap.library.track(tid);
     let is_playing = pb.track_id == Some(tid) && pb.state != PlayState::Stopped;
-    let indicator = if is_playing {
-        Some(
-            icon(
-                if pb.state == PlayState::Paused {
-                    &widgets::PAUSE
-                } else {
-                    &widgets::PLAY
-                },
-                10.0,
-            )
-            .color(p.accent),
-        )
-    } else {
-        None
-    };
     let title = track
         .map(|t| t.title.clone())
         .unwrap_or_else(|| format!("(missing track #{tid})"));
     let is_yt = track.map(|t| t.is_youtube()).unwrap_or(false);
-    let tag = if track.is_none() {
-        pill("?", p.red.alpha(0.16), p.red_text(), k.ty.small_medium)
-    } else if is_yt {
-        pill("YT", p.red.alpha(0.16), p.red_text(), k.ty.small_medium)
-    } else {
-        pill(
-            "FILE",
-            p.purple.alpha(0.16),
-            p.purple_text(),
-            k.ty.small_medium,
-        )
-    };
+    let missing = track.is_none();
+    let tag = kind_tag(
+        is_yt,
+        missing,
+        k,
+        p,
+        m.text(k.ty.small_medium),
+        m.pill_height,
+    );
     let duration = track
         .and_then(|t| t.duration_ms)
         .map(format_ms)
@@ -111,8 +90,7 @@ fn item_parts(s: &AppState, tid: TrackId, k: &Kit, p: &Pal) -> ItemParts {
         tag,
         duration,
         is_playing,
-        indicator,
-        missing: track.is_none(),
+        missing,
     }
 }
 
@@ -122,17 +100,16 @@ fn playlist_item_row(
     idx: usize,
     len: usize,
     tid: TrackId,
-    k: &Kit,
-    p: &Pal,
+    ctx: &ItemCtx,
 ) -> El {
+    let (k, p, m) = (ctx.k, ctx.p, ctx.m);
     let ItemParts {
         title,
         tag,
         duration,
         is_playing,
         missing,
-        ..
-    } = item_parts(s, tid, k, p);
+    } = item_parts(s, tid, ctx);
     let selected = s.selected_playlist_item == Some(tid);
     let up = icon_btn_ghost(&widgets::UP, "Move up")
         .disabled(idx == 0)
@@ -168,34 +145,40 @@ fn playlist_item_row(
         })
         .build(k)
         .key(format!("pl-item-{idx}-remove"));
-    let row_bg = if selected || is_playing {
-        p.selected_fill()
-    } else {
-        Color::TRANSPARENT
-    };
-    let row_border = if selected {
-        p.accent_text()
-    } else {
-        Color::TRANSPARENT
-    };
+    let (fill, border_w, border) = track_surface(selected, is_playing, false, p);
     let drag_label = title.clone();
+    let help_title = title.clone();
 
-    row()
+    let row_el = row()
         .key(format!("pl-item-{idx}"))
         .w_full()
         .min_w(0.0)
-        .h(Heights::ROW)
-        .px(Space::XS)
-        .gap(Space::SM)
+        .h(m.row_height)
+        .px(m.inner_gap)
+        .gap(m.gap)
         .center_y()
         .radius(Radius::MD)
-        .fill(row_bg)
-        .border(1.0, row_border)
+        .fill(fill)
+        .border(border_w, border)
         .hover(p.hover())
         .press(p.press())
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .role("option")
+        .label(title.clone())
+        .a11y_selected(selected)
         .help("Drag to reorder")
         .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
+        .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
+            let changed = if visible {
+                s.cover_visible.insert(tid)
+            } else {
+                s.cover_visible.remove(&tid)
+            };
+            if changed {
+                tx.request_poll();
+            }
+        })
         .on_drag_payload(move |_: &AppState| {
             Some(DragPayload::new(PlaylistItemDrag {
                 playlist_id: pl_id,
@@ -221,40 +204,37 @@ fn playlist_item_row(
         .child(
             text(format!("{}", idx + 1))
                 .key("index")
-                .font(k.ty.mono)
+                .font(m.text(k.ty.mono))
                 .color(p.faint)
-                .w(22.0)
+                .w(m.index_width)
                 .nowrap(),
         )
-        .child(cover_el(
-            s.cover_for(tid),
-            Heights::COVER_LIST,
-            Radius::SM,
-            k,
-            p,
-        ))
+        .child(cover_el(s.cover_for(tid), m.cover_list, Radius::SM, k, p))
         .child(tag)
         .child(
-            text(title.clone())
+            text(title)
                 .key("title")
-                .font(k.ty.ui)
+                .font(m.text(k.ty.ui))
                 .color(if missing { p.red_text() } else { p.text })
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0)
-                .help(title),
+                .help(help_title),
         )
         .child(
             text(duration)
                 .key("duration")
-                .font(k.ty.small)
+                .font(m.text(k.ty.small))
                 .color(p.muted)
-                .w(42.0)
+                .w(m.duration_width)
                 .nowrap(),
         )
         .child(up)
         .child(down)
-        .child(remove)
+        .child(remove);
+    key_activate(row_el, move |s: &mut AppState, _tx: &mut Tx| {
+        select_item(s, tid)
+    })
 }
 
 fn playlist_item_card(
@@ -262,17 +242,16 @@ fn playlist_item_card(
     pl_id: PlaylistId,
     idx: usize,
     tid: TrackId,
-    k: &Kit,
-    p: &Pal,
+    ctx: &ItemCtx,
 ) -> El {
+    let (k, p, m) = (ctx.k, ctx.p, ctx.m);
     let ItemParts {
         title,
         tag,
         duration,
         is_playing,
-        indicator,
         missing,
-    } = item_parts(s, tid, k, p);
+    } = item_parts(s, tid, ctx);
     let selected = s.selected_playlist_item == Some(tid);
     let remove = icon_btn_ghost(&widgets::CLOSE, "Remove from playlist")
         .on_press(move |s: &mut AppState| {
@@ -285,49 +264,43 @@ fn playlist_item_card(
         .build(k)
         .key(format!("pl-card-{idx}-remove"));
     let drag_label = title.clone();
-    let mut meta = row()
-        .key(format!("pl-card-meta-{idx}"))
-        .w_full()
-        .min_w(0.0)
-        .gap(Space::XS)
-        .center_y();
-    if let Some(ind) = indicator {
-        meta = meta.child(ind);
-    }
-    meta = meta.child(tag).child(el().grow(1.0)).child(
-        text(duration)
-            .key("duration")
-            .font(k.ty.small)
-            .color(p.muted)
-            .nowrap(),
+    let meta = meta_row(
+        format!("pl-card-meta-{idx}"),
+        tag,
+        &duration,
+        m.text(k.ty.small),
+        p,
+        m.inner_gap,
     );
+    let (fill, border_w, border) = track_surface(selected, is_playing, true, p);
 
-    col()
+    let card = col()
         .key(format!("pl-card-{idx}"))
-        .w(CARD_W)
-        .gap(Space::XS)
-        .padding(Space::SM)
+        .w(m.card_width)
+        .gap(m.inner_gap)
+        .padding(m.card_pad)
         .radius(Radius::LG)
-        .fill(if selected || is_playing {
-            p.selected_fill()
-        } else {
-            p.card
-        })
-        .border(
-            if selected { 1.5 } else { 1.0 },
-            if selected {
-                p.accent_text()
-            } else if is_playing {
-                p.accent.alpha(0.55)
-            } else {
-                p.border_soft
-            },
-        )
+        .fill(fill)
+        .border(border_w, border)
         .hover(p.hover())
         .press(p.press())
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .role("option")
+        .label(title.clone())
+        .a11y_selected(selected)
         .help("Drag to reorder")
         .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
+        .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
+            let changed = if visible {
+                s.cover_visible.insert(tid)
+            } else {
+                s.cover_visible.remove(&tid)
+            };
+            if changed {
+                tx.request_poll();
+            }
+        })
         .on_drag_payload(move |_: &AppState| {
             Some(DragPayload::new(PlaylistItemDrag {
                 playlist_id: pl_id,
@@ -351,29 +324,21 @@ fn playlist_item_card(
             },
         )
         .child(
-            row()
-                .key(format!("pl-card-cover-{idx}"))
-                .w_full()
-                .justify_center()
-                .child(cover_el(
-                    s.cover_for(tid),
-                    Heights::COVER_GRID,
-                    Radius::MD,
-                    k,
-                    p,
-                )),
+            cover_block(s.cover_for(tid), m.cover_grid, Radius::MD, k, p)
+                .key(format!("pl-card-cover-{idx}")),
         )
         .child(
             row()
                 .key(format!("pl-card-title-row-{idx}"))
                 .w_full()
                 .min_w(0.0)
-                .gap(Space::XXS)
-                .center_y()
+                .h(m.title_height)
+                .items_start()
+                .gap(m.size(Space::XXS))
                 .child(
                     text(title.clone())
                         .key("title")
-                        .font(k.ty.ui_medium)
+                        .font(m.text(k.ty.ui_medium))
                         .color(if missing { p.red_text() } else { p.text })
                         .max_lines(2)
                         .grow(1.0)
@@ -382,7 +347,10 @@ fn playlist_item_card(
                 )
                 .child(remove),
         )
-        .child(meta)
+        .child(meta);
+    key_activate(card, move |s: &mut AppState, _tx: &mut Tx| {
+        select_item(s, tid)
+    })
 }
 
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
@@ -464,6 +432,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
 
     let pl_id = pl.id;
     let live = is_live_playlist(s, pl);
+    let m = ItemMetrics::new(snap.settings.item_scale.factor());
+    let ctx = ItemCtx { k, p, m: &m };
 
     // ---- Header block: read-only scene/playlist name ----------------------------------
     let name = pl.name.clone();
@@ -566,9 +536,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .min_w(0.0)
             .flex_wrap()
             .items_start()
-            .gap(Space::MD);
+            .gap(m.gap);
         for (idx, tid) in pl.items.iter().copied().enumerate() {
-            grid = grid.child(playlist_item_card(s, pl_id, idx, tid, k, p));
+            grid = grid.child(playlist_item_card(s, pl_id, idx, tid, &ctx));
         }
         grid
     } else {
@@ -577,9 +547,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .key("playlist-item-rows")
             .w_full()
             .min_w(0.0)
-            .gap(Space::XXS);
+            .gap(m.size(Space::XXS));
         for (idx, tid) in pl.items.iter().copied().enumerate() {
-            rows = rows.child(playlist_item_row(s, pl_id, idx, len, tid, k, p));
+            rows = rows.child(playlist_item_row(s, pl_id, idx, len, tid, &ctx));
         }
         rows
     };
@@ -617,14 +587,10 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         .fill(p.panel_deep)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
         .child(
-            text(format!(
-                "{} track{}",
-                pl.items.len(),
-                if pl.items.len() == 1 { "" } else { "s" }
-            ))
-            .font(k.ty.small)
-            .color(p.muted)
-            .grow(1.0),
+            text(plural(pl.items.len(), "track"))
+                .font(k.ty.small)
+                .color(p.muted)
+                .grow(1.0),
         )
         .child(add_btn);
 

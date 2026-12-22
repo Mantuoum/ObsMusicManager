@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use rune::{col, el, icon, row, text, Align, Cursor, El, ScrollSpec};
+use rune::{col, el, icon, row, text, Align, Cursor, El, ScrollSpec, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::theme::{Heights, Pal, Radius, Space};
@@ -13,6 +13,17 @@ use super::{
     SettingsTab,
 };
 use rune_kit::ScrollBar as _;
+
+/// Selects a scene for playlist editing and marks the Scenes pane selected. Changing the
+/// selected scene clears any Scene Playlist item selection so it cannot leak into another
+/// scene's playlist (even when both playlists share a track).
+fn select_scene(s: &mut AppState, name: &str) {
+    if s.selected_scene.as_deref() != Some(name) {
+        s.selected_playlist_item = None;
+    }
+    s.selected_scene = Some(name.to_string());
+    s.selected_pane = PanelId::Scenes;
+}
 
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
     let snap = s.snap();
@@ -137,12 +148,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
         let live = obs.current_scene.as_deref() == Some(scene_name.as_str());
         let selected = s.selected_scene.as_deref() == Some(scene_name.as_str());
 
-        let select_scene = {
+        let select_scene_press = {
             let name = scene_name.clone();
-            move |s: &mut AppState| {
-                s.selected_scene = Some(name.clone());
-                s.selected_pane = PanelId::Scenes;
-            }
+            move |s: &mut AppState| select_scene(s, &name)
         };
 
         let mut title_row = row()
@@ -170,11 +178,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
                 let count_text = if pl.items.is_empty() {
                     "Empty".to_string()
                 } else {
-                    format!(
-                        "{} track{}",
-                        pl.items.len(),
-                        if pl.items.len() == 1 { "" } else { "s" }
-                    )
+                    widgets::plural(pl.items.len(), "track")
                 };
                 // The playlist is named after its scene, so don't repeat the scene name; the
                 // card already shows the scene name above.
@@ -241,6 +245,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
             .hover(p.hover())
             .press(p.press())
             .cursor(Cursor::Pointer)
+            .focusable(true)
             .role("button")
             .label(format!(
                 "Scene {}{}",
@@ -249,7 +254,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
             ))
             .a11y_selected(selected)
             .help(format!("Scene: {scene_name}\n{playlist_help}"))
-            .on_press(select_scene)
+            .on_press(select_scene_press)
             .child(dot(if live { p.accent } else { p.faint }, 8.0))
             .child(
                 col()
@@ -260,6 +265,10 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
                     .child(title_row)
                     .child(playlist_line),
             );
+        let card = widgets::key_activate(card, {
+            let name = scene_name.clone();
+            move |s: &mut AppState, _tx: &mut Tx| select_scene(s, &name)
+        });
 
         rows = rows.child(
             row()

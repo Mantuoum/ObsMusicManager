@@ -1,9 +1,10 @@
 //! Small shared visual pieces and the SVG icon set (no external icon font needed).
 
-use rune::{el, icon, row, text, Color, Cursor, El, Icon, TextEdit, TextStyle};
+use rune::{el, icon, row, text, Color, Cursor, El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 use super::theme::{Heights, Pal, Radius, Space};
+use super::AppState;
 
 macro_rules! ic {
     ($name:ident, $id:literal, $body:literal) => {
@@ -171,22 +172,26 @@ ic!(
     r#"<path d="M3 9.4V8a5 5 0 0110 0v1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><rect x="2.2" y="8.8" width="2.8" height="4.4" rx="1.2" fill="currentColor"/><rect x="11" y="8.8" width="2.8" height="4.4" rx="1.2" fill="currentColor"/>"#
 );
 
-/// Icon-only, ghost-muted, small: the standard secondary action button.
+/// Icon-only, ghost-muted, small glyph with a `Heights::BUTTON_SM` square hit target:
+/// the standard secondary action button.
 pub fn icon_btn(icon: &'static Icon, label: &str) -> IconButton {
     IconButton::new(icon)
         .label(label)
         .help(label)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
+        .side(Heights::BUTTON_SM)
 }
 
-/// Icon-only, ghost, small: used for transport and list actions.
+/// Icon-only, ghost, small glyph with a `Heights::BUTTON_SM` square hit target: used for
+/// transport-adjacent and list actions.
 pub fn icon_btn_ghost(icon: &'static Icon, label: &str) -> IconButton {
     IconButton::new(icon)
         .label(label)
         .help(label)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Small)
+        .side(Heights::BUTTON_SM)
 }
 
 /// Icon-only, ghost, transport-sized: square `Heights::TRANSPORT_BUTTON` hit area with the
@@ -201,16 +206,60 @@ pub fn transport_icon_btn(icon: &'static Icon, label: &str) -> IconButton {
         .side(Heights::TRANSPORT_BUTTON)
 }
 
-/// A rounded coloured pill (kind tags, LIVE, counts).
-pub fn pill(label: impl Into<String>, fill: Color, fg: Color, font: TextStyle) -> El {
+/// True for the keyboard activation keys: Enter or Space (including the `Command(' ')` form a
+/// scripted or native Cmd-Space sends).
+pub fn is_activate_key(ev: &KeyEvent) -> bool {
+    match &ev.key {
+        Key::Enter => true,
+        Key::Text(t) => t.as_str() == " ",
+        Key::Command(c) => *c == ' ',
+        _ => false,
+    }
+}
+
+/// Attaches Enter/Space keyboard activation to a focusable custom control. The handler consumes
+/// the key when it activates so the app-level shortcut handler never double-fires.
+pub fn key_activate(el: El, f: impl Fn(&mut AppState, &mut Tx) + 'static) -> El {
+    el.on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+        if is_activate_key(ev) {
+            f(s, tx);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// `"{n} {singular}"` with a trailing `s` unless `n == 1` (regular plurals only).
+pub fn plural(n: usize, singular: &str) -> String {
+    if n == 1 {
+        format!("{n} {singular}")
+    } else {
+        format!("{n} {singular}s")
+    }
+}
+
+/// A rounded coloured pill of a fixed height (kind tags, LIVE, counts).
+pub fn pill_h(
+    label: impl Into<String>,
+    fill: Color,
+    fg: Color,
+    font: TextStyle,
+    height: f32,
+) -> El {
     let label: String = label.into();
     row()
-        .h(Space::XL)
+        .h(height)
         .px(Space::SM)
         .center()
         .radius(Radius::SM)
         .fill(fill)
         .child(text(label).font(font).color(fg).nowrap())
+}
+
+/// A rounded coloured pill (kind tags, LIVE, counts).
+pub fn pill(label: impl Into<String>, fill: Color, fg: Color, font: TextStyle) -> El {
+    pill_h(label, fill, fg, font, Space::XL)
 }
 
 /// A small rounded keycap pill for shortcut labels (used by the Keyboard shortcuts screen).
@@ -306,4 +355,34 @@ pub fn pressable_row(key: String, p: &Pal) -> El {
         .cursor(Cursor::Pointer)
         .focusable(true)
         .radius(Radius::MD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Mods;
+
+    fn key(k: Key) -> KeyEvent {
+        KeyEvent {
+            key: k,
+            mods: Mods::NONE,
+        }
+    }
+
+    #[test]
+    fn plural_handles_singular_and_regular_plurals() {
+        assert_eq!(plural(1, "track"), "1 track");
+        assert_eq!(plural(0, "track"), "0 tracks");
+        assert_eq!(plural(2, "file"), "2 files");
+        assert_eq!(plural(1, "shortcut"), "1 shortcut");
+    }
+
+    #[test]
+    fn activate_keys_are_enter_and_space() {
+        assert!(is_activate_key(&key(Key::Enter)));
+        assert!(is_activate_key(&key(Key::Text(" ".into()))));
+        assert!(is_activate_key(&key(Key::Command(' '))));
+        assert!(!is_activate_key(&key(Key::Text("a".into()))));
+        assert!(!is_activate_key(&key(Key::Escape)));
+    }
 }

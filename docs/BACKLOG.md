@@ -16,7 +16,19 @@ work and remain fixed. F-14 (themes) is **delivered** in the MVP (review round 3
 five built-in palettes plus custom themes loaded from `config/themes/{id}.json` using the
 same token template (import/template/reload/delete in Settings → Appearance). F-09 was
 expanded into **F-24** (per-track + per-scene volume; spec in §4 below) and is not
-implemented yet.
+implemented yet — the schema is now **v4**, so F-24's data bump will be **v5**.
+
+Review round 4 delivered **F-25 universal item scaling** (schema v4: one `settings.item_scale`
+preset **Small / Mid / Large**, default Mid, factors 0.85 / 1.0 / 1.25, edited with one
+"Item scale" segmented control in Settings → Appearance and applied to both Library and
+Scene Playlist via `theme::ItemMetrics`), plus F-21 accessibility progress (keyboard
+activation/focus across custom controls,
+arrow-key navigation, WCAG AA muted/faint contrast, labels), asynchronous local import
+scanning (`omm-import`) and startup duration backfill (`omm-durations`) with seekable local
+tracks, generic engine notices shown as toasts, a viewport-driven cover LRU, fixed-height
+Box cards with shared playing/selected highlights, honest offline states, and a Windows
+GUI-subsystem release executable (no console window). F-21 still has remaining
+screen-reader/full-a11y audit work.
 
 ---
 
@@ -47,10 +59,11 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | F-18 | Usage log / diagnostics export | Support and bug reports | S | In-memory ring log → file on demand; no telemetry |
 | F-19 | Portable backup/restore bundle | One JSON with settings, library, playlists | S | Portable bundle; audio files stay in place |
 | F-20 | Streamer.bot / OBS event-driven playlist switching | e.g. "sub → hype playlist" | M | On top of F-12 rules |
-| F-21 | Accessibility pass | Keyboard-only, screen reader labels | M | Rune a11y roles/labels; verified with `--tree` |
+| F-21 | Accessibility pass | Keyboard-only, screen reader labels | M | Round 4 delivered keyboard activation (Enter/Space via `widgets::key_activate`) on Settings tabs, theme cards, Playback radio rows, Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons; arrow-key navigation on Settings tabs and Playback radio rows; WCAG AA muted/faint contrast; labels on custom controls. Remaining: fuller screen-reader audit and focus-order review |
 | F-22 | Auto-update check | Notify of new versions | S | Optional, off by default; no background network otherwise |
-| F-23 | Licenses & open-source notices | Credit every OSS component with its license | S | In MVP: `THIRD_PARTY_NOTICES.md` generated from `Cargo.lock`; About tab reorganized into grouped cards (UI, Audio, Networking/data, External tools; review round 2); kept current each release |
-| F-24 | **Per-track + per-scene volume** (layered on master volume) | Balance loudness per track and per scene without touching Windows or OBS faders | M | Expands F-09. Effective gain = master × scene × track (each 0..=1, default 1, clamped); spec in §4 below |
+| F-23 | Licenses & open-source notices | Credit every OSS component with its license | S | In MVP: `THIRD_PARTY_NOTICES.md` generated from `Cargo.lock` (round 4: 222 third-party packages = 161 crates.io + 61 Rune git; direct `sha1 0.10` removed, `sha1 0.11` stays transitive); About tab grouped into cards (UI, Audio, Networking/data, External tools; review round 2); About copy states license identifiers/notices are listed in the notices file and full license texts live in each package's repository; kept current each release |
+| F-24 | **Per-track + per-scene volume** (layered on master volume) | Balance loudness per track and per scene without touching Windows or OBS faders | M | Expands F-09. Effective gain = master × scene × track (each 0..=1, default 1, clamped); spec in §4 below. Current schema v4 → bump v5 |
+| F-25 | ~~Item scaling~~ | Delivered in MVP review round 4 | — | One universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, schema v4; factors 0.85 / 1.0 / 1.25) shared by both panels; Settings → Appearance has one "Item scale" segmented control (`settings-item-scale`) applying immediately and persisting; scales rows/cards, covers, titles, tags, metadata/durations, pill heights, padding/gaps in Library and Scene Playlist (List & Box) via `theme::ItemMetrics`; shared `ui/track_widgets.rs`; transport/panel chrome unchanged; demos `demo-scaled` / `demo-box-scaled` (Large), `demo-scaled-small` (Small); see `SPEC.md` §4, §8, §10 |
 
 ---
 
@@ -230,8 +243,8 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 - `library.json`: `Track.volume: f32` (`#[serde(default = "default_one")]`, clamp
   `0.0..=1.0` in `normalize`).
 - `playlists.json`: `Playlist.volume: f32` (same default/clamp).
-- Schema bump for both files whose shape changes (current schema is **v3**, so the bump
-  will be **v4**); v3 files load with `volume = 1.0`. No new runtime state. `Snapshot`
+- Schema bump for both files whose shape changes (current schema is **v4**, so the bump
+  will be **v5**); v4 files load with `volume = 1.0`. No new runtime state. `Snapshot`
   exposes each track's and playlist's volume plus the active effective gain for display.
 
 ### 4.3 Commands / events
@@ -266,7 +279,7 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 
 ### 4.6 Done when
 
-- [ ] schema bump + v3 → v4 load test (missing fields default 1.0, out-of-range clamps)
+- [ ] schema bump + v4 → v5 load test (missing fields default 1.0, out-of-range clamps)
 - [ ] pure core tests for effective gain (master × scene × track, clamping, zero, finite)
 - [ ] mixer test: per-voice gain applies on top of master, ramps without a click, never
       emits `TrackEnded`

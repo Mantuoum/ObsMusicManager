@@ -2,25 +2,37 @@
 //!
 //! # Design tokens
 //!
-//! [`Space`], [`Radius`] and [`Heights`] are the single source of truth for spacing, corner
-//! radii and control heights. Every UI spacing/padding/gap/radius/control height should use
-//! them instead of raw numbers.
+//! [`Space`], [`Radius`], [`Heights`] and [`Widths`] are the single source of truth for spacing,
+//! corner radii, control heights and fixed layout widths. Every UI spacing/padding/gap/radius/
+//! control height should use them instead of raw numbers, and layout widths should use
+//! [`Widths`] where a token exists.
+//!
+//! [`ItemMetrics`] scales the Library and Scene Playlist item layouts (rows, cards, covers,
+//! titles, tags and metadata) by the factor of the user's shared item-scale preset
+//! (`ItemScale::Small` / `Mid` / `Large`, default `Mid`). Its only raw base value is the
+//! 20 pt base line height of rune-kit's `ui_medium` text style.
 //!
 //! # Palettes and how they are applied
 //!
 //! The five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) live in
-//! `Pal` below with the exact hex tokens (`bg`, `panel`, `panel_deep`, `card`, `card_hover`,
-//! `field`, `border`, `border_soft`, `text`, `muted`, `faint`, `accent`, `accent_soft`, `purple`,
-//! `amber`, `red`). Custom themes (`Snapshot::custom_themes`, each a `CustomTheme` with the
-//! same token set as hex strings) are resolved in memory by [`resolve_palette`] /
-//! [`custom_palette`]; this module performs no disk I/O and does not know where the files live.
+//! `crate::api::BUILTIN_PALETTES` (single source of truth shared with the custom-theme template
+//! and the settings UI), each with the exact hex tokens (`bg`, `panel`, `panel_deep`, `card`,
+//! `card_hover`, `field`, `border`, `border_soft`, `text`, `muted`, `faint`, `accent`,
+//! `accent_soft`, `purple`, `amber`, `red`). [`palette`] resolves a built-in id through
+//! `crate::api::builtin_palette` and converts it to [`Pal`] (unknown names fall back to
+//! Graphite). [`THEMES`] lists the picker ids and labels from the same API table.
+//!
+//! Custom themes (`Snapshot::custom_themes`, each a `CustomTheme` with the same token set as
+//! hex strings) are resolved in memory by [`resolve_palette`] / [`custom_palette`]; this module
+//! performs no disk I/O and does not know where the files live.
 //!
 //! Two layers consume the palette:
 //! 1. **Rune-kit components** (`Button`, `TextInput`, `Switch`, `Slider`, `Select`, `Dialog`,
 //!    ...) read a `rune_kit::Kit`. `make_kit` starts from `Kit::from_palette(PaletteSeed { bg,
 //!    fg: text, accent })` so radii/typography/elevation stay sane, then overwrites the
 //!    semantic palette tokens (`Kit::c`) with the palette colours (panel/card/border/text/
-//!    accent/status colours, hover/press overlays) and uses small radii.
+//!    accent/status colours, hover/press overlays) and maps `KitRadius` onto our [`Radius`]
+//!    tokens.
 //! 2. **Custom chrome** (shell, panel bodies, rows, transport/status bars, settings cards) is
 //!    painted directly with `Pal` colours via `El::fill` / `El::border` / `El::color`.
 //!
@@ -29,10 +41,10 @@
 //! `pending_theme`). Headless `--scene theme-*` snapshots override the same fields so every
 //! screen can be rendered in all five themes without a live core.
 
-use rune::{color::hex, Color};
+use rune::{color::hex, Color, TextStyle};
 use rune_kit::{Kit, PaletteSeed, Radius as KitRadius, StateColors};
 
-use crate::api::CustomTheme;
+use crate::api::{builtin_palette, BuiltinPalette, CustomTheme, BUILTIN_PALETTES};
 
 /// Spacing scale (padding, gaps, margins) in points. Single source of truth for all UI spacing.
 pub struct Space;
@@ -53,6 +65,7 @@ impl Radius {
     pub const MD: f32 = 6.0;
     pub const LG: f32 = 8.0;
     pub const XL: f32 = 10.0;
+    pub const XXL: f32 = 14.0;
     pub const PILL: f32 = 999.0;
 }
 
@@ -70,10 +83,110 @@ impl Heights {
     pub const STATUS: f32 = 28.0;
     pub const COVER_LIST: f32 = 28.0;
     pub const COVER_GRID: f32 = 104.0;
+    pub const COVER_CARD_W: f32 = 124.0;
     pub const MIN_PANE: f32 = 220.0;
 }
 
-/// Palette tokens for one built-in theme (see the module docs for how they are applied).
+/// Fixed layout widths in points (navigation, pickers, sliders, labels, content columns and
+/// toasts) that are not spacing, control heights or pane minimums.
+pub struct Widths;
+impl Widths {
+    pub const SETTINGS_NAV: f32 = 176.0;
+    pub const SETTINGS_CONTENT: f32 = 760.0;
+    pub const FIELD_PORT: f32 = 120.0;
+    pub const SELECT_DEVICE: f32 = 360.0;
+    pub const THEME_CARD: f32 = 152.0;
+    pub const SLIDER_TRANSITION: f32 = 260.0;
+    pub const SLIDER_AUDIO: f32 = 260.0;
+    pub const SLIDER_VOLUME: f32 = 88.0;
+    pub const TIME_LABEL: f32 = 48.0;
+    pub const DURATION: f32 = 42.0;
+    pub const INDEX: f32 = 22.0;
+    pub const VOLUME_LABEL: f32 = 34.0;
+    pub const HELP_SIDE: f32 = 200.0;
+    pub const HELP_CONTENT: f32 = 880.0;
+    pub const STATUS_LOG: f32 = 46.0;
+    pub const TOAST_MAX: f32 = 560.0;
+}
+
+/// Base line height (points) of item text at 100% scale; matches rune-kit's `ui_medium`
+/// base line height. Documented here because rune-kit styles are the source of the value.
+const ITEM_BASE_LINE_HEIGHT: f32 = 20.0;
+/// Box card titles reserve two lines so every card in a row has the same height.
+const ITEM_TITLE_LINES: f32 = 2.0;
+/// Documented lower bound for the item-scale factor (the `Small` preset sits above it).
+const ITEM_SCALE_MIN: f32 = 0.8;
+/// Documented upper bound for the item-scale factor (the `Large` preset sits below it).
+const ITEM_SCALE_MAX: f32 = 1.5;
+/// Default factor for non-finite input (100%, the `Mid` preset).
+const ITEM_SCALE_DEFAULT: f32 = 1.0;
+
+/// Scaled item-layout metrics for the Library and Scene Playlist panels.
+///
+/// Every geometry value is derived from [`Space`], [`Heights`] and [`Widths`] tokens multiplied
+/// by [`ItemMetrics::scale`] (clamped to 0.8..=1.5, non-finite values become `1.0`). Use
+/// [`ItemMetrics::text`] to scale a rune-kit text style and [`ItemMetrics::size`] for any
+/// other base dimension (icons, dots, radii).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemMetrics {
+    pub scale: f32,
+    pub row_height: f32,
+    pub cover_list: f32,
+    pub cover_grid: f32,
+    pub card_width: f32,
+    pub card_pad: f32,
+    pub gap: f32,
+    pub inner_gap: f32,
+    pub pill_height: f32,
+    pub line_height: f32,
+    pub title_height: f32,
+    pub index_width: f32,
+    pub duration_width: f32,
+}
+
+impl ItemMetrics {
+    /// Metrics for `scale`, clamped to 0.8..=1.5; non-finite input falls back to `1.0`.
+    pub fn new(scale: f32) -> Self {
+        let scale = if scale.is_finite() {
+            scale.clamp(ITEM_SCALE_MIN, ITEM_SCALE_MAX)
+        } else {
+            ITEM_SCALE_DEFAULT
+        };
+        let line_height = ITEM_BASE_LINE_HEIGHT * scale;
+        ItemMetrics {
+            scale,
+            row_height: Heights::ROW * scale,
+            cover_list: Heights::COVER_LIST * scale,
+            cover_grid: Heights::COVER_GRID * scale,
+            card_width: Heights::COVER_CARD_W * scale,
+            card_pad: Space::SM * scale,
+            gap: Space::SM * scale,
+            inner_gap: Space::XS * scale,
+            pill_height: Space::XL * scale,
+            line_height,
+            title_height: ITEM_TITLE_LINES * line_height,
+            index_width: Widths::INDEX * scale,
+            duration_width: Widths::DURATION * scale,
+        }
+    }
+
+    /// Scales a text style's size, line height and tracking by the item scale.
+    pub fn text(&self, style: TextStyle) -> TextStyle {
+        TextStyle {
+            size: style.size * self.scale,
+            line_height: style.line_height * self.scale,
+            tracking: style.tracking * self.scale,
+            ..style
+        }
+    }
+
+    /// Scales any base dimension (icon size, dot, radius, ...) by the item scale.
+    pub fn size(&self, base: f32) -> f32 {
+        base * self.scale
+    }
+}
+
+/// Palette tokens for one theme (see the module docs for how they are applied).
 #[derive(Clone, Copy, Debug)]
 pub struct Pal {
     pub light: bool,
@@ -95,80 +208,53 @@ pub struct Pal {
     pub red: Color,
 }
 
-/// `(id, display name)` of the five themes, in picker order. `graphite` is the default.
+/// `(id, display name)` of the five built-in themes, in picker order, from the API palette
+/// table. `graphite` is the default.
 pub const THEMES: [(&str, &str); 5] = [
-    ("graphite", "Graphite"),
-    ("macchiato", "Macchiato"),
-    ("mocha", "Mocha"),
-    ("frappe", "Frappe"),
-    ("latte", "Latte"),
+    (BUILTIN_PALETTES[0].id, BUILTIN_PALETTES[0].name),
+    (BUILTIN_PALETTES[1].id, BUILTIN_PALETTES[1].name),
+    (BUILTIN_PALETTES[2].id, BUILTIN_PALETTES[2].name),
+    (BUILTIN_PALETTES[3].id, BUILTIN_PALETTES[3].name),
+    (BUILTIN_PALETTES[4].id, BUILTIN_PALETTES[4].name),
 ];
 
 fn hexc(s: &str) -> Color {
     hex(s).unwrap_or(Color::WHITE)
 }
 
-macro_rules! pal {
-    ($light:expr, $bg:expr, $panel:expr, $panel_deep:expr, $card:expr, $card_hover:expr, $field:expr,
-     $border:expr, $border_soft:expr, $text:expr, $muted:expr, $faint:expr, $accent:expr,
-     $accent_soft:expr, $purple:expr, $amber:expr, $red:expr) => {
-        Pal {
-            light: $light,
-            bg: hexc($bg),
-            panel: hexc($panel),
-            panel_deep: hexc($panel_deep),
-            card: hexc($card),
-            card_hover: hexc($card_hover),
-            field: hexc($field),
-            border: hexc($border),
-            border_soft: hexc($border_soft),
-            text: hexc($text),
-            muted: hexc($muted),
-            faint: hexc($faint),
-            accent: hexc($accent),
-            accent_soft: hexc($accent_soft),
-            purple: hexc($purple),
-            amber: hexc($amber),
-            red: hexc($red),
-        }
-    };
+fn pal_from_builtin(bp: &BuiltinPalette) -> Pal {
+    Pal {
+        light: bp.light,
+        bg: hexc(bp.bg),
+        panel: hexc(bp.panel),
+        panel_deep: hexc(bp.panel_deep),
+        card: hexc(bp.card),
+        card_hover: hexc(bp.card_hover),
+        field: hexc(bp.field),
+        border: hexc(bp.border),
+        border_soft: hexc(bp.border_soft),
+        text: hexc(bp.text),
+        muted: hexc(bp.muted),
+        faint: hexc(bp.faint),
+        accent: hexc(bp.accent),
+        accent_soft: hexc(bp.accent_soft),
+        purple: hexc(bp.purple),
+        amber: hexc(bp.amber),
+        red: hexc(bp.red),
+    }
 }
 
-/// Palette for `name`; unknown names fall back to `graphite`.
+/// Palette for `name` from the API built-in table; unknown names fall back to `graphite`.
 pub fn palette(name: &str) -> Pal {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "macchiato" => pal!(
-            false, "#24273A", "#1E2030", "#181926", "#363A4F", "#494D64", "#181926", "#5B6078",
-            "#494D64", "#CAD3F5", "#A5ADCB", "#8087A2", "#0097FF", "#1C3D61", "#C6A0F6", "#F5A97F",
-            "#ED8796"
-        ),
-        "mocha" => pal!(
-            false, "#1E1E2E", "#181825", "#11111B", "#313244", "#45475A", "#11111B", "#585B70",
-            "#45475A", "#CDD6F4", "#A6ADC8", "#7F849C", "#0097FF", "#183657", "#CBA6F7", "#FAB387",
-            "#F38BA8"
-        ),
-        "frappe" => pal!(
-            false, "#303446", "#292C3C", "#232634", "#414559", "#51576D", "#232634", "#626880",
-            "#51576D", "#C6D0F5", "#A5ADCE", "#838BA7", "#0097FF", "#26476B", "#CA9EE6", "#EF9F76",
-            "#E78284"
-        ),
-        "latte" => pal!(
-            true, "#EFF1F5", "#E6E9EF", "#DCE0E8", "#CCD0DA", "#BCC0CC", "#E6E9EF", "#ACB0BE",
-            "#CCD0DA", "#4C4F69", "#6C6F85", "#8C8FA1", "#0097FF", "#C3E0F6", "#8839EF", "#DF8E1D",
-            "#D20F39"
-        ),
-        _ => pal!(
-            false, "#0E1013", "#15171B", "#111316", "#1B1E23", "#20242A", "#0C0E11", "#30343C",
-            "#252930", "#E8ECEF", "#8A919A", "#5C636C", "#0097FF", "#0A314E", "#8B78E6", "#D6A656",
-            "#DE6969"
-        ),
-    }
+    let bp = builtin_palette(name)
+        .or_else(|| builtin_palette("graphite"))
+        .unwrap_or(&BUILTIN_PALETTES[0]);
+    pal_from_builtin(bp)
 }
 
 /// Whether `name` is one of the five built-in theme ids (trimmed, case-insensitive).
 pub fn is_builtin(name: &str) -> bool {
-    let n = name.trim().to_ascii_lowercase();
-    THEMES.iter().any(|(id, _)| *id == n)
+    builtin_palette(name).is_some()
 }
 
 /// Converts a custom theme's hex tokens into a [`Pal`]. Returns `None` if any of the 16
@@ -265,7 +351,8 @@ impl Pal {
 }
 
 /// Builds the `rune_kit::Kit` for `p`: semantic palette tokens from `Pal` values, neutral
-/// radii/typography/elevation from `Kit::from_palette`.
+/// typography/elevation from `Kit::from_palette`, and radii mapped onto [`Radius`] tokens
+/// (xs = SM, sm = MD, md = LG, lg = XL, xl = XXL).
 pub fn make_kit(p: &Pal) -> Kit {
     let mut k = Kit::from_palette(PaletteSeed {
         bg: p.bg,
@@ -275,10 +362,10 @@ pub fn make_kit(p: &Pal) -> Kit {
     k.dark = !p.light;
     k.radius = KitRadius {
         xs: Radius::SM,
-        sm: 5.0,
-        md: 7.0,
+        sm: Radius::MD,
+        md: Radius::LG,
         lg: Radius::XL,
-        xl: 14.0,
+        xl: Radius::XXL,
     };
 
     let hover = p.hover();
@@ -369,7 +456,7 @@ pub fn make_kit(p: &Pal) -> Kit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ThemePalette;
+    use crate::api::{ItemScale, ThemePalette};
 
     fn pal_eq(a: &Pal, b: &Pal) -> bool {
         a.light == b.light
@@ -419,24 +506,64 @@ mod tests {
         }
     }
 
-    fn graphite_hexes() -> [&'static str; 16] {
-        [
-            "#0E1013", "#15171B", "#111316", "#1B1E23", "#20242A", "#0C0E11", "#30343C", "#252930",
-            "#E8ECEF", "#8A919A", "#5C636C", "#0097FF", "#0A314E", "#8B78E6", "#D6A656", "#DE6969",
-        ]
+    /// Custom-theme JSON shape built from the API's Graphite palette (no duplicated table).
+    fn graphite_template(id: &str) -> CustomTheme {
+        let bp = builtin_palette("graphite").expect("API defines graphite");
+        CustomTheme {
+            id: id.into(),
+            palette: ThemePalette {
+                name: id.into(),
+                light: bp.light,
+                bg: bp.bg.into(),
+                panel: bp.panel.into(),
+                panel_deep: bp.panel_deep.into(),
+                card: bp.card.into(),
+                card_hover: bp.card_hover.into(),
+                field: bp.field.into(),
+                border: bp.border.into(),
+                border_soft: bp.border_soft.into(),
+                text: bp.text.into(),
+                muted: bp.muted.into(),
+                faint: bp.faint.into(),
+                accent: bp.accent.into(),
+                accent_soft: bp.accent_soft.into(),
+                purple: bp.purple.into(),
+                amber: bp.amber.into(),
+                red: bp.red.into(),
+            },
+        }
     }
 
     #[test]
-    fn builtin_resolution_is_unchanged() {
-        for (id, _) in THEMES {
+    fn builtin_resolution_comes_from_api_palettes() {
+        for (id, label) in THEMES {
+            let bp = builtin_palette(id).expect("THEMES ids exist in the API table");
+            assert_eq!(bp.name, label);
             assert!(is_builtin(id));
             assert!(is_builtin(&format!(" {} ", id.to_ascii_uppercase())));
-            assert!(pal_eq(&palette(id), &resolve_palette(id, &[])));
+            let p = palette(id);
+            assert_eq!(p.light, bp.light);
+            assert_eq!(p.bg, hex(bp.bg).unwrap());
+            assert_eq!(p.panel, hex(bp.panel).unwrap());
+            assert_eq!(p.muted, hex(bp.muted).unwrap());
+            assert_eq!(p.faint, hex(bp.faint).unwrap());
+            assert_eq!(p.accent, hex(bp.accent).unwrap());
+            assert!(pal_eq(&p, &resolve_palette(id, &[])));
         }
+        assert_eq!(
+            THEMES.map(|(id, _)| id),
+            ["graphite", "macchiato", "mocha", "frappe", "latte"]
+        );
+        assert_eq!(
+            THEMES.map(|(_, label)| label),
+            ["Graphite", "Macchiato", "Mocha", "Frappe", "Latte"]
+        );
         assert!(!is_builtin("custom"));
         assert!(!is_builtin(""));
         assert!(palette("latte").light);
         assert!(!palette("graphite").light);
+        // Every built-in id resolves case-insensitively in the API lookup.
+        assert!(pal_eq(&palette("LATTE"), &palette("latte")));
     }
 
     #[test]
@@ -472,7 +599,7 @@ mod tests {
 
     #[test]
     fn graphite_template_resolves_to_builtin_palette() {
-        let t = custom("mine", false, graphite_hexes());
+        let t = graphite_template("mine");
         let p = custom_palette(&t).expect("graphite hex template is valid");
         assert!(pal_eq(&p, &palette("graphite")));
     }
@@ -480,27 +607,99 @@ mod tests {
     #[test]
     fn unknown_name_falls_back_to_graphite() {
         let fallback = palette("graphite");
+        assert!(pal_eq(&fallback, &palette("does-not-exist")));
         assert!(pal_eq(&fallback, &resolve_palette("does-not-exist", &[])));
-        let t = custom("ocean", false, graphite_hexes());
+        let t = graphite_template("ocean");
         assert!(pal_eq(&fallback, &resolve_palette("nope", &[t])));
     }
 
     #[test]
     fn invalid_custom_hex_is_ignored() {
-        let mut hexes = graphite_hexes();
-        hexes[11] = "not-a-colour";
-        let broken = custom("broken", false, hexes);
+        let mut broken = graphite_template("broken");
+        broken.palette.accent = "not-a-colour".into();
         assert!(custom_palette(&broken).is_none());
         let fallback = palette("graphite");
         assert!(pal_eq(&fallback, &resolve_palette("broken", &[broken])));
 
         // A built-in id always resolves to the built-in palette, even if a custom theme reuses it.
-        let mut hexes = graphite_hexes();
-        hexes[0] = "#FF0000";
-        let shadow = custom("mocha", false, hexes);
+        let mut shadow = graphite_template("mocha");
+        shadow.palette.bg = "#FF0000".into();
         assert!(pal_eq(
             &palette("mocha"),
             &resolve_palette("mocha", &[shadow])
         ));
+    }
+
+    #[test]
+    fn kit_radii_use_radius_tokens() {
+        let k = make_kit(&palette("graphite"));
+        assert_eq!(k.radius.xs, Radius::SM);
+        assert_eq!(k.radius.sm, Radius::MD);
+        assert_eq!(k.radius.md, Radius::LG);
+        assert_eq!(k.radius.lg, Radius::XL);
+        assert_eq!(k.radius.xl, Radius::XXL);
+        assert!(k.radius.xs < k.radius.sm);
+        assert!(k.radius.sm < k.radius.md);
+        assert!(k.radius.md < k.radius.lg);
+        assert!(k.radius.lg < k.radius.xl);
+    }
+
+    #[test]
+    fn item_metrics_clamp_and_reject_non_finite_scales() {
+        assert_eq!(ItemMetrics::new(0.0).scale, ITEM_SCALE_MIN);
+        assert_eq!(ItemMetrics::new(-2.0).scale, ITEM_SCALE_MIN);
+        assert_eq!(ItemMetrics::new(9.0).scale, ITEM_SCALE_MAX);
+        assert_eq!(ItemMetrics::new(f32::NAN).scale, ITEM_SCALE_DEFAULT);
+        assert_eq!(ItemMetrics::new(f32::INFINITY).scale, ITEM_SCALE_DEFAULT);
+        assert_eq!(
+            ItemMetrics::new(f32::NEG_INFINITY).scale,
+            ITEM_SCALE_DEFAULT
+        );
+        let base = ItemMetrics::new(1.0);
+        assert_eq!(base.scale, ITEM_SCALE_DEFAULT);
+    }
+
+    #[test]
+    fn item_metrics_scale_token_bases() {
+        let large = ItemScale::Large.factor();
+        let m = ItemMetrics::new(large);
+        assert_eq!(m.scale, 1.25);
+        assert_eq!(m.row_height, Heights::ROW * large);
+        assert_eq!(m.cover_list, Heights::COVER_LIST * large);
+        assert_eq!(m.cover_grid, Heights::COVER_GRID * large);
+        assert_eq!(m.card_width, Heights::COVER_CARD_W * large);
+        assert_eq!(m.card_pad, Space::SM * large);
+        assert_eq!(m.gap, Space::SM * large);
+        assert_eq!(m.inner_gap, Space::XS * large);
+        assert_eq!(m.pill_height, Space::XL * large);
+        assert_eq!(m.line_height, 20.0 * large);
+        assert_eq!(m.title_height, 2.0 * m.line_height);
+        assert_eq!(m.index_width, Widths::INDEX * large);
+        assert_eq!(m.duration_width, Widths::DURATION * large);
+
+        let mid = ItemMetrics::new(ItemScale::Mid.factor());
+        assert_eq!(mid.scale, 1.0);
+        assert_eq!(mid.row_height, Heights::ROW);
+
+        let small = ItemMetrics::new(ItemScale::Small.factor());
+        assert_eq!(small.scale, 0.85);
+        assert_eq!(small.card_width, Heights::COVER_CARD_W * 0.85);
+        assert_eq!(small.row_height, Heights::ROW * 0.85);
+        assert_eq!(small.size(14.0), 14.0 * 0.85);
+    }
+
+    #[test]
+    fn item_metrics_text_scales_size_line_height_and_tracking() {
+        let base = TextStyle::new(12.0, 500.0).lh(16.0).tracking(0.5);
+        let m = ItemMetrics::new(1.5);
+        let scaled = m.text(base);
+        assert_eq!(scaled.size, 18.0);
+        assert_eq!(scaled.line_height, 24.0);
+        assert_eq!(scaled.tracking, 0.75);
+        assert_eq!(scaled.weight, base.weight);
+        assert_eq!(scaled.family, base.family);
+        assert_eq!(scaled.variations, base.variations);
+        assert_eq!(scaled.features, base.features);
+        assert_eq!(scaled.italic, base.italic);
     }
 }

@@ -51,7 +51,6 @@ windows = { version = "0.62", features = [
 ] }
 ureq = "3"
 tungstenite = "0.30"
-sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = [

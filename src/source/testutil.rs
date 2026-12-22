@@ -1,5 +1,5 @@
-//! Test support: ffmpeg-generated fixtures in the shared temp folder, stream
-//! collectors, deterministic tests and `#[ignore]`d live YouTube checks.
+//! Test support: ffmpeg-generated fixtures in a unique per-process OS temp folder,
+//! stream collectors, deterministic tests and `#[ignore]`d live YouTube checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,15 @@ use crossbeam_channel::Receiver;
 use super::decode::Decoder;
 use super::{SourceEvent, StreamInput};
 
-/// All generated fixtures live here and are removed when the tests finish.
-pub const TEST_ROOT: &str = r"C:\My files\Open code projects\temp\omm-src-tests";
+/// Root directory for generated source-test fixtures: a unique per-process folder
+/// under the OS temp directory, removed when the tests finish.
+pub fn test_root() -> PathBuf {
+    std::env::temp_dir().join(format!("omm-src-tests-{}", std::process::id()))
+}
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// A per-test fixture directory under [`TEST_ROOT`], removed on drop.
+/// A per-test fixture directory under [`test_root`], removed on drop.
 pub struct TempDir {
     path: PathBuf,
 }
@@ -29,7 +32,9 @@ impl TempDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let path = Path::new(TEST_ROOT).join(unique);
+        let root = test_root();
+        fs::create_dir_all(&root).expect("create test fixture root");
+        let path = root.join(unique);
         fs::create_dir_all(&path).expect("create test fixture directory");
         TempDir { path }
     }
@@ -43,7 +48,7 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
         // Succeeds only once the last test directory is gone.
-        let _ = fs::remove_dir(TEST_ROOT);
+        let _ = fs::remove_dir(test_root());
     }
 }
 

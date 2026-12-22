@@ -1,11 +1,12 @@
 //! Core engine: owns library, playlists, playback state and OBS/audio/source wiring.
-//! CONTRACT (owned by the core worker): the UI only calls `CoreHandle::send` and reads
+//!
+//! Behaviour contract: `SPEC.md`. The UI only calls `CoreHandle::send` and reads
 //! `CoreHandle::snapshot()`; the core publishes a fresh `Arc<Snapshot>` after every
 //! change and periodically while playing (progress).
 //!
 //! Layout:
-//! - `library` — pure library/group rules (tracks, imports, YouTube entries, groups)
-//! - `playlists` — pure playlist rules (scene binding, items, mode toggle, normalization)
+//! - `library` — pure library/group rules (tracks, local scan/import, durations, groups)
+//! - `playlists` — pure playlist rules (scene binding, items, mode change, normalization)
 //! - `player` — pure playback logic (shuffle bag, ordered cursor, prev/history,
 //!   `on_enter` planning, resume points)
 //! - `engine` — the engine thread: commands, internal events, tick, saves, snapshots

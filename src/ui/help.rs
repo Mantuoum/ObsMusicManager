@@ -4,7 +4,7 @@
 use rune::{col, el, icon, row, text, Align, El, ScrollSpec, TextStyle};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
 
-use super::theme::{Pal, Radius, Space};
+use super::theme::{Pal, Radius, Space, Widths};
 use super::widgets::{self, *};
 use super::{
     active_playlist_id, display_binding, shortcut_display, sync_drafts, AppState, Screen,
@@ -200,6 +200,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             bullet(k, pv, "Discord-style groups", "With tracks selected, press New group and type a name. Group headers collapse/expand with the chevron; the \u{22ef} menu renames or deletes a group (its tracks stay in the library as Ungrouped)."),
             bullet(k, pv, "Groups are library-only", "Groups are folders for browsing the library \u{2014} they never add tracks to playlists and playlists ignore them. Use the Show dropdown to filter to one group, All music, or Ungrouped."),
             bullet(k, pv, "List and Box views", "Settings \u{2192} Appearance switches the Library and Scene Playlist between List (rows with a small cover) and Box (a cover-card grid). Covers are requested lazily as items become visible."),
+            bullet(k, pv, "Item scale", "Settings \u{2192} Appearance has one Item scale selector \u{2014} Small, Mid (default) or Large \u{2014} shared by the Library and Scene Playlist panels: rows, cards, covers, titles, tags and metadata resize together. The change applies immediately and is saved in settings."),
             bullet(k, pv, "Remove tracks", "Delete removes the selected tracks from the library and from every playlist. Audio files on disk are never touched."),
             bullet(k, pv, "Themes (built-in + custom)", "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes in Settings \u{2192} Appearance. Import a theme JSON file, create a template, reload, or delete a custom theme. Custom themes live in config/themes/*.json using the same palette tokens; the chosen theme is saved in settings.json."),
         ],
@@ -215,14 +216,15 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             bullet(k, pv, "Rearrange docks", "Drag a pane header (the grip and title area) onto another pane\u{2019}s edge to split beside it, or onto its middle to swap. The accent preview shows where it will land. Panes never shrink below 220 px."),
             bullet(k, pv, "Resize & persistence", "Drag the dividers to resize; double-click a divider to reset it to 50/50. The layout is saved to config/dock_layout.json and restored on launch. Docks \u{2192} Reset docks rebuilds the default layout of the active workspace preset (OMM_UI_LAYOUT=v1..v4, default v2: Scenes | Scene Playlist | Library)."),
             bullet(k, pv, "Menus & shortcuts", "File \u{2192} Settings, Help, Keyboard shortcuts (default F2), Exit. Docks \u{2192} Reset docks, Fullscreen selected pane, Guide. File \u{2192} Keyboard shortcuts lets you click Change and record a new shortcut for any action, toggle the global shortcut, or reset defaults. Media keys are fixed (Media Play/Pause, Next, Previous). The pane fullscreen default is the backquote/`~` key (unshifted)."),
+            bullet(k, pv, "Keyboard controls", "Tab moves focus between controls. Enter or Space activates the focused control, including Settings tabs, theme cards, Playback scene-entry options and custom rows. Arrow keys move between Settings tabs and between the Playback scene-entry options. Esc cancels shortcut recording, closes menus and dialogs, or goes back."),
             bullet(k, pv, "Background & tray", "Closing the window hides it to the system tray when \u{201c}Minimize to tray when closing\u{201d} is on in Settings \u{2192} Appearance: playback keeps running, the configurable global Play/Pause shortcut (default Ctrl+Alt+P) and the media keys still play/pause and skip while hidden, and the tray menu brings the window back, pauses/resumes or exits. File \u{2192} Exit and the Quit shortcut (default Ctrl+Q) always quit completely."),
-            bullet(k, pv, "Status bar & log", "The bottom bar shows OBS, scene, audio device, active jobs and the last log line. Press Log for the last 200 lines, or Settings to jump to configuration."),
+            bullet(k, pv, "Status bar & log", "The bottom bar shows OBS, scene, audio device, active jobs and the last log line. Press Log for the last 200 lines in the Log dialog, or Settings to jump to configuration."),
         ],
     );
 
     let content = col()
         .w_full()
-        .max_w(880.0)
+        .max_w(Widths::HELP_CONTENT)
         .gap(Space::XL)
         .padding(Space::XXL)
         .child(header)
@@ -256,7 +258,7 @@ fn shortcut_card(k: &Kit, p: &Pal, title: &str, rows: &[(&str, &str)]) -> El {
                 .center_y()
                 .child(
                     row()
-                        .w(200.0)
+                        .w(Widths::HELP_SIDE)
                         .shrink_by(0.0)
                         .center_y()
                         .child(keycap(keys, k, p)),
@@ -383,7 +385,41 @@ fn shortcut_action_row(s: &AppState, action: ShortcutAction, k: &Kit, p: &Pal) -
                     .hide_label()
                     .on_toggle(move |s: &mut AppState| {
                         let next = !on;
-                        s.update_settings(move |st| st.shortcuts.global_play_pause_enabled = next);
+                        if !next {
+                            s.shortcut_error = None;
+                            s.update_settings(move |st| {
+                                st.shortcuts.global_play_pause_enabled = false;
+                            });
+                            return;
+                        }
+                        // Enabling uses the same conflict rules as recording a shortcut.
+                        let shortcuts = s.snap().settings.shortcuts.clone();
+                        let binding = shortcuts
+                            .binding(ShortcutAction::GlobalPlayPause)
+                            .trim()
+                            .to_string();
+                        if binding.is_empty() {
+                            s.shortcut_error = Some(
+                                "Set a shortcut for Global Play / Pause before enabling it."
+                                    .into(),
+                            );
+                            return;
+                        }
+                        if let Some(other) = shortcuts
+                            .enabled_conflict(ShortcutAction::GlobalPlayPause, &binding)
+                        {
+                            let shown = display_binding(&binding);
+                            s.shortcut_error = Some(format!(
+                                "Global Play / Pause can't be enabled: \"{}\" is already used by {}. Change one of them first.",
+                                shown,
+                                other.label()
+                            ));
+                            return;
+                        }
+                        s.shortcut_error = None;
+                        s.update_settings(move |st| {
+                            st.shortcuts.global_play_pause_enabled = true;
+                        });
                     })
                     .build(k)
                     .key("shortcut-global-enabled"),
@@ -585,7 +621,7 @@ pub fn shortcuts_view(s: &AppState, k: &Kit, p: &Pal) -> El {
     }
 
     let reset_btn = Button::new("Reset to defaults")
-        .variant(ButtonVariant::GhostMuted)
+        .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .icon(&widgets::REFRESH)
         .help("Restore every shortcut to its default binding")
@@ -661,7 +697,7 @@ pub fn shortcuts_view(s: &AppState, k: &Kit, p: &Pal) -> El {
     let mut content = col()
         .key("shortcuts-content")
         .w_full()
-        .max_w(880.0)
+        .max_w(Widths::HELP_CONTENT)
         .gap(Space::LG)
         .padding(Space::XXL)
         .child(header);

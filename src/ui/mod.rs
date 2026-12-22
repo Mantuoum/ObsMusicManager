@@ -5,46 +5,55 @@
 //! network or library files directly (the one exception the spec allows is
 //! `audio::list_output_devices()` for the Settings device picker, run on a worker thread).
 //!
+//! `mod.rs` holds the shared state (`AppState`), the UI state machine (`poll`, `on_key`, `view`),
+//! the dock layout presets and the cover cache. Demo fixtures live in [`demo`], shortcut
+//! parsing/registration in [`shortcuts`], title bar/menus/dialogs/toasts in [`chrome`].
+//!
 //! Theme application is documented in [`theme`]. Dock layout persistence lives in
 //! `config/dock_layout.json` (see [`default_dock`] / [`AppState::save_layout`]).
 
 mod bars;
+mod chrome;
+mod demo;
 mod help;
 mod library;
 mod playlist;
 mod scenes;
 mod settings;
+mod shortcuts;
 mod theme;
+mod track_widgets;
 mod widgets;
 
+use shortcuts::{binding_has_command_mod, binding_matches, capture_shortcut, sync_global_shortcut};
+pub(crate) use shortcuts::{display_binding, shortcut_display};
+
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Cx,
-    DragPayload, El, Key, KeyEvent, MediaKey, Pixels, ShortcutError, ShortcutId, TextEdit,
-    Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowOptions,
+    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Cursor, Cx, DragPayload, El,
+    Key, KeyEvent, MediaKey, Pixels, ShortcutId, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx, WindowOptions,
 };
 use rune_kit::shell::{
-    Dock, DockDropTarget, DockEdge, DockLayout, DockOutcome, WindowTitlebar,
-    DEFAULT_LEAF_SPLIT_RATIO,
+    Dock, DockDropTarget, DockEdge, DockLayout, DockOutcome, DEFAULT_LEAF_SPLIT_RATIO,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem};
+use rune_kit::Kit;
 
 use crate::api::{
-    Command, CoverImage, CustomTheme, GroupId, ItemView, Playlist, PlaylistId, Settings,
-    ShortcutAction, ShortcutSettings, Snapshot, ThemePalette, TrackId, YtdlpInstallState,
-    YtdlpInstallView,
+    Command, CustomTheme, GroupId, NoticeLevel, Playlist, PlaylistId, Settings, ShortcutAction,
+    Snapshot, TrackId,
 };
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
 
-use theme::{Heights, Pal, Radius, Space};
-use widgets::*;
+use theme::{Heights, Pal, Space};
+use widgets::{pill, plural};
 
 /// Height of the in-app title bar (matches `App::titlebar(Titlebar::new(...))`).
 pub const TOP_BAR_H: f32 = Heights::TOP_BAR;
@@ -197,10 +206,14 @@ pub struct AppState {
     pub transition_ms_drag: Option<u32>,
     /// The pane selected for fullscreen maximize/restore (accent outline + header highlight).
     pub selected_pane: PanelId,
-    /// Decoded cover images converted to GPU-ready pixels, keyed by track id (bounded cache).
+    /// Decoded cover images converted to GPU-ready pixels, keyed by track id (bounded LRU).
     pub cover_pixels: HashMap<TrackId, Pixels>,
-    /// Tracks whose cover has already been requested from the core (bounded; no re-requests).
+    /// Tracks whose cover has been requested from the core and not evicted (bounded).
     pub cover_requested: BTreeSet<TrackId>,
+    /// Track ids whose cover row/card is currently visible in the viewport (`on_visible`).
+    pub cover_visible: BTreeSet<TrackId>,
+    /// Least-recently-used order of cover ids (front = oldest, back = newest).
+    pub cover_lru: VecDeque<TrackId>,
     /// Headless snapshot fixture (`--scene demo*`): keeps the demo `Snapshot` instead of
     /// following `CoreHandle::snapshot()`. Always `false` in normal runs.
     pub demo_frozen: bool,
@@ -217,8 +230,8 @@ pub struct AppState {
     last_shortcut_error_toast: Option<String>,
     /// Custom themes the current palette was resolved against (edits/imports reapply it).
     applied_custom_themes: Vec<CustomTheme>,
-    /// Sequence number of the last theme import/reload/delete notice shown as a toast.
-    last_theme_notice_seq: u64,
+    /// Sequence number of the last engine notice shown as a toast.
+    last_notice_seq: u64,
 }
 
 impl AppState {
@@ -272,6 +285,8 @@ impl AppState {
             selected_pane: PanelId::Playlist,
             cover_pixels: HashMap::new(),
             cover_requested: BTreeSet::new(),
+            cover_visible: BTreeSet::new(),
+            cover_lru: VecDeque::new(),
             demo_frozen: false,
             tray,
             is_headless,
@@ -279,7 +294,7 @@ impl AppState {
             registered_global_binding: None,
             last_shortcut_error_toast: None,
             applied_custom_themes: custom_themes,
-            last_theme_notice_seq: 0,
+            last_notice_seq: 0,
         };
         fix_selected_scene(&mut s);
         sync_drafts(&mut s);
@@ -447,7 +462,7 @@ pub fn default_dock_for(variant: &str) -> DockLayout<PanelId> {
     }
 }
 
-/// Default dock workspace for the active `OMM_UI_LAYOUT` preset (unknown/unset = V1).
+/// Default dock workspace for the active `OMM_UI_LAYOUT` preset (unknown/unset = the default V2).
 pub fn default_dock() -> DockLayout<PanelId> {
     default_dock_for(active_layout_preset().id())
 }
@@ -594,12 +609,18 @@ fn fix_selected_scene(s: &mut AppState) {
         .as_ref()
         .is_some_and(|sc| snap.obs.scenes.iter().any(|x| x == sc));
     if !valid {
-        s.selected_scene = snap
+        let next = snap
             .obs
             .current_scene
             .clone()
             .filter(|c| snap.obs.scenes.iter().any(|x| x == c))
             .or_else(|| snap.obs.scenes.first().cloned());
+        if s.selected_scene != next {
+            s.selected_scene = next;
+            // A selection belongs to the playlist of the scene it was made in; never carry it
+            // across a snapshot/auto-driven scene change.
+            s.selected_playlist_item = None;
+        }
     }
 }
 
@@ -697,402 +718,6 @@ pub fn active_playlist_id(snap: &Snapshot) -> Option<PlaylistId> {
 // ---------------------------------------------------------------------------------------------
 // App wiring
 // ---------------------------------------------------------------------------------------------
-
-/// Headless fixture: freeze the UI on `Snapshot::demo()` (ignores the live core).
-fn load_demo(s: &mut AppState) {
-    s.demo_frozen = true;
-    s.last_snapshot = Arc::new(Snapshot::demo());
-    s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
-    let theme = s.last_snapshot.settings.theme.clone();
-    apply_theme(s, &theme);
-    fix_selected_scene(s);
-    sync_drafts(s);
-    sync_covers(s);
-}
-
-fn scene_demo(s: &mut AppState) {
-    load_demo(s);
-}
-
-/// Synthetic 96×96 RGBA cover for demo snapshots: a two-colour diagonal gradient with a
-/// contrasting diagonal band, distinct per track id (so headless Box/List views can prove
-/// real decoded `Pixels` render).
-fn demo_cover(id: TrackId) -> Arc<CoverImage> {
-    const SIZE: u32 = 96;
-    const HUES: [([u8; 3], [u8; 3]); 8] = [
-        ([31, 90, 200], [160, 140, 255]),
-        ([0, 140, 160], [120, 240, 170]),
-        ([210, 70, 90], [250, 190, 90]),
-        ([70, 100, 220], [130, 220, 245]),
-        ([150, 80, 200], [240, 150, 200]),
-        ([190, 130, 40], [245, 220, 120]),
-        ([40, 120, 80], [170, 220, 110]),
-        ([95, 100, 135], [220, 210, 240]),
-    ];
-    let (a, b) = HUES[(id as usize).wrapping_sub(1) % HUES.len()];
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let t = (x + y) as f32 / (2.0 * (SIZE - 1) as f32);
-            let stripe = if (x as i32 - y as i32).abs() < 6 {
-                0.7
-            } else {
-                0.0
-            };
-            let mix = (t * (1.0 - stripe) + stripe).clamp(0.0, 1.0);
-            let ch = |i: usize| -> u8 {
-                (a[i] as f32 + (b[i] as f32 - a[i] as f32) * mix).round() as u8
-            };
-            let idx = ((y * SIZE + x) * 4) as usize;
-            rgba[idx] = ch(0);
-            rgba[idx + 1] = ch(1);
-            rgba[idx + 2] = ch(2);
-            rgba[idx + 3] = 255;
-        }
-    }
-    Arc::new(CoverImage {
-        width: SIZE,
-        height: SIZE,
-        rgba: rgba.into(),
-    })
-}
-
-/// `demo` with Box views for both panels and synthetic covers for every demo library track.
-fn scene_demo_box(s: &mut AppState) {
-    scene_demo(s);
-    let mut snap = (*s.last_snapshot).clone();
-    snap.settings.library_view = ItemView::Box;
-    snap.settings.playlist_view = ItemView::Box;
-    for t in &snap.library.tracks {
-        snap.covers.insert(t.id, demo_cover(t.id));
-    }
-    s.last_snapshot = Arc::new(snap);
-    sync_covers(s);
-}
-
-/// `demo` on Settings → YouTube with a synthetic yt-dlp auto-install state.
-fn scene_ytdlp(s: &mut AppState, state: YtdlpInstallState, message: &str) {
-    scene_demo(s);
-    s.screen = Screen::Settings;
-    s.settings_tab = SettingsTab::Youtube;
-    let mut snap = (*s.last_snapshot).clone();
-    if state == YtdlpInstallState::Done {
-        snap.settings.ytdlp_path = "config/tools/yt-dlp.exe".into();
-    }
-    snap.ytdlp_install = Some(YtdlpInstallView {
-        state,
-        message: message.to_string(),
-    });
-    s.last_snapshot = Arc::new(snap);
-    sync_drafts(s);
-}
-
-type SceneFn = fn(&mut AppState);
-type SceneEntry = (&'static str, SceneFn);
-
-const SCENES: &[SceneEntry] = &[
-    ("default", |_| {}),
-    ("demo", scene_demo),
-    ("demo-selected", |s| {
-        scene_demo(s);
-        for id in [1u64, 2, 3] {
-            s.library_selection.insert(id);
-        }
-        s.library_anchor = Some(3);
-    }),
-    ("demo-url", |s| {
-        scene_demo(s);
-        s.url_input_open = true;
-        s.url_input = TextEdit::new("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-    }),
-    ("demo-new-group", |s| {
-        scene_demo(s);
-        s.library_selection.insert(1);
-        s.library_selection.insert(2);
-        s.group_create_open = true;
-    }),
-    ("demo-playlist-selected", |s| {
-        scene_demo(s);
-        s.selected_scene = Some("Scene 1".into());
-        s.selected_playlist_item = Some(3);
-    }),
-    ("demo-toast-error", |s| {
-        scene_demo(s);
-        s.toast = Some(ToastState {
-            message: "Could not import local files: D:\\Music\\Very Long Folder Name That Keeps Going\\Artist Collection\\Album (Deluxe Edition) [2024 Remaster]\\Disc 2\\Bonus Tracks\\01 - A Track With A Very Long File Name That Should Wrap Inside The Toast Without Being Cut Off.flac (unsupported format or unreadable file; check that the path exists and the file is not open in another program)".into(),
-            kind: ToastKind::Error,
-            expires_at: f64::INFINITY,
-        });
-    }),
-    ("demo-toast-warning", |s| {
-        scene_demo(s);
-        s.toast = Some(ToastState {
-            message:
-                "The saved global shortcut could not be registered because another app is using it."
-                    .into(),
-            kind: ToastKind::Warning,
-            expires_at: f64::INFINITY,
-        });
-    }),
-    ("demo-log", |s| {
-        scene_demo(s);
-        s.log_open = true;
-    }),
-    ("demo-confirm", |s| {
-        scene_demo(s);
-        s.confirm = Some(Confirm::RemoveTracks(vec![1, 2]));
-    }),
-    ("demo-jobs", |s| {
-        scene_demo(s);
-        let mut snap = (*s.last_snapshot).clone();
-        snap.jobs = vec![
-            crate::api::JobView {
-                id: 1,
-                label: "Resolving YouTube URL\u{2026}".into(),
-            },
-            crate::api::JobView {
-                id: 2,
-                label: "Expanding playlist (12/42)".into(),
-            },
-        ];
-        s.last_snapshot = Arc::new(snap);
-    }),
-    ("demo-offline", |s| {
-        let mut snap = Snapshot::demo();
-        snap.obs.connected = false;
-        snap.obs.current_scene = None;
-        snap.obs.error =
-            Some("Could not connect to OBS at 127.0.0.1:4455 (connection timed out)".into());
-        snap.audio.device_ok = false;
-        snap.audio.device_name = String::new();
-        snap.audio.message = Some("Waiting for the VB-Audio cable endpoint".into());
-        snap.playback.state = crate::api::PlayState::Stopped;
-        snap.playback.playlist_id = None;
-        snap.playback.track_id = None;
-        snap.playback.title = String::new();
-        snap.playback.last_error = Some("yt-dlp: video unavailable".into());
-        s.demo_frozen = true;
-        s.last_snapshot = Arc::new(snap);
-        s.selected_scene = None;
-    }),
-    ("demo-settings", |s| {
-        scene_demo(s);
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Obs;
-    }),
-    ("demo-settings-audio", |s| {
-        scene_demo(s);
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Audio;
-    }),
-    ("demo-settings-playback", |s| {
-        scene_demo(s);
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Playback;
-    }),
-    ("demo-settings-youtube", |s| {
-        scene_demo(s);
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Youtube;
-    }),
-    ("demo-settings-appearance", |s| {
-        scene_demo(s);
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Appearance;
-    }),
-    ("demo-settings-about", |s| {
-        scene_demo(s);
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::About;
-    }),
-    ("demo-help", |s| {
-        scene_demo(s);
-        s.screen = Screen::Help;
-    }),
-    ("demo-shortcuts", |s| {
-        scene_demo(s);
-        s.screen = Screen::Shortcuts;
-    }),
-    ("demo-shortcuts-recording", |s| {
-        scene_demo(s);
-        s.screen = Screen::Shortcuts;
-        s.recording_shortcut = Some(ShortcutAction::PlayPause);
-    }),
-    ("demo-shortcuts-error", |s| {
-        scene_demo(s);
-        s.screen = Screen::Shortcuts;
-        s.shortcut_error = Some(
-            "Global shortcut \"Ctrl+Alt+P\" could not be registered: shortcut is already registered (already in use by another app?)".into(),
-        );
-    }),
-    ("demo-custom-theme", |s| {
-        scene_demo(s);
-        let mut snap = (*s.last_snapshot).clone();
-        snap.custom_themes = vec![CustomTheme {
-            id: "ocean-custom".into(),
-            palette: ThemePalette {
-                name: "Ocean Custom".into(),
-                light: false,
-                bg: "#08111F".into(),
-                panel: "#0E1B2E".into(),
-                panel_deep: "#0A1423".into(),
-                card: "#15263D".into(),
-                card_hover: "#1E3452".into(),
-                field: "#0A1423".into(),
-                border: "#2C4A6E".into(),
-                border_soft: "#1E3452".into(),
-                text: "#E6F3FF".into(),
-                muted: "#9BB4CF".into(),
-                faint: "#6B86A3".into(),
-                accent: "#22D3EE".into(),
-                accent_soft: "#0D3B4A".into(),
-                purple: "#A78BFA".into(),
-                amber: "#FBBF24".into(),
-                red: "#F87171".into(),
-            },
-        }];
-        snap.settings.theme = "ocean-custom".into();
-        s.last_snapshot = Arc::new(snap);
-        s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Appearance;
-        apply_theme(s, "ocean-custom");
-    }),
-    ("demo-theme-macchiato", |s| {
-        scene_demo(s);
-        apply_theme(s, "macchiato");
-    }),
-    ("demo-theme-mocha", |s| {
-        scene_demo(s);
-        apply_theme(s, "mocha");
-    }),
-    ("demo-theme-frappe", |s| {
-        scene_demo(s);
-        apply_theme(s, "frappe");
-    }),
-    ("demo-theme-latte", |s| {
-        scene_demo(s);
-        apply_theme(s, "latte");
-    }),
-    ("demo-box", scene_demo_box),
-    ("demo-box-latte", |s| {
-        scene_demo_box(s);
-        apply_theme(s, "latte");
-    }),
-    ("demo-ytdlp-downloading", |s| {
-        scene_ytdlp(
-            s,
-            YtdlpInstallState::Downloading,
-            "Downloading yt-dlp from the official GitHub release\u{2026}",
-        );
-    }),
-    ("demo-ytdlp-done", |s| {
-        scene_ytdlp(s, YtdlpInstallState::Done, "yt-dlp installed and verified");
-    }),
-    ("demo-ytdlp-failed", |s| {
-        scene_ytdlp(
-            s,
-            YtdlpInstallState::Failed,
-            "Download failed: connection timed out",
-        );
-    }),
-    ("settings", |s| {
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Obs;
-    }),
-    ("settings-audio", |s| {
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Audio;
-    }),
-    ("settings-playback", |s| {
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Playback;
-    }),
-    ("settings-youtube", |s| {
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Youtube;
-    }),
-    ("settings-appearance", |s| {
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::Appearance;
-    }),
-    ("settings-about", |s| {
-        s.screen = Screen::Settings;
-        s.settings_tab = SettingsTab::About;
-    }),
-    ("help", |s| {
-        s.screen = Screen::Help;
-    }),
-    ("shortcuts", |s| {
-        s.screen = Screen::Shortcuts;
-    }),
-    ("theme-macchiato", |s| apply_theme(s, "macchiato")),
-    ("theme-mocha", |s| apply_theme(s, "mocha")),
-    ("theme-frappe", |s| apply_theme(s, "frappe")),
-    ("theme-latte", |s| apply_theme(s, "latte")),
-    ("selected", |s| {
-        for id in [1u64, 2, 3] {
-            s.library_selection.insert(id);
-        }
-        s.library_anchor = Some(3);
-    }),
-    ("url-input", |s| {
-        s.url_input_open = true;
-        s.url_input = TextEdit::new("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-    }),
-    ("new-group", |s| {
-        s.library_selection.insert(1);
-        s.library_selection.insert(2);
-        s.group_create_open = true;
-    }),
-    ("playlist-selected", |s| {
-        s.selected_scene = Some("Scene 1".into());
-        s.selected_playlist_item = Some(3);
-    }),
-    ("toast-error", |s| {
-        s.toast = Some(ToastState {
-            message: "Could not import local files: D:\\Music\\Very Long Folder Name That Keeps Going\\Artist Collection\\Album (Deluxe Edition) [2024 Remaster]\\Disc 2\\Bonus Tracks\\01 - A Track With A Very Long File Name That Should Wrap Inside The Toast Without Being Cut Off.flac (unsupported format or unreadable file; check that the path exists and the file is not open in another program)".into(),
-            kind: ToastKind::Error,
-            expires_at: f64::INFINITY,
-        });
-    }),
-    ("log", |s| {
-        s.log_open = true;
-    }),
-    ("confirm-remove", |s| {
-        s.confirm = Some(Confirm::RemoveTracks(vec![1, 2]));
-    }),
-    ("offline", |s| {
-        let mut snap = (*s.last_snapshot).clone();
-        snap.obs.connected = false;
-        snap.obs.current_scene = None;
-        snap.obs.error = Some("Connection refused (os error 10061) at 127.0.0.1:4455".into());
-        snap.audio.device_ok = false;
-        snap.audio.device_name = String::new();
-        snap.audio.message = Some("Waiting for the VB-Audio cable endpoint".into());
-        snap.playback.state = crate::api::PlayState::Stopped;
-        snap.playback.playlist_id = None;
-        snap.playback.track_id = None;
-        snap.playback.title = String::new();
-        snap.playback.last_error = Some("yt-dlp: video unavailable".into());
-        s.last_snapshot = Arc::new(snap);
-        s.selected_scene = None;
-    }),
-    ("populated-jobs", |s| {
-        let mut snap = (*s.last_snapshot).clone();
-        snap.jobs = vec![
-            crate::api::JobView {
-                id: 1,
-                label: "Resolving YouTube URL…".into(),
-            },
-            crate::api::JobView {
-                id: 2,
-                label: "Expanding playlist (12/42)".into(),
-            },
-        ];
-        s.last_snapshot = Arc::new(snap);
-    }),
-];
 
 /// Runtime state shared between the UI thread and the tray callback thread.
 pub struct TrayShared {
@@ -1265,7 +890,7 @@ pub fn run(handle: CoreHandle) {
 
     let spec = AppSpec::<AppState> {
         min_size: Some((960.0, 600.0)),
-        scenes: SCENES,
+        scenes: demo::SCENES,
         poll: Some(poll),
         on_key: Some(on_key),
         ..AppSpec::without_init("Obs Music Manager", (1280.0, 800.0), view)
@@ -1416,14 +1041,16 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             }
         }
 
-        // Theme import/reload/delete/template notice: shown once per new sequence number.
-        if let Some(notice) = s.last_snapshot.theme_notice.clone() {
-            if notice.seq > s.last_theme_notice_seq {
-                s.last_theme_notice_seq = notice.seq;
-                if notice.ok {
-                    toast(s, tx, notice.message);
-                } else {
-                    toast_error(s, tx, notice.message);
+        // Engine notices (theme import/reload/delete/template, import/YouTube failures, ...):
+        // shown once per new sequence number, with the toast style matching the level.
+        if let Some(notice) = s.last_snapshot.notice.clone() {
+            if notice.seq > s.last_notice_seq {
+                s.last_notice_seq = notice.seq;
+                match &notice.level {
+                    NoticeLevel::Success => toast(s, tx, notice.message),
+                    NoticeLevel::Info => toast_info(s, tx, notice.message),
+                    NoticeLevel::Warning => toast_warn(s, tx, notice.message),
+                    NoticeLevel::Error => toast_error(s, tx, notice.message),
                 }
                 changed = true;
             }
@@ -1431,6 +1058,15 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 
         fix_selected_scene(s);
         sync_drafts(s);
+
+        // If the group chosen in the Library "Show" filter disappeared (deleted group, snapshot
+        // replacement), fall back to All music instead of rendering an empty Library panel.
+        if let LibraryFilter::Group(gid) = s.library_filter {
+            if s.last_snapshot.library.group(gid).is_none() {
+                s.library_filter = LibraryFilter::All;
+                changed = true;
+            }
+        }
 
         // Drop selections that no longer exist in the library.
         let ids: BTreeSet<TrackId> = s
@@ -1481,7 +1117,6 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-
     // Keep the OS global Play/Pause registration in sync with settings.shortcuts.
     if sync_global_shortcut(s, tx) {
         changed = true;
@@ -1515,18 +1150,110 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 /// Maximum number of cover images kept in memory and requested from the core.
 const COVER_LIMIT: usize = 64;
 
-/// Converts covers delivered in the snapshot into GPU-ready `Pixels` and drops cached entries
-/// for tracks that left the library. Does not send commands (safe for frozen demo snapshots).
-/// Returns true when `cover_pixels` changed.
-fn sync_covers(s: &mut AppState) -> bool {
-    let mut changed = false;
+/// Ordered cover ids we want loaded: visible items of the selected scene's playlist first,
+/// then visible library items in display order. Duplicates are dropped and the result is
+/// capped at `limit`. An empty `visible` set yields nothing (the `on_visible` callbacks
+/// trigger a poll once the layout runs).
+fn wanted_cover_ids(
+    visible: &BTreeSet<TrackId>,
+    playlist_items: &[TrackId],
+    library_order: &[TrackId],
+    limit: usize,
+) -> Vec<TrackId> {
+    let mut wanted = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in playlist_items.iter().chain(library_order.iter()) {
+        if wanted.len() >= limit {
+            break;
+        }
+        if visible.contains(id) && seen.insert(*id) {
+            wanted.push(*id);
+        }
+    }
+    wanted
+}
 
-    // Convert covers the core has delivered since the last poll (bounded).
-    for (id, cover) in &s.last_snapshot.covers {
+/// Moves `id` to the back (most-recently-used end) of the cover LRU order.
+fn lru_touch(lru: &mut VecDeque<TrackId>, id: TrackId) {
+    if let Some(pos) = lru.iter().position(|x| *x == id) {
+        lru.remove(pos);
+    }
+    lru.push_back(id);
+}
+
+/// Evicts least-recently-used cover ids until `pixels.len() < pixels_below` and
+/// `requested.len() < requested_below` (so one more entry fits in each cache). Victims not in
+/// `protect` are preferred; when every remaining entry is protected the bound still holds and
+/// the oldest entry is evicted. Removes victims from `pixels`, `requested` and `lru` and
+/// returns them in eviction order.
+fn evict_covers(
+    pixels: &mut HashMap<TrackId, Pixels>,
+    requested: &mut BTreeSet<TrackId>,
+    lru: &mut VecDeque<TrackId>,
+    protect: &BTreeSet<TrackId>,
+    pixels_below: usize,
+    requested_below: usize,
+) -> Vec<TrackId> {
+    let mut evicted = Vec::new();
+    loop {
+        let over_pixels = pixels.len() >= pixels_below;
+        let over_requested = requested.len() >= requested_below;
+        if !over_pixels && !over_requested {
+            break;
+        }
+        if lru.is_empty() {
+            break;
+        }
+        let pos = {
+            let helps = |id: &TrackId| {
+                (over_pixels && pixels.contains_key(id))
+                    || (over_requested && requested.contains(id))
+            };
+            (0..lru.len())
+                .find(|&i| !protect.contains(&lru[i]) && helps(&lru[i]))
+                .or_else(|| (0..lru.len()).find(|&i| !protect.contains(&lru[i])))
+                .or_else(|| (0..lru.len()).find(|&i| helps(&lru[i])))
+                .unwrap_or(0)
+        };
+        let id = lru.remove(pos).expect("lru index checked above");
+        let removed_pixels = pixels.remove(&id).is_some();
+        let removed_requested = requested.remove(&id);
+        if removed_pixels || removed_requested {
+            evicted.push(id);
+        }
+    }
+    evicted
+}
+
+/// Converts covers delivered in the snapshot into GPU-ready `Pixels` (bounded LRU), touches
+/// wanted covers and prunes entries for tracks that left the library. Does not send commands
+/// (safe for frozen demo snapshots). Returns true when visible cover state changed.
+pub(super) fn sync_covers(s: &mut AppState) -> bool {
+    let mut changed = false;
+    let snapshot = Arc::clone(&s.last_snapshot);
+    let playlist_items: Vec<TrackId> = playlist_for_scene(&snapshot, s.selected_scene.as_deref())
+        .map(|pl| pl.items.clone())
+        .unwrap_or_default();
+    let library_order = s.visible_track_ids();
+    let wanted = wanted_cover_ids(
+        &s.cover_visible,
+        &playlist_items,
+        &library_order,
+        COVER_LIMIT,
+    );
+    let wanted_set: BTreeSet<TrackId> = wanted.iter().copied().collect();
+    // In a live session only convert covers that are currently wanted; frozen demo fixtures
+    // (and the first frame before layout callbacks run) convert every delivered cover.
+    let filter_delivery = !s.demo_frozen && !wanted_set.is_empty();
+
+    for (id, cover) in &snapshot.covers {
         if s.cover_pixels.contains_key(id) {
+            if wanted_set.contains(id) {
+                lru_touch(&mut s.cover_lru, *id);
+            }
             continue;
         }
-        if s.cover_pixels.len() >= COVER_LIMIT {
+        if filter_delivery && !wanted_set.contains(id) {
             continue;
         }
         let (w, h) = (cover.width, cover.height);
@@ -1536,564 +1263,80 @@ fn sync_covers(s: &mut AppState) -> bool {
         if cover.rgba.len() != (w as usize) * (h as usize) * 4 {
             continue;
         }
+        evict_covers(
+            &mut s.cover_pixels,
+            &mut s.cover_requested,
+            &mut s.cover_lru,
+            &wanted_set,
+            COVER_LIMIT,
+            COVER_LIMIT,
+        );
         s.cover_pixels
             .insert(*id, Pixels::from_rgba(w, h, cover.rgba.to_vec()));
+        lru_touch(&mut s.cover_lru, *id);
         changed = true;
     }
 
-    // Drop cached/requested entries for tracks that left the library.
-    let lib_ids: BTreeSet<TrackId> = s
-        .last_snapshot
-        .library
-        .tracks
+    // Drop entries for tracks that left the library; keep viewport visibility only for ids
+    // that still exist in the library or the selected scene's playlist.
+    let lib_ids: BTreeSet<TrackId> = snapshot.library.tracks.iter().map(|t| t.id).collect();
+    let allowed: BTreeSet<TrackId> = lib_ids
         .iter()
-        .map(|t| t.id)
+        .copied()
+        .chain(playlist_items.iter().copied())
         .collect();
-    let before = s.cover_pixels.len();
+    let before_pixels = s.cover_pixels.len();
     s.cover_pixels.retain(|id, _| lib_ids.contains(id));
-    if s.cover_pixels.len() != before {
+    if s.cover_pixels.len() != before_pixels {
         changed = true;
     }
+    let before_requested = s.cover_requested.len();
     s.cover_requested.retain(|id| lib_ids.contains(id));
+    if s.cover_requested.len() != before_requested {
+        changed = true;
+    }
+    s.cover_lru.retain(|id| lib_ids.contains(id));
+    let before_visible = s.cover_visible.len();
+    s.cover_visible.retain(|id| allowed.contains(id));
+    if s.cover_visible.len() != before_visible {
+        changed = true;
+    }
 
     changed
 }
 
-/// Sends at most `COVER_LIMIT` `RequestCover` commands for tracks without a cover yet,
-/// prioritising the selected scene's playlist before the visible library.
+/// Requests covers for the currently wanted (viewport-visible) tracks, making room by evicting
+/// least-recently-used off-screen entries. `wanted` is already capped at `COVER_LIMIT`.
 fn request_missing_covers(s: &mut AppState) {
-    let mut wanted: Vec<TrackId> = Vec::new();
-    if let Some(pl) = playlist_for_scene(&s.last_snapshot, s.selected_scene.as_deref()) {
-        wanted.extend(pl.items.iter().copied());
-    }
-    wanted.extend(s.visible_track_ids());
+    let playlist_items: Vec<TrackId> =
+        playlist_for_scene(&s.last_snapshot, s.selected_scene.as_deref())
+            .map(|pl| pl.items.clone())
+            .unwrap_or_default();
+    let library_order = s.visible_track_ids();
+    let wanted = wanted_cover_ids(
+        &s.cover_visible,
+        &playlist_items,
+        &library_order,
+        COVER_LIMIT,
+    );
+    let wanted_set: BTreeSet<TrackId> = wanted.iter().copied().collect();
     for id in wanted {
-        if s.cover_requested.len() >= COVER_LIMIT {
-            break;
-        }
         if s.cover_pixels.contains_key(&id) || s.cover_requested.contains(&id) {
+            lru_touch(&mut s.cover_lru, id);
             continue;
         }
+        evict_covers(
+            &mut s.cover_pixels,
+            &mut s.cover_requested,
+            &mut s.cover_lru,
+            &wanted_set,
+            COVER_LIMIT,
+            COVER_LIMIT,
+        );
         s.cover_requested.insert(id);
+        lru_touch(&mut s.cover_lru, id);
         s.send(Command::RequestCover(id));
     }
-}
-
-/// Global Play/Pause shortcut handler (registered dynamically by [`sync_global_shortcut`]).
-fn global_play_pause(s: &mut AppState, _tx: &mut Tx) {
-    s.app.wake();
-    s.send(Command::TogglePause);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Shortcut bindings: canonical text, event matching, display
-// ---------------------------------------------------------------------------------------------
-
-/// A parsed shortcut chord: canonical key token plus held modifiers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ParsedBinding {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub super_key: bool,
-    pub key: String,
-}
-
-impl ParsedBinding {
-    /// Canonical storage/registration string: `ctrl+alt+shift+super+key` (lowercase).
-    fn canonical(&self) -> String {
-        let mut out = String::new();
-        for (on, name) in [
-            (self.ctrl, "ctrl"),
-            (self.alt, "alt"),
-            (self.shift, "shift"),
-            (self.super_key, "super"),
-        ] {
-            if on {
-                out.push_str(name);
-                out.push('+');
-            }
-        }
-        out.push_str(&self.key);
-        out
-    }
-
-    fn has_command_modifier(&self) -> bool {
-        self.ctrl || self.alt || self.super_key
-    }
-
-    /// Function keys and Print Screen may be bound globally without a modifier (Rune rule).
-    fn is_standalone_global_key(&self) -> bool {
-        self.key == "printscreen"
-            || self
-                .key
-                .strip_prefix('f')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    }
-}
-
-/// Maps a key token (with the aliases accepted in settings JSON) to Rune's canonical key name.
-fn canonical_key(token: &str) -> Option<String> {
-    let t = token.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let lower = t.to_ascii_lowercase();
-    if lower.len() == 1 {
-        let c = lower.as_bytes()[0];
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            return Some(lower);
-        }
-    }
-    if let Some(rest) = lower.strip_prefix('f') {
-        if !rest.is_empty()
-            && rest.len() <= 2
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && !rest.starts_with('0')
-        {
-            if let Ok(n) = rest.parse::<u8>() {
-                if (1..=24).contains(&n) {
-                    return Some(format!("f{n}"));
-                }
-            }
-        }
-    }
-    let key = match lower.as_str() {
-        "space" | "spacebar" => "space",
-        "backquote" | "`" | "grave" | "tilde" | "~" => "backquote",
-        "comma" | "," | "<" => "comma",
-        "period" | "." | "dot" | ">" => "period",
-        "slash" | "/" | "?" => "slash",
-        "minus" | "-" | "_" => "minus",
-        "equal" | "=" | "plus" | "+" => "equal",
-        "semicolon" | ";" | ":" => "semicolon",
-        "quote" | "'" | "\"" => "quote",
-        "bracketleft" | "[" | "{" => "bracketleft",
-        "bracketright" | "]" | "}" => "bracketright",
-        "backslash" | "\\" | "|" => "backslash",
-        "left" | "arrowleft" => "left",
-        "right" | "arrowright" => "right",
-        "up" | "arrowup" => "up",
-        "down" | "arrowdown" => "down",
-        "home" => "home",
-        "end" => "end",
-        "pageup" | "pgup" => "pageup",
-        "pagedown" | "pgdn" => "pagedown",
-        "insert" | "ins" => "insert",
-        "delete" | "del" => "delete",
-        "backspace" | "back" => "backspace",
-        "enter" | "return" => "enter",
-        "tab" => "tab",
-        "escape" | "esc" => "escape",
-        "printscreen" | "print" | "prtsc" => "printscreen",
-        _ => return None,
-    };
-    Some(key.to_string())
-}
-
-/// Parses a binding string (any accepted alias) into a [`ParsedBinding`]. `None` if empty or
-/// invalid. Modifier order in the input does not matter; duplicates are rejected.
-pub(super) fn parse_binding(raw: &str) -> Option<ParsedBinding> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut sup = false;
-    let mut key: Option<String> = None;
-    for part in raw.split('+') {
-        let p = part.trim().to_ascii_lowercase();
-        if p.is_empty() {
-            return None;
-        }
-        match p.as_str() {
-            "ctrl" | "control" => {
-                if ctrl {
-                    return None;
-                }
-                ctrl = true;
-            }
-            "alt" | "option" | "opt" => {
-                if alt {
-                    return None;
-                }
-                alt = true;
-            }
-            "shift" => {
-                if shift {
-                    return None;
-                }
-                shift = true;
-            }
-            "super" | "win" | "windows" | "meta" | "logo" | "cmd" | "command" => {
-                if sup {
-                    return None;
-                }
-                sup = true;
-            }
-            _ => {
-                if key.is_some() {
-                    return None;
-                }
-                key = Some(canonical_key(&p)?);
-            }
-        }
-    }
-    let key = key?;
-    Some(ParsedBinding {
-        ctrl,
-        alt,
-        shift,
-        super_key: sup,
-        key,
-    })
-}
-
-/// Canonical storage form of `raw`, or `None` if it is empty/invalid.
-pub(super) fn canonical_binding(raw: &str) -> Option<String> {
-    parse_binding(raw).map(|b| b.canonical())
-}
-
-/// Canonical key token plus whether the typed character itself implies Shift.
-fn char_key(c: char) -> Option<(String, bool)> {
-    let lower = c.to_ascii_lowercase();
-    if lower.is_ascii_lowercase() {
-        return Some((lower.to_string(), c.is_ascii_uppercase()));
-    }
-    if lower.is_ascii_digit() {
-        return Some((lower.to_string(), false));
-    }
-    let (key, shift) = match c {
-        ' ' => ("space", false),
-        '`' => ("backquote", false),
-        '~' => ("backquote", true),
-        ',' => ("comma", false),
-        '<' => ("comma", true),
-        '.' => ("period", false),
-        '>' => ("period", true),
-        '/' => ("slash", false),
-        '?' => ("slash", true),
-        '-' => ("minus", false),
-        '_' => ("minus", true),
-        '=' => ("equal", false),
-        '+' => ("equal", true),
-        ';' => ("semicolon", false),
-        ':' => ("semicolon", true),
-        '\'' => ("quote", false),
-        '"' => ("quote", true),
-        '[' => ("bracketleft", false),
-        '{' => ("bracketleft", true),
-        ']' => ("bracketright", false),
-        '}' => ("bracketright", true),
-        '\\' => ("backslash", false),
-        '|' => ("backslash", true),
-        '!' => ("1", true),
-        '@' => ("2", true),
-        '#' => ("3", true),
-        '$' => ("4", true),
-        '%' => ("5", true),
-        '^' => ("6", true),
-        '&' => ("7", true),
-        '*' => ("8", true),
-        '(' => ("9", true),
-        ')' => ("0", true),
-        _ => return None,
-    };
-    Some((key.to_string(), shift))
-}
-
-/// Canonical chord for a key event, or `None` for modifier-only keys, media keys and keys that
-/// cannot be bound. A shifted symbol such as `~` (Shift+`) always carries `shift+`.
-pub(super) fn key_event_binding(ev: &KeyEvent) -> Option<String> {
-    let ctrl = ev.mods.ctrl || ev.mods.cmd;
-    let alt = ev.mods.alt;
-    let sup = ev.mods.logo;
-    let (key, implied_shift) = match &ev.key {
-        Key::Command(c) => char_key(*c)?,
-        Key::Text(t) => {
-            let mut chars = t.chars();
-            let c = chars.next()?;
-            if chars.next().is_some() {
-                return None;
-            }
-            char_key(c)?
-        }
-        Key::Function(n) if (1..=24).contains(n) => (format!("f{n}"), false),
-        Key::Enter => ("enter".into(), false),
-        Key::Backspace => ("backspace".into(), false),
-        Key::Delete => ("delete".into(), false),
-        Key::Left => ("left".into(), false),
-        Key::Right => ("right".into(), false),
-        Key::Up => ("up".into(), false),
-        Key::Down => ("down".into(), false),
-        Key::Home => ("home".into(), false),
-        Key::End => ("end".into(), false),
-        Key::PageUp => ("pageup".into(), false),
-        Key::PageDown => ("pagedown".into(), false),
-        Key::Insert => ("insert".into(), false),
-        Key::Tab => ("tab".into(), false),
-        Key::Escape => ("escape".into(), false),
-        Key::PrintScreen => ("printscreen".into(), false),
-        _ => return None,
-    };
-    let shift = ev.mods.shift || implied_shift;
-    Some(
-        ParsedBinding {
-            ctrl,
-            alt,
-            shift,
-            super_key: sup,
-            key,
-        }
-        .canonical(),
-    )
-}
-
-/// True when `ev` is exactly the chord in `binding` (modifiers must match).
-pub(super) fn binding_matches(ev: &KeyEvent, binding: &str) -> bool {
-    if binding.trim().is_empty() {
-        return false;
-    }
-    match (key_event_binding(ev), canonical_binding(binding)) {
-        (Some(ev_b), Some(want)) => ev_b == want,
-        _ => false,
-    }
-}
-
-fn binding_has_command_mod(raw: &str) -> bool {
-    parse_binding(raw).is_some_and(|b| b.has_command_modifier())
-}
-
-fn display_key(key: &str) -> String {
-    match key {
-        "space" => "Space".into(),
-        "backquote" => "~".into(),
-        "comma" => ",".into(),
-        "period" => ".".into(),
-        "slash" => "/".into(),
-        "minus" => "-".into(),
-        "equal" => "=".into(),
-        "semicolon" => ";".into(),
-        "quote" => "'".into(),
-        "bracketleft" => "[".into(),
-        "bracketright" => "]".into(),
-        "backslash" => "\\".into(),
-        "left" => "Left".into(),
-        "right" => "Right".into(),
-        "up" => "Up".into(),
-        "down" => "Down".into(),
-        "home" => "Home".into(),
-        "end" => "End".into(),
-        "pageup" => "PgUp".into(),
-        "pagedown" => "PgDn".into(),
-        "insert" => "Ins".into(),
-        "delete" => "Del".into(),
-        "backspace" => "Backspace".into(),
-        "enter" => "Enter".into(),
-        "tab" => "Tab".into(),
-        "escape" => "Esc".into(),
-        "printscreen" => "PrtSc".into(),
-        other => other.to_ascii_uppercase(),
-    }
-}
-
-/// Human-readable keycap text for a binding (`backquote` shows as `~`, so the fullscreen
-/// default reads `~`). Returns `""` for an empty binding; invalid text is shown as written.
-pub(super) fn display_binding(raw: &str) -> String {
-    let Some(b) = parse_binding(raw) else {
-        return raw.trim().to_string();
-    };
-    let mut parts: Vec<String> = Vec::new();
-    if b.ctrl {
-        parts.push("Ctrl".into());
-    }
-    if b.alt {
-        parts.push("Alt".into());
-    }
-    if b.shift {
-        parts.push("Shift".into());
-    }
-    if b.super_key {
-        parts.push("Win".into());
-    }
-    parts.push(display_key(&b.key));
-    parts.join("+")
-}
-
-/// Display text for `action` from the current settings (`""` when unbound).
-pub(super) fn shortcut_display(s: &AppState, action: ShortcutAction) -> String {
-    display_binding(s.snap().settings.shortcuts.binding(action))
-}
-
-fn is_global_shortcut_error(msg: &str) -> bool {
-    msg.starts_with("Global shortcut \"")
-}
-
-/// Keeps the OS-level global Play/Pause registration in sync with `settings.shortcuts`.
-/// Called every poll; no-ops when the desired chord (or disabled state) has not changed.
-/// Returns true when visible state (the shortcut error or a toast) changed.
-fn sync_global_shortcut(s: &mut AppState, tx: &mut Tx) -> bool {
-    if s.is_headless {
-        return false;
-    }
-    let shortcuts = s.snap().settings.shortcuts.clone();
-    let raw = shortcuts.global_play_pause.trim().to_ascii_lowercase();
-    let desired = if shortcuts.global_play_pause_enabled && !raw.is_empty() {
-        Some(canonical_binding(&raw).unwrap_or(raw))
-    } else {
-        None
-    };
-    if s.registered_global_binding == desired {
-        return false;
-    }
-    let mut changed = false;
-    // Always release the previous registration first: the same chord cannot be registered twice,
-    // and a different chord must not stay active beside the new one.
-    if let Some(id) = s.global_shortcut_id.take() {
-        let _ = s.app.unregister_shortcut(id);
-    }
-    s.registered_global_binding = desired.clone();
-
-    let Some(binding) = desired else {
-        if s.shortcut_error
-            .as_deref()
-            .is_some_and(is_global_shortcut_error)
-        {
-            s.shortcut_error = None;
-            changed = true;
-        }
-        s.last_shortcut_error_toast = None;
-        return changed;
-    };
-
-    let shortcut: rune::Shortcut = match binding.parse() {
-        Ok(sc) => sc,
-        Err(e) => {
-            let msg = format!(
-                "Global shortcut \"{}\" is not valid: {e}",
-                display_binding(&binding)
-            );
-            s.shortcut_error = Some(msg.clone());
-            if s.last_shortcut_error_toast.as_deref() != Some(msg.as_str()) {
-                s.last_shortcut_error_toast = Some(msg.clone());
-                toast_error(s, tx, msg);
-            }
-            return true;
-        }
-    };
-    let owner_check = shortcut.clone();
-    let result = s
-        .app
-        .register_shortcut(shortcut, |s: &mut AppState, tx: &mut Tx| {
-            global_play_pause(s, tx)
-        });
-    match result {
-        Ok(id) => {
-            s.global_shortcut_id = Some(id);
-            if s.shortcut_error
-                .as_deref()
-                .is_some_and(is_global_shortcut_error)
-            {
-                s.shortcut_error = None;
-                changed = true;
-            }
-            s.last_shortcut_error_toast = None;
-        }
-        Err(e) => {
-            let detail = match &e {
-                ShortcutError::Conflict => match s.app.shortcut_owner(&owner_check) {
-                    Some(owner) => format!("{e} (already in use by {owner})"),
-                    None => format!("{e} (already in use by another app?)"),
-                },
-                _ => e.to_string(),
-            };
-            let msg = format!(
-                "Global shortcut \"{}\" could not be registered: {detail}",
-                display_binding(&binding)
-            );
-            s.shortcut_error = Some(msg.clone());
-            if s.last_shortcut_error_toast.as_deref() != Some(msg.as_str()) {
-                s.last_shortcut_error_toast = Some(msg.clone());
-                toast_error(s, tx, msg);
-            }
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// While recording a shortcut, translates the key event into a binding, validates it and
-/// saves it. Swallows every key so nothing else fires during recording.
-fn capture_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx, action: ShortcutAction) -> bool {
-    match &ev.key {
-        Key::Modifier { .. } | Key::Media(_) => return true,
-        Key::Escape => {
-            s.recording_shortcut = None;
-            s.shortcut_error = None;
-            return true;
-        }
-        _ => {}
-    }
-    let Some(canon) = key_event_binding(ev) else {
-        s.shortcut_error = Some(
-            "That key can't be used as a shortcut. Try a letter, digit, function key, Space, arrow or punctuation with optional Ctrl/Alt/Shift."
-                .into(),
-        );
-        return true;
-    };
-    let Some(parsed) = parse_binding(&canon) else {
-        s.shortcut_error = Some("That key can't be used as a shortcut.".into());
-        return true;
-    };
-    if parsed.key == "escape" {
-        s.shortcut_error = Some(
-            "Escape is reserved for closing dialogs, clearing selection and going back. Press another combination or Esc to cancel."
-                .into(),
-        );
-        return true;
-    }
-    if action == ShortcutAction::GlobalPlayPause
-        && !parsed.has_command_modifier()
-        && !parsed.is_standalone_global_key()
-    {
-        s.shortcut_error =
-            Some("Global shortcuts need Ctrl, Alt or Win/Super (F-keys can be used alone).".into());
-        return true;
-    }
-    if let Err(e) = canon.parse::<rune::Shortcut>() {
-        s.shortcut_error = Some(format!(
-            "That key combination can't be used as a shortcut: {e}"
-        ));
-        return true;
-    }
-    // Conflicts with any other enabled action (a disabled global shortcut does not conflict).
-    let shortcuts: ShortcutSettings = s.snap().settings.shortcuts.clone();
-    for other in ShortcutAction::ALL {
-        if other == action || !shortcuts.is_enabled(other) {
-            continue;
-        }
-        let raw = shortcuts.binding(other);
-        if canonical_binding(raw).as_deref() == Some(canon.as_str()) {
-            let shown = display_binding(&canon);
-            s.shortcut_error = Some(format!(
-                "\"{shown}\" is already used by {}. Press another combination or Esc to cancel.",
-                other.label()
-            ));
-            return true;
-        }
-    }
-    let shown = display_binding(&canon);
-    let mut st = s.snap().settings.clone();
-    *st.shortcuts.binding_mut(action) = canon;
-    st.normalize();
-    s.send(Command::UpdateSettings(Box::new(st)));
-    s.recording_shortcut = None;
-    s.shortcut_error = None;
-    s.last_shortcut_error_toast = None;
-    toast(s, tx, format!("{} set to {shown}", action.label()));
-    true
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2239,7 +1482,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Screen::Help => help::view(s, k, p),
         Screen::Shortcuts => help::shortcuts_view(s, k, p),
     };
-    let top = top_bar(s, k, p, cx, &mut layer);
+    let top = chrome::top_bar(s, k, p, cx, &mut layer);
 
     let main_col = col()
         .key("window")
@@ -2274,291 +1517,24 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             toast_info(
                 s,
                 tx,
-                format!(
-                    "Importing {n} dropped item{}\u{2026}",
-                    if n == 1 { "" } else { "s" }
-                ),
+                format!("Importing {}\u{2026}", plural(n, "dropped item")),
             );
         })
         .accepts_files(|path: &std::path::Path| path.is_file() || path.is_dir());
 
-    // Toast floats below the titlebar at the top-right: responsive width (max 560 px), always
-    // on-screen inside margins at the 960 px minimum window width, wrapping long messages.
-    if let Some(t) = &s.toast {
-        let (ww, _) = cx.window_size();
-        let max_w = 560.0;
-        let w = (ww - Space::XXL * 2.0).min(max_w).max(240.0);
-        let x = (ww - w - Space::XL).max(Space::LG);
-        let y = TOP_BAR_H + Heights::DIVIDER + Space::MD;
-        let (glyph, tone, border_w, fill): (&'static rune::Icon, Color, f32, Color) = match t.kind {
-            ToastKind::Success => (&widgets::CHECK, p.accent, 1.0, p.card),
-            ToastKind::Info => (&widgets::MUSIC, p.purple, 1.0, p.card),
-            ToastKind::Warning => (&widgets::WARNING, p.amber, 1.0, p.card.mix(p.amber, 0.08)),
-            ToastKind::Error => (&widgets::WARNING, p.red, 1.5, p.card.mix(p.red, 0.16)),
-        };
-        root = root.child(
-            row()
-                .key("toast")
-                .role("status")
-                .label(t.message.clone())
-                .absolute(x, y)
-                .w(w)
-                .px(Space::LG)
-                .py(Space::MD)
-                .radius(Radius::LG)
-                .fill(fill)
-                .border(border_w, tone)
-                .items_start()
-                .gap(Space::MD)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut AppState| s.toast = None)
-                .child(icon(glyph, 16.0).color(tone).shrink_by(0.0))
-                .child(
-                    text(t.message.clone())
-                        .key("toast-message")
-                        .font(k.ty.ui)
-                        .color(p.text)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    el().key("toast-close")
-                        .role("button")
-                        .label("Dismiss notification")
-                        .focusable(true)
-                        .size(Heights::BUTTON_SM, Heights::BUTTON_SM)
-                        .center()
-                        .radius(Radius::SM)
-                        .hover(p.hover())
-                        .press(p.press())
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState| s.toast = None)
-                        .child(icon(&widgets::CLOSE, 12.0).color(p.muted)),
-                ),
-        );
+    // Toast floats below the titlebar at the top-right (see `chrome::toast_overlay`).
+    if let Some(t) = chrome::toast_overlay(s, k, p, cx) {
+        root = root.child(t);
     }
 
     if s.log_open {
         bars::log_dialog(s, k, p, &mut layer);
     }
     if let Some(confirm) = s.confirm.clone() {
-        confirm_dialog(s.snap(), confirm, k, p, &mut layer);
+        chrome::confirm_dialog(s.snap(), confirm, k, p, &mut layer);
     }
 
     rune_kit::root(root, layer)
-}
-
-fn top_bar(s: &AppState, k: &Kit, p: &Pal, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
-    let insets = cx.chrome_insets();
-    let mut bar = WindowTitlebar::from_insets(insets)
-        .key("titlebar")
-        .height(TOP_BAR_H)
-        .fill(p.panel_deep)
-        .leading_padding(Space::LG)
-        .trailing_padding(Space::SM)
-        .gap(Space::XS);
-
-    if s.screen == Screen::Main {
-        let sc_settings = shortcut_display(s, ShortcutAction::Settings);
-        let sc_help = shortcut_display(s, ShortcutAction::Help);
-        let sc_shortcuts = shortcut_display(s, ShortcutAction::Shortcuts);
-        let sc_quit = shortcut_display(s, ShortcutAction::Quit);
-        let sc_fullscreen = shortcut_display(s, ShortcutAction::Fullscreen);
-        let mut settings_item = MenuItem::new("Settings").on_select(|s: &mut AppState| {
-            s.open_menu = None;
-            s.recording_shortcut = None;
-            s.shortcut_error = None;
-            s.screen = Screen::Settings;
-            s.settings_tab = SettingsTab::Obs;
-            sync_drafts(s);
-        });
-        if !sc_settings.is_empty() {
-            settings_item = settings_item.shortcut(sc_settings);
-        }
-        let mut help_item = MenuItem::new("Help").on_select(|s: &mut AppState| {
-            s.open_menu = None;
-            s.screen = Screen::Help;
-        });
-        if !sc_help.is_empty() {
-            help_item = help_item.shortcut(sc_help);
-        }
-        let mut shortcuts_item =
-            MenuItem::new("Keyboard shortcuts").on_select(|s: &mut AppState| {
-                s.open_menu = None;
-                s.recording_shortcut = None;
-                s.screen = Screen::Shortcuts;
-            });
-        if !sc_shortcuts.is_empty() {
-            shortcuts_item = shortcuts_item.shortcut(sc_shortcuts);
-        }
-        let mut exit_item = MenuItem::new("Exit").on_select_tx(|s: &mut AppState, tx: &mut Tx| {
-            s.open_menu = None;
-            tx.quit();
-        });
-        if !sc_quit.is_empty() {
-            exit_item = exit_item.shortcut(sc_quit);
-        }
-        let file = top_menu(
-            "menu-file",
-            "File",
-            s,
-            k,
-            vec![settings_item, help_item, shortcuts_item, exit_item],
-            layer,
-        );
-        let mut fullscreen_item =
-            MenuItem::new("Fullscreen selected pane").on_select(|s: &mut AppState| {
-                s.open_menu = None;
-                let id = s.selected_pane;
-                toggle_pane_maximize(s, id);
-            });
-        if !sc_fullscreen.is_empty() {
-            fullscreen_item = fullscreen_item.shortcut(sc_fullscreen);
-        }
-        let docks = top_menu(
-            "menu-docks",
-            "Docks",
-            s,
-            k,
-            vec![
-                MenuItem::new("Reset docks").on_select(|s: &mut AppState| {
-                    s.open_menu = None;
-                    reset_docks(s);
-                }),
-                fullscreen_item,
-                MenuItem::new("Guide").on_select(|s: &mut AppState| {
-                    s.open_menu = None;
-                    s.screen = Screen::Help;
-                }),
-            ],
-            layer,
-        );
-        bar = bar.leading(
-            row()
-                .key("menus")
-                .gap(Space::XXS)
-                .center_y()
-                .child(file)
-                .child(docks),
-        );
-        bar = bar.center(
-            row()
-                .key("app-title")
-                .center_y()
-                .gap(Space::SM)
-                .child(icon(&widgets::MUSIC, 14.0).color(p.accent))
-                .child(
-                    text("Obs Music Manager")
-                        .font(k.ty.ui_medium)
-                        .color(p.text)
-                        .nowrap(),
-                ),
-        );
-        // On Windows with `App::titlebar` Rune draws the caption buttons over the trailing inset.
-        // Headless runs and native-frame platforms get our own three buttons instead.
-        if insets.trailing <= 0.0 {
-            bar = bar.trailing(window_buttons(k, p));
-        }
-    } else {
-        let title = match s.screen {
-            Screen::Settings => "Settings",
-            Screen::Help => "Help & Guide",
-            Screen::Shortcuts => "Keyboard shortcuts",
-            Screen::Main => "Obs Music Manager",
-        };
-        bar = bar.leading(
-            Button::new("Back")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(&widgets::BACK)
-                .on_press(|s: &mut AppState| {
-                    s.screen = Screen::Main;
-                    close_overlays(s);
-                    s.recording_shortcut = None;
-                    s.shortcut_error = None;
-                })
-                .build(k)
-                .key("back"),
-        );
-        bar = bar.title(title);
-        if insets.trailing <= 0.0 {
-            bar = bar.trailing(window_buttons(k, p));
-        }
-    }
-    bar.build(k)
-}
-
-fn top_menu(
-    key: &'static str,
-    label: &str,
-    s: &AppState,
-    k: &Kit,
-    items: Vec<MenuItem>,
-    layer: &mut Vec<El>,
-) -> El {
-    let open = s.is_menu_open(key);
-    let trigger = Button::new(label)
-        .variant(if open {
-            ButtonVariant::Ghost
-        } else {
-            ButtonVariant::GhostMuted
-        })
-        .control_size(ControlSize::Small)
-        .expanded(open)
-        .on_press(move |s: &mut AppState| toggle_menu(s, key))
-        .build(k);
-    let mut menu = Menu::new(key)
-        .trigger(trigger)
-        .open(open)
-        .on_close(move |s: &mut AppState| {
-            if s.open_menu.as_deref() == Some(key) {
-                s.open_menu = None;
-            }
-        });
-    for item in items {
-        menu = menu.item(item);
-    }
-    menu.build(k, layer)
-}
-
-fn window_buttons(_k: &Kit, p: &Pal) -> El {
-    row().key("window-buttons").center_y().children([
-        caption_button(&widgets::MINIMIZE, "win-min", "Minimize", p, |_, tx| {
-            tx.minimize()
-        }),
-        caption_button(
-            &widgets::MAXIMIZE,
-            "win-max",
-            "Maximize or restore",
-            p,
-            |_, tx| tx.toggle_maximized(),
-        ),
-        caption_button(&widgets::CLOSE, "win-close", "Close", p, |_, tx| {
-            tx.close_window()
-        }),
-    ])
-}
-
-fn caption_button(
-    glyph: &'static rune::Icon,
-    key: &'static str,
-    label: &'static str,
-    p: &Pal,
-    action: fn(&mut AppState, &mut Tx),
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .size(40.0, Heights::BUTTON_MD)
-        .center()
-        .radius(Radius::SM)
-        .hover(p.hover())
-        .press(p.press())
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| action(s, tx))
-        .child(icon(glyph, 14.0).color(p.muted))
 }
 
 fn main_screen(s: &AppState, k: &Kit, p: &Pal, _cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
@@ -2618,93 +1594,9 @@ fn main_screen(s: &AppState, k: &Kit, p: &Pal, _cx: &mut Cx<AppState>, layer: &m
         .child(bars::status(s, k, p))
 }
 
-fn confirm_dialog(snap: &Snapshot, confirm: Confirm, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
-    let tracked = match &confirm {
-        Confirm::RemoveTracks(ids) => {
-            let names: Vec<String> = ids
-                .iter()
-                .map(|id| {
-                    snap.library
-                        .track(*id)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_else(|| format!("#{id}"))
-                })
-                .collect();
-            let list = if names.len() <= 3 {
-                names.join(", ")
-            } else {
-                format!("{}, {} and {} more", names[0], names[1], names.len() - 2)
-            };
-            (
-                "confirm-remove-tracks",
-                "Remove from library?".to_string(),
-                format!(
-                    "Remove {list} from the library? The tracks are also removed from every playlist. Files on disk are not touched."
-                ),
-                "Remove",
-            )
-        }
-        Confirm::DeleteGroup(gid) => {
-            let name = snap
-                .library
-                .group(*gid)
-                .map(|g| g.name.clone())
-                .unwrap_or_else(|| format!("#{gid}"));
-            (
-                "confirm-delete-group",
-                "Delete group?".to_string(),
-                format!(
-                    "Delete the group \"{name}\"? Its tracks stay in the library as ungrouped."
-                ),
-                "Delete group",
-            )
-        }
-    };
-    let (key, title, desc, ok_label) = tracked;
-    let action = confirm.clone();
-    let buttons = row()
-        .w_full()
-        .padding(Space::LG)
-        .gap(Space::MD)
-        .justify_end()
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut AppState| s.confirm = None)
-                .build(k),
-        )
-        .child(
-            Button::new(ok_label)
-                .variant(ButtonVariant::Danger)
-                .on_press(move |s: &mut AppState| {
-                    match &action {
-                        Confirm::RemoveTracks(ids) => {
-                            for id in ids {
-                                s.send(Command::RemoveTrack(*id));
-                            }
-                        }
-                        Confirm::DeleteGroup(gid) => s.send(Command::DeleteGroup(*gid)),
-                    }
-                    s.confirm = None;
-                })
-                .build(k),
-        );
-    Dialog::new(key, title)
-        .description(desc)
-        .width(440.0)
-        .fit()
-        .open(true)
-        .on_close(|s: &mut AppState| s.confirm = None)
-        .close_label("Cancel")
-        .footer(buttons)
-        .build(k, layer);
-    let _ = p;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::Mods;
     use rune_kit::shell::{DockAxis, DockBranch, DockNode};
 
     #[test]
@@ -2871,161 +1763,137 @@ mod tests {
         assert_ne!(v3, v4);
     }
 
-    fn key_ev(key: Key, mods: Mods) -> KeyEvent {
-        KeyEvent { key, mods }
+    fn cover_pixels(n: u64) -> HashMap<TrackId, Pixels> {
+        (1..=n)
+            .map(|id| (id, Pixels::from_rgba(1, 1, vec![0, 0, 0, 255])))
+            .collect()
     }
 
     #[test]
-    fn shortcut_bindings_canonicalize_aliases_and_reject_garbage() {
+    fn wanted_covers_prioritize_visible_playlist_then_visible_library() {
+        let visible: BTreeSet<TrackId> = (1..=80).collect();
+        let playlist = vec![40u64, 2, 70, 2, 999];
+        let library: Vec<TrackId> = (1..=80).collect();
+        let wanted = wanted_cover_ids(&visible, &playlist, &library, COVER_LIMIT);
+        assert_eq!(wanted.len(), COVER_LIMIT);
+        // Visible playlist items first (in playlist order), deduplicated, hiding invisible 999.
+        assert_eq!(&wanted[..3], &[40, 2, 70]);
+        // Then visible library ids in display order, skipping ids already included.
+        assert_eq!(&wanted[3..8], &[1, 3, 4, 5, 6]);
+        // Nothing is wanted when no rows report visibility.
+        let empty = wanted_cover_ids(&BTreeSet::new(), &playlist, &library, COVER_LIMIT);
+        assert!(empty.is_empty());
+        // Playlist items are only wanted while visible.
+        let one: BTreeSet<TrackId> = [70].into_iter().collect();
         assert_eq!(
-            canonical_binding("Control+Shift+A").as_deref(),
-            Some("ctrl+shift+a")
+            wanted_cover_ids(&one, &playlist, &library, COVER_LIMIT),
+            vec![70]
         );
-        assert_eq!(
-            canonical_binding("Alt+Ctrl+P").as_deref(),
-            Some("ctrl+alt+p")
-        );
-        assert_eq!(
-            canonical_binding("Win+Space").as_deref(),
-            Some("super+space")
-        );
-        assert_eq!(canonical_binding("Ctrl+, ").as_deref(), Some("ctrl+comma"));
-        assert_eq!(canonical_binding("ctrl+.").as_deref(), Some("ctrl+period"));
-        assert_eq!(canonical_binding("backquOTE").as_deref(), Some("backquote"));
-        assert_eq!(canonical_binding("f12").as_deref(), Some("f12"));
-        assert_eq!(canonical_binding(""), None);
-        assert_eq!(canonical_binding("   "), None);
-        assert_eq!(canonical_binding("ctrl+ctrl+a"), None);
-        assert_eq!(canonical_binding("ctrl+a+b"), None);
-        assert_eq!(canonical_binding("f25"), None);
-        assert_eq!(canonical_binding("f01"), None);
-        assert_eq!(canonical_binding("ctrl+unknown"), None);
-
-        let standalone = parse_binding("f5").unwrap();
-        assert!(standalone.is_standalone_global_key());
-        assert!(!standalone.has_command_modifier());
-        assert!(parse_binding("printscreen")
-            .unwrap()
-            .is_standalone_global_key());
-        assert!(!parse_binding("space").unwrap().is_standalone_global_key());
-        assert!(!parse_binding("ctrl+space")
-            .unwrap()
-            .is_standalone_global_key());
-        assert!(parse_binding("ctrl+space").unwrap().has_command_modifier());
     }
 
     #[test]
-    fn shortcut_display_and_defaults_are_valid() {
-        assert_eq!(display_binding("backquote"), "~");
-        assert_eq!(display_binding("ctrl+comma"), "Ctrl+,");
-        assert_eq!(display_binding("ctrl+alt+p"), "Ctrl+Alt+P");
-        assert_eq!(display_binding("f1"), "F1");
-        assert_eq!(display_binding("f2"), "F2");
-        assert_eq!(display_binding("ctrl+right"), "Ctrl+Right");
-        assert_eq!(display_binding("shift+backquote"), "Shift+~");
-        assert_eq!(display_binding(""), "");
+    fn lru_touch_moves_existing_ids_to_the_back() {
+        let mut lru: VecDeque<TrackId> = VecDeque::from([1, 2, 3]);
+        lru_touch(&mut lru, 2);
+        assert_eq!(Vec::from_iter(lru.clone()), vec![1, 3, 2]);
+        lru_touch(&mut lru, 4);
+        assert_eq!(Vec::from_iter(lru), vec![1, 3, 2, 4]);
+    }
 
-        let defaults = ShortcutSettings::default();
-        assert_eq!(display_binding(&defaults.fullscreen), "~");
-        assert_eq!(display_binding(&defaults.help), "F1");
-        assert_eq!(display_binding(&defaults.shortcuts), "F2");
-        assert_eq!(defaults.shortcuts, "f2");
-        for action in ShortcutAction::ALL {
-            let raw = defaults.binding(action);
-            let canon = canonical_binding(raw).unwrap_or_else(|| panic!("{action:?}: {raw}"));
-            assert_eq!(canon, raw, "{action:?} default is already canonical");
-            assert!(
-                canon.parse::<rune::Shortcut>().is_ok(),
-                "{action:?} default parses as a Rune accelerator: {canon}"
-            );
+    #[test]
+    fn evict_covers_prefers_off_screen_entries_and_holds_the_cap() {
+        let mut pixels = cover_pixels(64);
+        let mut requested: BTreeSet<TrackId> = (1..=64).collect();
+        let mut lru: VecDeque<TrackId> = (1..=64).collect();
+        // Wanted ids 1..=3 sit at the oldest end; ids 4.. are off-screen. One eviction is
+        // needed to make room for track 65; the oldest off-screen id (4) is evicted, not 1.
+        let protect: BTreeSet<TrackId> = [1, 2, 3].into_iter().collect();
+        let evicted = evict_covers(
+            &mut pixels,
+            &mut requested,
+            &mut lru,
+            &protect,
+            COVER_LIMIT,
+            COVER_LIMIT,
+        );
+        assert_eq!(evicted, vec![4]);
+        assert!(!pixels.contains_key(&4));
+        assert!(!requested.contains(&4));
+        assert!(!lru.contains(&4));
+        assert_eq!(pixels.len(), 63);
+        assert_eq!(requested.len(), 63);
+        assert!(pixels.contains_key(&1), "protected entries survive");
+        assert_eq!(lru.front(), Some(&1));
+    }
+
+    #[test]
+    fn evict_covers_still_evicts_when_every_entry_is_protected() {
+        let mut pixels = cover_pixels(64);
+        let mut requested: BTreeSet<TrackId> = (1..=64).collect();
+        let mut lru: VecDeque<TrackId> = (1..=64).collect();
+        let protect: BTreeSet<TrackId> = (1..=64).collect();
+        let evicted = evict_covers(
+            &mut pixels,
+            &mut requested,
+            &mut lru,
+            &protect,
+            COVER_LIMIT,
+            COVER_LIMIT,
+        );
+        assert_eq!(
+            evicted,
+            vec![1],
+            "the oldest entry is evicted when all are protected"
+        );
+        assert_eq!(pixels.len(), 63);
+        assert_eq!(requested.len(), 63);
+    }
+
+    #[test]
+    fn cover_lru_serves_more_than_64_tracks_with_bounded_caches() {
+        // Simulate scrolling through 128 tracks in 20-row viewports: every track is requested
+        // at least once while the requested and pixel caches never exceed COVER_LIMIT.
+        let mut requested: BTreeSet<TrackId> = BTreeSet::new();
+        let mut pixels: HashMap<TrackId, Pixels> = HashMap::new();
+        let mut lru: VecDeque<TrackId> = VecDeque::new();
+        let mut requested_once: BTreeSet<TrackId> = BTreeSet::new();
+        let library: Vec<TrackId> = (1..=128).collect();
+        for window_start in (1..=128u64).step_by(5) {
+            let end = (window_start + 20).min(129);
+            let visible: BTreeSet<TrackId> = (window_start..end).collect();
+            let wanted = wanted_cover_ids(&visible, &[], &library, COVER_LIMIT);
+            let protect: BTreeSet<TrackId> = wanted.iter().copied().collect();
+            for id in wanted {
+                if pixels.contains_key(&id) || requested.contains(&id) {
+                    lru_touch(&mut lru, id);
+                    continue;
+                }
+                evict_covers(
+                    &mut pixels,
+                    &mut requested,
+                    &mut lru,
+                    &protect,
+                    COVER_LIMIT,
+                    COVER_LIMIT,
+                );
+                requested.insert(id);
+                lru_touch(&mut lru, id);
+                requested_once.insert(id);
+            }
+            // Deliver pixels for every requested cover (the core answers RequestCover even
+            // when a previously evicted cover has to be re-sent).
+            for id in &requested {
+                if !pixels.contains_key(id) {
+                    pixels.insert(*id, Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]));
+                    lru_touch(&mut lru, *id);
+                }
+            }
+            assert!(requested.len() <= COVER_LIMIT, "requested cache cap");
+            assert!(pixels.len() <= COVER_LIMIT, "pixel cache cap");
+            let mut union: BTreeSet<TrackId> = requested.clone();
+            union.extend(pixels.keys().copied());
+            assert_eq!(lru.len(), union.len(), "LRU holds every cached id once");
         }
-    }
-
-    #[test]
-    fn shortcut_event_matching_handles_modifiers_and_shifted_backquote() {
-        let space = key_ev(Key::Text(" ".into()), Mods::NONE);
-        assert_eq!(key_event_binding(&space).as_deref(), Some("space"));
-        assert!(binding_matches(&space, "space"));
-
-        // Unmodified backtick triggers the default fullscreen binding.
-        let backtick = key_ev(Key::Text("`".into()), Mods::NONE);
-        assert_eq!(key_event_binding(&backtick).as_deref(), Some("backquote"));
-        assert!(binding_matches(&backtick, "backquote"));
-
-        // Shift+` (typed "~") must NOT trigger the unshifted backquote default.
-        let tilde = key_ev(Key::Text("~".into()), Mods::SHIFT);
-        assert_eq!(
-            key_event_binding(&tilde).as_deref(),
-            Some("shift+backquote")
-        );
-        assert!(!binding_matches(&tilde, "backquote"));
-        assert!(binding_matches(&tilde, "shift+backquote"));
-
-        // Ctrl+, arrives as Key::Command(',') with ctrl+cmd on Windows.
-        let ctrl_comma = key_ev(
-            Key::Command(','),
-            Mods {
-                ctrl: true,
-                cmd: true,
-                ..Mods::NONE
-            },
-        );
-        assert_eq!(
-            key_event_binding(&ctrl_comma).as_deref(),
-            Some("ctrl+comma")
-        );
-        assert!(binding_matches(&ctrl_comma, "ctrl+comma"));
-
-        // Ctrl+Alt+P can arrive as Text with AltGr modifiers or as Command('p').
-        let ctrl_alt_p = key_ev(
-            Key::Text("p".into()),
-            Mods {
-                ctrl: true,
-                cmd: true,
-                alt: true,
-                ..Mods::NONE
-            },
-        );
-        assert_eq!(
-            key_event_binding(&ctrl_alt_p).as_deref(),
-            Some("ctrl+alt+p")
-        );
-        let ctrl_alt_p_cmd = key_ev(
-            Key::Command('p'),
-            Mods {
-                ctrl: true,
-                cmd: true,
-                alt: true,
-                ..Mods::NONE
-            },
-        );
-        assert!(binding_matches(&ctrl_alt_p_cmd, "ctrl+alt+p"));
-
-        let f1 = key_ev(Key::Function(1), Mods::NONE);
-        assert_eq!(key_event_binding(&f1).as_deref(), Some("f1"));
-        assert!(binding_matches(&f1, "f1"));
-
-        let ctrl_right = key_ev(Key::Right, Mods::CTRL);
-        assert_eq!(
-            key_event_binding(&ctrl_right).as_deref(),
-            Some("ctrl+right")
-        );
-
-        // Modifier-only and media events cannot be recorded as a chord.
-        let modifier = key_ev(
-            Key::Modifier {
-                modifier: rune::Modifier::ShiftLeft,
-                pressed: true,
-            },
-            Mods::SHIFT,
-        );
-        assert_eq!(key_event_binding(&modifier), None);
-        let media = key_ev(Key::Media(MediaKey::PlayPause), Mods::NONE);
-        assert_eq!(key_event_binding(&media), None);
-
-        // Exact modifier matching: extra modifiers do not match.
-        let shift_space = key_ev(Key::Text(" ".into()), Mods::SHIFT);
-        assert!(!binding_matches(&shift_space, "space"));
-        assert!(binding_matches(&shift_space, "shift+space"));
+        assert_eq!(requested_once.len(), 128, "every track was requested");
     }
 }

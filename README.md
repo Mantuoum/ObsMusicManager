@@ -5,7 +5,7 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 3. The behaviour contract is [`SPEC.md`](SPEC.md);
+**Status:** MVP, review round 4. The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
 ## Build & run
@@ -20,7 +20,9 @@ cargo build --release
 target\release\obs-music-manager.exe      # config/ is created beside the exe
 ```
 
-The first build compiles Rune from git and takes a while (5–15+ minutes); later builds are fast.
+The release executable uses the Windows GUI subsystem, so launching it opens no console window;
+debug builds keep the console for logs. The first build compiles Rune from git and takes a while
+(5–15+ minutes); later builds are fast.
 
 ### First-run setup
 
@@ -31,10 +33,15 @@ The first build compiles Rune from git and takes a while (5–15+ minutes); late
    *Scene Music* on the `CABLE Output` device, turns its monitoring off, and adds it to every scene
    so music keeps playing across scene switches.
 3. **Library:** *Import* local audio files, *Import folder* for a whole folder (scanned
-   recursively), or drag files/folders onto the window. Only the path reference is stored in
-   `config/library.json` — files are never copied or moved, and playback streams from the
-   original location. Supported formats: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF and
-   MP4/MKV audio containers (no Opus); duplicates are skipped. You can also *Add URL* for
+   recursively on a worker thread), or drag files/folders onto the window. Only the path
+   reference is stored in `config/library.json` — files are never copied or moved, and
+   playback streams from the original location. Local tracks record their duration from
+   metadata when imported (existing tracks missing a duration are backfilled in the
+   background at startup), so total time and the transport seek slider work for local files
+   too. Supported formats: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF and MP4/MKV audio
+   containers (no Opus); duplicates are skipped. Import completion and failures appear as
+   toasts (with added/skipped counts and example paths when nothing could be added) and in
+   the Log; failed YouTube resolves also show an error toast. You can also *Add URL* for
    YouTube videos or playlists. Organize tracks into groups, select one or more tracks, and
    add them to a scene's playlist with **Add selected** or by dragging them onto the Scene
    Playlist panel.
@@ -42,7 +49,7 @@ The first build compiles Rune from git and takes a while (5–15+ minutes); late
    silence). The playlist is always named after its scene and cannot be renamed. In the
    Scenes panel pick the scene to edit (default = the live scene), add tracks, and choose
    what happens when the scene becomes active (fresh track, resume, restart). Shuffle/Ordered
-   and pause live in the transport bar.
+   and Play/Pause live in the transport bar.
 5. **Hear it (optional):** nothing plays on your speakers. To listen locally, right-click the
    *Scene Music* source in OBS → Advanced Audio Properties → Audio Monitoring → *Monitor and Output*
    (set it back to *Monitor Off* to keep it stream-only). Discord screen shares still only hear the
@@ -101,10 +108,27 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 
 - **List vs Box:** Library and Scene Playlist each switch between **List** (rows with a small
   cover thumbnail) and **Box** (a cover-card grid) in Settings → Appearance. The choice is saved.
+  Box cards center their cover, reserve a fixed two-line title area (titles wrap to two lines,
+  max 2), keep equal heights across a row and place the remove button consistently. Playing
+  items get the accent wash and soft border; the selected item gets the accent border
+  (selection wins) — no tiny indicator column or glyphs.
+- **Item scale:** Settings → Appearance has one **Item scale** control (Small / Mid / Large,
+  default Mid) that applies to both the Library and the Scene Playlist together (factor
+  0.85 / 1.0 / 1.25). It applies immediately and persists in `settings.json`
+  (`item_scale`, schema v4). It scales item rows/cards, covers, titles, format tags,
+  metadata/durations, badges, padding and gaps in the List and Box views; transport and
+  panel chrome stay the same. Demo scenes: `demo-scaled` and `demo-box-scaled` (Large),
+  `demo-scaled-small` (Small).
+
+  ![Item scale set to Large in the Library and Scene Playlist](docs/screenshots/item-scaling.png)
+
 - **Covers:** cover art loads lazily — embedded art or a folder/stem image for local files, the
   YouTube thumbnail for videos — and is cached under `config/covers/` (files are
-  `{hash16}-{size}.rgba`, read from cache across restarts). A placeholder shows while a cover is
-  missing; removing the last library track that uses a cached cover deletes its cache files.
+  `{hash16}-{size}.rgba`, read from cache across restarts). Visible rows/cards report their
+  viewport visibility, the UI keeps a bounded LRU of the selected playlist's visible covers
+  then the Library's, and the core re-emits cached covers on request after UI eviction. A
+  placeholder shows while a cover is missing; removing the last library track that uses a
+  cached cover deletes its cache files.
 - **Crossfades:** Settings → Playback has a **Cut / Crossfade** choice for OBS scene
   switches plus one shared duration (default 500 ms, 0–2000 ms). Two switches share that
   duration: **Play / Pause** (default on — pause fades out, resume fades back in; the paused
@@ -135,22 +159,44 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   top-right below the titlebar, wrap long messages, and dismiss on click or the close button;
   a playback error chip shows "Playback error" (full text in its tooltip) and opens the Log.
 
+![Settings — Playback with interactive scene-entry choices and crossfade controls](docs/screenshots/settings-playback.png)
+
+### Accessibility & keyboard
+
+- **Keyboard activation:** `Tab` moves focus; `Enter` or `Space` activates the focused
+  control. This works for Settings tabs, theme cards, Playback scene-entry choices,
+  Library/Playlist rows and cards, scene cards, group toggles, the playback error chip, toast
+  close and titlebar caption buttons. In Settings, arrow keys move between tabs; on the
+  Playback scene-entry radio rows, arrow keys move between Fresh / Resume / Restart.
+- **Readable contrast:** all built-in palettes keep `muted` and `faint` text at WCAG AA
+  (≥ 4.5:1) on the main surfaces while preserving the text → muted → faint hierarchy. The
+  Library List view now highlights the playing row the same way as Scene Playlist (accent
+  wash + soft border; selection gets the accent border).
+- **Playback feedback:** the transport subtitle is labelled (`Scene: <name>`, or
+  `No active scene playlist`), the status bar prefixes the last log line with `Last log:`,
+  and the Log is consistently called "Log" in the status bar, dialog and Help.
+
 ### Resource usage (measured on the dev PC, release build, review round 3)
 
-| State | Private working set | Notes |
-| --- | --- | --- |
-| Window open + streaming a local file | ~18.0 MB | live probe; CPU measured while capture probe active |
-| Hidden in tray + still streaming | ~18.0 MB | live probe; CPython-free, no webview; playback continues |
-| CPU while streaming | ~1.6% of one core | measured during the hidden live-probe window with the cable capture active (probe-inclusive ~1.8%) |
+| State | Private working set | Private bytes (commit) | Notes |
+| --- | --- | --- | --- |
+| Window open + streaming a local file | ~18.0 MB | 22.3–22.4 MB | live probe; CPU measured while capture probe active |
+| Hidden in tray + still streaming | ~18.0 MB | 22.3–22.4 MB | live probe; no webview; playback continues |
+| CPU while streaming | ~1.6% of one core | — | measured during the hidden live-probe window with the cable capture active (probe-inclusive ~1.8%) |
 
 Measured with `temp\live_probe.py` on the release exe (CPU-first, mock OBS, temp config loaded
 from v1 fixture files and migrated correctly): cable output was AUDIBLE on Scene A, SILENT on
-Scene B, then AUDIBLE again on Scene A. Private bytes were 22.3–22.4 MB and total working set
-was 64.8–65.2 MB including shared system DLLs.
+Scene B, then AUDIBLE again on Scene A. Total working set was 64.8–65.2 MB including shared
+system DLLs. These numbers predate the round-4 UI item/widget changes, which do not change the
+audio buffers or streaming memory model.
+
+**Budget note:** the SPEC §1.1 hidden-idle target is ≤ 12 MB private working set; the measured
+~18 MB private working set (22.3–22.4 MB private bytes) is still above that target and is a
+known gap. The window-idle target (≤ 20 MB) and streaming target (≤ 30 MB flat) are met at
+these measured values.
 
 The UI defaults to Rune's CPU painter for the lowest memory (set `RUNE_CPU_FIRST=auto` or
-`0` to use the GPU renderer instead: ~54 MB private working set on this PC). Total working
-set is ~65 MB including shared system DLLs (round 3 live probe).
+`0` to use the GPU renderer instead: ~54 MB private working set on this PC).
 
 ### Tests
 
@@ -160,11 +206,16 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: 384 library tests passed (5 ignored live YouTube) + doc tests;
-`tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
+Current verified counts: **413 library tests passed** (5 ignored live YouTube) + doc tests
+(0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
 persistence. It expects VB-Audio Virtual Cable to be installed.
+
+Continuous integration (`.github/workflows/ci.yml`) runs formatting, clippy, library tests,
+doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Locally,
+`scripts\ui-smoke.ps1` runs a headless UI smoke pass over the key demo scenes at 1280×800 and
+960×600 and checks the snapshot PNGs and accessibility-tree keys.
 
 ## Hard requirements
 
@@ -175,15 +226,17 @@ persistence. It expects VB-Audio Virtual Cable to be installed.
 - **One playlist per scene**, created automatically for every OBS scene and always named after
   the scene (no rename); one track can sit in several scene playlists.
 - **Library.** Every imported track lives here, even when it is in no playlist. Import audio
-  files or whole folders (scanned recursively) with the buttons or by dragging files/folders
-  onto the window; local files are referenced by path, never copied or moved. Supported:
-  MP3, WAV, FLAC, OGG, M4A/AAC, AIFF/AIF, MP4/MKV audio (no Opus). YouTube URLs are saved as
-  playable items and streamed; playlist URLs expand into one item per video when added.
-  Tracks can be organized into Discord-style collapsible groups (library only), shown as
-  List rows or a Box cover grid with lazy covers.
+  files or whole folders (scanned recursively on a worker thread) with the buttons or by
+  dragging files/folders onto the window; local files are referenced by path, never copied
+  or moved, and record their duration on import (seekable locally, with missing durations
+  backfilled at startup). Supported: MP3, WAV, FLAC, OGG, M4A/AAC, AIFF/AIF, MP4/MKV audio
+  (no Opus). YouTube URLs are saved as playable items and streamed; playlist URLs expand into
+  one item per video when added. Tracks can be organized into Discord-style collapsible
+  groups (library only), shown as List rows or a Box cover grid with lazy covers and
+  an item-scale preset (Small / Mid / Large, applied to both panels).
 - **Per-playlist options.** Shuffle or ordered playback (with no immediate repeat), Pause (stays
   paused until unpaused), and what happens when the scene becomes active again: fresh track
-  (default), resume where it left off, or restart the playlist. Mode and pause live in the
+  (default), resume where it left off, or restart the playlist. Mode and Play/Pause live in the
   transport bar.
 - **Stream-only playback.** Local files are decoded from disk as they play; YouTube items are
   decoded from the network. No track is ever loaded into RAM whole and there is no preload cache.
@@ -191,8 +244,8 @@ persistence. It expects VB-Audio Virtual Cable to be installed.
 - **Audio goes to exactly one OBS source.** Nothing else on the machine hears it (Discord
   screen-share audio, recordings, etc.). The only way to hear it locally is OBS's own audio
   monitoring for that source.
-- **Tiny footprint.** Rust, no webview, no Electron. Idle in the background, a handful of MB of
-  private working set.
+- **Tiny footprint.** Rust, no webview, no Electron. Low memory and CPU (see Resource usage
+  for the measured figures and the remaining hidden-idle budget gap).
 - **OBS-style workspace.** Panels are docks: rearranged by dragging, click a pane then press `~`
   (or the configured fullscreen shortcut) to fill the workspace, and **Reset docks** restores
   the default layout.
@@ -213,7 +266,9 @@ persistence. It expects VB-Audio Virtual Cable to be installed.
 
 Every third-party component and external tool is listed with its license in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and in the app under Settings → About, grouped
-into UI, Audio, Networking/data and External tools cards with license pills. yt-dlp is downloaded
+into UI, Audio, Networking/data and External tools cards with license pills. The notices file is
+a package/license summary generated from `Cargo.lock`; full license texts live in each package's
+repository and are not bundled. yt-dlp is downloaded
 on demand from its official GitHub release (public domain / Unlicense) and is not bundled. The
 application icon (`assets/icon.png`, `assets/app.ico`) is original artwork generated by
 `assets/make_icon.py`; the Windows executable embeds it together with version metadata via the
@@ -224,8 +279,11 @@ application icon (`assets/icon.png`, `assets/app.ico`) is original artwork gener
 | File | Contents |
 | --- | --- |
 | [`SPEC.md`](SPEC.md) | Behaviour contract: constraints, resource budgets, architecture, data model, playback rules, YouTube/OBS setup, UI requirements, settled decisions |
-| [`docs/BACKLOG.md`](docs/BACKLOG.md) | Post-MVP backlog (F-01…F-24 incl. native OBS plugin, Streamer.bot integration spec, F-24 per-track + per-scene volume spec) and the feature-add playbook |
+| [`docs/BACKLOG.md`](docs/BACKLOG.md) | Post-MVP backlog (F-01…F-25 incl. native OBS plugin, Streamer.bot integration spec, F-24 per-track + per-scene volume spec) and the feature-add playbook |
 | [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation |
+| [`docs/layouts/compare.html`](docs/layouts/compare.html) | Side-by-side preview of the four dock layout variants (`docs/layouts/v1..v4.png`) |
+| [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over key demo scenes at 1280×800 and 960×600 (PNG + tree key checks) |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: fmt, clippy, library/doc tests, compile `mvp_flow` |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (all `Cargo.lock` Rust packages, build-time tools, yt-dlp, VB-Audio, OBS; icon is original artwork) |
 

@@ -9,12 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// All generated cover-test fixtures live here and are removed when tests finish.
-pub const TEST_ROOT: &str = r"C:\My files\Open code projects\temp\omm-cover-tests";
+/// Root directory for generated cover-test fixtures: a unique per-process folder
+/// under the OS temp directory, removed when tests finish.
+pub fn test_root() -> PathBuf {
+    std::env::temp_dir().join(format!("omm-cover-tests-{}", std::process::id()))
+}
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// A per-test temp directory under [`TEST_ROOT`], removed on drop.
+/// A per-test temp directory under [`test_root`], removed on drop.
 pub struct TempDir {
     path: PathBuf,
 }
@@ -26,7 +29,9 @@ impl TempDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let path = Path::new(TEST_ROOT).join(unique);
+        let root = test_root();
+        fs::create_dir_all(&root).expect("create cover test root");
+        let path = root.join(unique);
         fs::create_dir_all(&path).expect("create cover test directory");
         TempDir { path }
     }
@@ -40,7 +45,7 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
         // Succeeds only once the last test directory is gone.
-        let _ = fs::remove_dir(TEST_ROOT);
+        let _ = fs::remove_dir(test_root());
     }
 }
 

@@ -1,16 +1,19 @@
-//! Config persistence. CONTRACT (owned by the core worker): see plan.md §4, §12.
+//! Config persistence. CONTRACT (owned by the core worker): see SPEC.md.
 //! `config/` lives beside the executable (or `OMM_CONFIG_DIR` when set) and is
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 3, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 4, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
-//! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse is moved
-//! to `<file>.corrupt` (numbered if taken) and `<file>.bak` is tried, else defaults.
-//! Playlists are normalized on load to the one-playlist-per-scene contract: unbound
-//! playlists and duplicate ids/scene bindings are dropped (first wins) and each
-//! playlist's name is set to its trimmed scene. Schema v2 files load with defaults for
-//! the fields added in v3 (pause/track crossfade, shortcuts).
+//! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse — or
+//! carries a schema version newer than this build supports — is moved to
+//! `<file>.corrupt` (numbered if taken) and `<file>.bak` is tried, else defaults.
+//! A future-version main is quarantined the same way before any save, so it is never
+//! rotated over a good `.bak` or silently overwritten. Playlists are normalized on
+//! load to the one-playlist-per-scene contract: unbound playlists and duplicate
+//! ids/scene bindings are dropped (first wins) and each playlist's name is set to its
+//! trimmed scene. Older schema versions load with defaults for fields added later
+//! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors).
 //!
 //! Custom themes are one JSON file per theme under `config/themes/{id}.json`
 //! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
@@ -26,11 +29,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    is_builtin_theme_id, CustomTheme, Group, Library, Playlist, Settings, ThemePalette, Track,
+    builtin_palette, is_builtin_theme_id, CustomTheme, Group, Library, Playlist, Settings,
+    ThemePalette, Track,
 };
 
-/// Schema version written into every document.
-pub const SCHEMA_VERSION: u32 = 3;
+/// Schema version written into every document (newer versions are rejected on load).
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
@@ -359,27 +363,28 @@ pub fn create_custom_theme_template(config_dir: &Path) -> Result<PathBuf, String
     Ok(dest)
 }
 
-/// Graphite palette values from `src/ui/theme.rs`, with a friendly default name.
+/// Graphite palette from `api::BUILTIN_PALETTES`, with a friendly default name.
 fn template_palette() -> ThemePalette {
+    let p = builtin_palette("graphite").expect("graphite is a built-in palette");
     ThemePalette {
         name: "Custom Theme".into(),
-        light: false,
-        bg: "#0E1013".into(),
-        panel: "#15171B".into(),
-        panel_deep: "#111316".into(),
-        card: "#1B1E23".into(),
-        card_hover: "#20242A".into(),
-        field: "#0C0E11".into(),
-        border: "#30343C".into(),
-        border_soft: "#252930".into(),
-        text: "#E8ECEF".into(),
-        muted: "#8A919A".into(),
-        faint: "#5C636C".into(),
-        accent: "#0097FF".into(),
-        accent_soft: "#0A314E".into(),
-        purple: "#8B78E6".into(),
-        amber: "#D6A656".into(),
-        red: "#DE6969".into(),
+        light: p.light,
+        bg: p.bg.into(),
+        panel: p.panel.into(),
+        panel_deep: p.panel_deep.into(),
+        card: p.card.into(),
+        card_hover: p.card_hover.into(),
+        field: p.field.into(),
+        border: p.border.into(),
+        border_soft: p.border_soft.into(),
+        text: p.text.into(),
+        muted: p.muted.into(),
+        faint: p.faint.into(),
+        accent: p.accent.into(),
+        accent_soft: p.accent_soft.into(),
+        purple: p.purple.into(),
+        amber: p.amber.into(),
+        red: p.red.into(),
     }
 }
 
@@ -417,12 +422,42 @@ fn strip_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// Parse `bytes` as document `T`, rejecting documents whose schema version is newer
+/// than this build supports (missing version = current schema).
 fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
-    serde_json::from_slice::<T>(strip_bom(bytes)).ok()
+    let value: serde_json::Value = serde_json::from_slice(strip_bom(bytes)).ok()?;
+    if value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version > u64::from(SCHEMA_VERSION))
+    {
+        return None;
+    }
+    serde_json::from_value(value).ok()
 }
 
-fn parse_any(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(strip_bom(bytes)).is_ok()
+/// How an existing main document is treated when a save rotates it.
+enum ExistingDoc {
+    /// Valid JSON with no version or a supported version: rotate to `.bak`.
+    Supported,
+    /// Valid JSON with a newer schema version: quarantine instead of overwriting.
+    Future,
+    /// Not valid JSON or an unusable version: overwrite without touching `.bak`.
+    Invalid,
+}
+
+fn classify_existing(bytes: &[u8]) -> ExistingDoc {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(strip_bom(bytes)) else {
+        return ExistingDoc::Invalid;
+    };
+    match value.get("version") {
+        None => ExistingDoc::Supported,
+        Some(version) => match version.as_u64() {
+            Some(n) if n <= u64::from(SCHEMA_VERSION) => ExistingDoc::Supported,
+            Some(_) => ExistingDoc::Future,
+            None => ExistingDoc::Invalid,
+        },
+    }
 }
 
 /// Move an unreadable file aside to `<path>.corrupt` (or `.corrupt.N` when taken).
@@ -438,7 +473,8 @@ fn quarantine(path: &Path) {
 }
 
 /// Read `path`, recovering from `<path>.bak`. A main that exists but does not parse
-/// is quarantined to `<path>.corrupt` first. A broken `.bak` is quarantined too.
+/// (or has an unsupported future schema version) is quarantined to `<path>.corrupt`
+/// first. A broken `.bak` is quarantined too.
 fn read_doc<T: DeserializeOwned>(path: &Path) -> Option<T> {
     match fs::read(path) {
         Ok(bytes) => {
@@ -491,12 +527,17 @@ fn write_doc<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         let _ = file.sync_all();
     }
 
-    // Rotate the existing main to .bak only when it is valid JSON; a corrupt main is
-    // overwritten by the rename below (never copied over a good .bak).
+    // Rotate a valid supported main to .bak; quarantine a future-version main so it is
+    // never overwritten or rotated over a good .bak; a corrupt main is simply
+    // overwritten by the rename below.
     if let Ok(existing) = fs::read(path) {
-        if parse_any(&existing) {
-            let bak = sibling(path, ".bak");
-            let _ = fs::rename(path, &bak);
+        match classify_existing(&existing) {
+            ExistingDoc::Supported => {
+                let bak = sibling(path, ".bak");
+                let _ = fs::rename(path, &bak);
+            }
+            ExistingDoc::Future => quarantine(path),
+            ExistingDoc::Invalid => {}
         }
     }
 
@@ -592,6 +633,7 @@ mod tests {
                 shortcuts: "f3".into(),
                 quit: "ctrl+shift+q".into(),
             },
+            item_scale: crate::api::ItemScale::Large,
         }
     }
 
@@ -689,6 +731,7 @@ mod tests {
 
     #[test]
     fn docs_are_versioned_and_have_no_bom() {
+        assert_eq!(SCHEMA_VERSION, 4);
         let d = TempDir::new("versioned");
         save_settings(d.path(), &sample_settings()).unwrap();
         save_library(d.path(), &sample_library()).unwrap();
@@ -901,6 +944,89 @@ mod tests {
         save_playlists(d.path(), &pls).unwrap();
         assert_eq!(load_library(d.path()), lib);
         assert_eq!(load_playlists(d.path()), pls);
+    }
+
+    #[test]
+    fn future_schema_version_is_quarantined_and_falls_back_to_bak() {
+        let d = TempDir::new("future-bak");
+        let mut s = sample_settings();
+        s.obs_host = "old".into();
+        save_settings(d.path(), &s).unwrap();
+        let mut s2 = s.clone();
+        s2.obs_host = "second".into();
+        save_settings(d.path(), &s2).unwrap(); // .bak holds "old"
+        let future = r#"{ "version": 999, "settings": { "obs_host": "from-the-future" } }"#;
+        raw_doc(&d.path().join("settings.json"), future);
+
+        let loaded = load_settings(d.path());
+        assert_eq!(loaded.obs_host, "old", "future main falls back to .bak");
+        let quarantined = d.path().join("settings.json.corrupt");
+        assert_eq!(fs::read_to_string(&quarantined).unwrap(), future);
+        assert!(
+            !d.path().join("settings.json").exists(),
+            "future main was moved aside"
+        );
+    }
+
+    #[test]
+    fn future_schema_version_without_bak_yields_defaults_and_is_quarantined() {
+        let d = TempDir::new("future-defaults");
+        let files = [
+            (
+                "settings.json",
+                r#"{ "version": 5, "settings": { "obs_host": "future" } }"#,
+            ),
+            (
+                "library.json",
+                r#"{ "version": 5, "tracks": [{ "id": 1, "kind": "local", "path": "D:/a.mp3", "title": "a" }] }"#,
+            ),
+            (
+                "playlists.json",
+                r#"{ "version": 5, "playlists": [{ "id": 1, "name": "A", "scene": "Scene A" }] }"#,
+            ),
+        ];
+        for (name, body) in files {
+            raw_doc(&d.path().join(name), body);
+        }
+        assert_eq!(load_settings(d.path()), Settings::default());
+        assert_eq!(load_library(d.path()), Library::default());
+        assert!(load_playlists(d.path()).is_empty());
+        for (name, body) in files {
+            let corrupt = d.path().join(format!("{name}.corrupt"));
+            assert_eq!(fs::read_to_string(corrupt).unwrap(), body, "{name}");
+        }
+    }
+
+    #[test]
+    fn save_quarantines_future_main_instead_of_rotating_it_over_bak() {
+        let d = TempDir::new("future-save");
+        let s = sample_settings();
+        save_settings(d.path(), &s).unwrap();
+        let mut second = s.clone();
+        second.obs_host = "second".into();
+        save_settings(d.path(), &second).unwrap(); // .bak holds `s`
+        let bak_before = fs::read(d.path().join("settings.json.bak")).unwrap();
+
+        let future = r#"{ "version": 999, "settings": { "obs_host": "future" } }"#;
+        raw_doc(&d.path().join("settings.json"), future);
+        let mut saved = s.clone();
+        saved.obs_host = "current".into();
+        save_settings(d.path(), &saved).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(d.path().join("settings.json.corrupt")).unwrap(),
+            future,
+            "future-version main is preserved in .corrupt"
+        );
+        assert_eq!(
+            fs::read(d.path().join("settings.json.bak")).unwrap(),
+            bak_before,
+            "future main must not be rotated over a good .bak"
+        );
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["version"], SCHEMA_VERSION);
+        assert_eq!(load_settings(d.path()).obs_host, "current");
     }
 
     // ------------------------------------------------------------------ BOM tolerance
@@ -1209,6 +1335,48 @@ mod tests {
         assert_eq!(s.shortcuts.shortcuts, "f2");
         assert_eq!(s.volume, 0.8);
         assert_eq!(s.scene_transition_ms, 500);
+    }
+
+    #[test]
+    fn v3_settings_without_item_scale_get_v4_default_mid() {
+        let d = TempDir::new("v3-defaults");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 3,
+                "settings": { "volume": 0.6, "theme": "mocha" }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.volume, 0.6);
+        assert_eq!(s.theme, "mocha");
+        assert_eq!(s.item_scale, crate::api::ItemScale::Mid);
+
+        // A v4 file with the new preset loads it.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 4, "settings": { "item_scale": "large" } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.item_scale, crate::api::ItemScale::Large);
+
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 4, "settings": { "item_scale": "small" } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.item_scale, crate::api::ItemScale::Small);
+
+        // Older v4 files that still carry the removed per-panel scale fields fall back to Mid.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 4,
+                "settings": { "library_item_scale": 1.25, "playlist_item_scale": 0.9 }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.item_scale, crate::api::ItemScale::Mid);
     }
 
     #[test]

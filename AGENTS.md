@@ -33,11 +33,16 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
   (1 ignored = YouTube through the core) + doc tests. Latest verified count (review round
-  3): **384 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed (1 ignored)**;
-  verify again and read the latest count in `plan.md` when it changes. `mvp_flow` needs
-  VB-Audio Virtual Cable.
+  4): **413 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed (1 ignored)** +
+  doc tests 0; verify again and read the latest count in `plan.md` when it changes.
+  `mvp_flow` needs VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
   `cargo test --lib source:: -- --ignored --nocapture`.
+- CI: `.github/workflows/ci.yml` (Windows, push/PR) runs `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test --lib`, `cargo test --doc` and
+  compiles `mvp_flow` only (`cargo test --test mvp_flow --no-run`) — never runs live audio.
+  Local headless UI smoke: `powershell -ExecutionPolicy Bypass -File scripts\ui-smoke.ps1`
+  (fresh temp config per run; demo scenes at 1280×800 and 960×600; checks PNGs and tree keys).
 - **Build script & icon:** `build.rs` uses the build-dependency `winres` (MIT, build-time
   only) to embed `assets/app.ico` + ProductName/FileDescription/ProductVersion on Windows,
   and `src/icon.rs` embeds `assets/icon.png` for the window/taskbar (`rune::set_app_icon`)
@@ -48,6 +53,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   the output, or check with `cmd /c "cargo test > nul 2>&1 & echo %ERRORLEVEL%"`.
 - **Review build for the user:** `cargo build --release` (incremental ~3 min; first build
   ~10 min) then `Copy-Item target\release\obs-music-manager.exe review\obs-music-manager.exe -Force`.
+  Release builds use the Windows GUI subsystem (`#![cfg_attr(not(debug_assertions),
+  windows_subsystem = "windows")]` in `src/main.rs`) so they open no console window; debug
+  builds keep the console for logging.
   `review/` is gitignored and holds the **user's real config** (`review\config\`: settings,
   library, playlists, dock layout). Never delete or overwrite `review\config\`; never launch
   or kill the review exe while they are testing (single instance: a second launch just
@@ -70,13 +78,23 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   resets to the active preset. Changing the default also touches README layout table,
   SPEC §8/§10 and `docs/layouts/compare.html` (previews `docs/layouts/v1..v4.png`).
 - **UI tokens are mandatory** — all spacing, padding, gaps, radii and control heights come
-  from `theme::Space` / `theme::Radius` / `theme::Heights` in `src/ui/theme.rs`; no raw
-  geometry numbers for those outside `theme.rs`/tokens. Pane fullscreen is click-to-select
-  + `~` (no per-pane maximize button); minimum pane width 220 px.
+  from `theme::Space` / `theme::Radius` / `theme::Heights` / `theme::Widths` in
+  `src/ui/theme.rs`; no raw geometry numbers for those outside `theme.rs`/tokens. Pane
+  fullscreen is click-to-select + `~` (no per-pane maximize button); minimum pane width 220 px.
+  Item scale is one universal preset `settings.item_scale: ItemScale` — **Small / Mid /
+  Large** (default Mid; factors 0.85 / 1.0 / 1.25) — shared by Library and Scene Playlist;
+  Settings → Appearance uses one `SegmentedControl` (key `settings-item-scale`, label
+  "Item scale"). Rendering uses `theme::ItemMetrics` derived from those tokens
+  (`ItemMetrics::new(scale)`); shared item rows/cards live in `src/ui/track_widgets.rs`
+  (`track_surface`, `kind_tag`, `cover_block`, `meta_row`, `ItemCtx`).
 - UI is verified **headlessly** (debug builds include Rune's CLI):
   `target\debug\obs-music-manager.exe --snap target\ui-main.png --size 1280x800`,
-  `--tree out.json`, `--list-scenes`. Never claim UI works without a snapshot; never leave
-  a GUI window/test instance running.
+  `--tree out.json`, `--list-scenes`, `--scene demo*` (demo scenes freeze on
+  `Snapshot::demo()`; snapshots render at 2560×1600 for `--size 1280x800` on this 200% DPI
+  PC). Never claim UI works without a snapshot; never leave a GUI window/test instance
+  running. Docs screenshots (`docs/screenshots/*.png`) and layouts (`docs/layouts/v1..v4.png`)
+  are real headless renders; regenerate when UI changes (`item-scaling.png` = `demo-scaled`;
+  `settings-appearance.png` = `demo-custom-theme`; v2 must equal `main.png`).
 - Config dir: `<exe dir>/config`, overridable with `OMM_CONFIG_DIR` (tests use temp dirs).
   Derived runtime data inside it: `config/tools/yt-dlp.exe` (auto-installed, never bundled
   or committed) and `config/covers/` (regenerated cover cache, safe to delete). User-created
@@ -92,16 +110,35 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 
 - **`src/api.rs` is the only UI ↔ core boundary.** UI sends `Command` via `CoreHandle::send`
   and reads `CoreHandle::snapshot()` (`Arc<Snapshot>`, a new `Arc` per publish; `Snapshot::demo()`
-  is the UI fixture). UI code must not touch audio/OBS/files directly — the only exception is
-  `audio::list_output_devices()` for the device picker (native file/folder dialogs go
+  is the UI fixture). UI code must not touch audio/OBS/files directly — the only device call
+  is a short-lived UI worker task (`omm-list-output-devices`) around
+  `audio::list_output_devices()` for the Settings device picker (native file/folder dialogs go
   through Rune's `native-file-dialog` `tx.open_files`/`tx.open_folders` and send the chosen
-  paths to core; theme palettes are resolved in memory). Core must never depend on `ui`.
+  paths to core; theme palettes are resolved in memory from `api::BUILTIN_PALETTES` /
+  `builtin_palette`). Core must never depend on `ui`.
 - **Threads:** Rune UI thread; core engine thread (owns all state; crossbeam `select!` over
   commands, internal events and a 250 ms tick; debounced atomic saves); `obsmm-mixer` +
   `obsmm-render` (WASAPI); one decoder thread per playing track; obs worker thread
-  (obs-websocket v5, hand-rolled over blocking `tungstenite`); short-lived worker threads for
-  yt-dlp resolves, cover loads and the yt-dlp installer. The UI thread never blocks on
-  disk/network/device work.
+  (obs-websocket v5, hand-rolled over blocking `tungstenite`); short-lived engine worker
+  threads: `omm-import` (recursive local scan + `lofty` durations → `LocalScanReady`),
+  `omm-durations` (startup backfill of missing local durations → `LocalDurations`),
+  `omm-devices` (output-device friendly name → `OutputDeviceResolved`), `omm-yt-resolve`
+  (YouTube → `YoutubeResolved`), `omm-cover` (cover loads → `CoverLoaded`),
+  `omm-ytdlp-install` (installer → `YtdlpInstalled`), plus audio/source event forwarders.
+  The UI thread never blocks on disk/network/device work.
+- **Engine notices & async import** (`src/core/engine.rs`, `core::library`):
+  `Command::ImportLocalFiles` never walks directories on the engine thread; it spawns
+  `omm-import` calling `library::scan_local_audio` and applies `LocalScanReady` via
+  `apply_local_scan`. Startup spawns `omm-durations` for local tracks with missing
+  `duration_ms` (`local_audio_duration_ms` via `lofty`). Engine publishes generic
+  `Snapshot.notice` (`Notice { seq, level: NoticeLevel::{Success, Info, Warning, Error},
+  message }`, monotonic seq) for theme actions, import completion/failure/empty results and
+  YouTube resolve failures; the UI polls it and shows each new `seq` once as the matching
+  toast kind. Changing `settings.output_device` sends `AudioCommand::SetDevice` and resolves
+  its name on `omm-devices`; a later reply is ignored if the selection changed again.
+- **Test layout:** engine unit tests live in `src/core/engine/tests.rs`; mixer tests in
+  `src/audio/mixer/tests.rs`. Covers/source test fixtures use portable `std::env::temp_dir()`
+  roots (no machine-specific paths).
 - **Audio contract** (`src/audio/mod.rs` doc comment is authoritative): one audible voice,
   48 kHz stereo f32, decoder → bounded channel (`StreamMsg::Chunk`/`End`) → mixer → 0.15 s
   ring → WASAPI shared render on the chosen render endpoint (default = cable "CABLE Input").
@@ -140,46 +177,59 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   replacements are immediate. 0 ms or switch off = instant; fades are sequential only.
   OBS disconnect must not cut music; only a real scene change (re)activates.
 - **Stream-only, always.** No whole-track decode, no preload cache. Local files decode
-  sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. YouTube:
+  sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. Local track
+  durations come from `lofty` metadata on import and are backfilled at startup for older
+  tracks, so `Track.duration_ms` is real and seeking works locally. YouTube:
   yt-dlp `-g` direct audio URL streamed with Range via a custom Symphonia `MediaSource`
   (ureq 3). **Symphonia has no Opus decoder** — always request AAC/MP4
   (`bestaudio[ext=m4a]/…`), never webm/opus. yt-dlp is external (not bundled); Settings →
   YouTube auto-installs the official Windows release to `config/tools/yt-dlp.exe` and sets
   `settings.ytdlp_path`.
 - **Storage** (`src/storage/`): `settings.json`, `library.json`, `playlists.json` in config
-  dir, `{ "version": 3, ... }`, atomic tmp → rotate valid main to `.bak` → rename; corrupt
-  main moved to `.corrupt` then `.bak` tried; normalize on load. One playlist per scene:
+  dir, `{ "version": 4, ... }` (`SCHEMA_VERSION = 4`), atomic tmp → rotate valid main to
+  `.bak` → rename; corrupt main moved to `.corrupt` then `.bak` tried; a file with
+  `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never
+  overwritten or rotated over a good `.bak`); normalize on load. One playlist per scene:
   `scene` is required; normalize drops unbound playlists and duplicate scenes/ids (first
   wins), sets each playlist's `name` to its trimmed scene, and keeps bound playlists even
   if the scene is missing. Settings include `library_view`/`playlist_view`
-  (`ItemView::List` default), `scene_transition` (`SceneTransition::Crossfade` default),
-  `scene_transition_ms` (0..=2000, default 500, shared by all crossfades),
-  `pause_crossfade` (true), `track_crossfade` (true) and `shortcuts: ShortcutSettings`
-  (defaults: play_pause `space`, global_play_pause `ctrl+alt+p`,
-  global_play_pause_enabled true, prev `ctrl+left`, next `ctrl+right`, stop
+  (`ItemView::List` default), `item_scale` (`ItemScale::Mid` default; Small/Mid/Large
+  serialized `small`/`mid`/`large`, factors 0.85/1.0/1.25, one shared preset for both
+  panels), `scene_transition`
+  (`SceneTransition::Crossfade` default), `scene_transition_ms` (0..=2000, default 500,
+  shared by all crossfades), `pause_crossfade` (true), `track_crossfade` (true) and
+  `shortcuts: ShortcutSettings` (defaults: play_pause `space`, global_play_pause
+  `ctrl+alt+p`, global_play_pause_enabled true, prev `ctrl+left`, next `ctrl+right`, stop
   `ctrl+period`, fullscreen `backquote`, settings `ctrl+comma`, help `f1`, shortcuts `f2`,
-  quit `ctrl+q`;
-  normalize trims/lowercases bindings). Schema change = bump `SCHEMA_VERSION` + load old
-  files (v1/v2 load with defaults for v3 fields and playlist name = scene).
+  quit `ctrl+q`; normalize trims/lowercases bindings; conflicts via shared
+  `ShortcutSettings::enabled_conflict`, used by recording and enabling Global Play/Pause).
+  Schema change = bump `SCHEMA_VERSION` + load old files (v1/v2/v3 load with defaults for
+  new fields and playlist name = scene; v4 added `item_scale = mid`).
   **Custom themes** (`config/themes/{id}.json`): core-owned file I/O
   (`storage::{load_custom_themes, import_custom_theme, delete_custom_theme,
   create_custom_theme_template}`); same template as built-ins (`name` optional + `light` +
-  16 `#RRGGBB` tokens); id = file stem lowercased `[a-z0-9_-]+`; built-in ids reserved;
-  256 KB guard; invalid/corrupt files skipped with warnings; atomic writes; template
-  creates `custom-theme.json` from Graphite if absent; commands `ImportCustomTheme`,
-  `ReloadCustomThemes`, `CreateCustomThemeTemplate`, `DeleteCustomTheme`; results in
-  `Snapshot.custom_themes` and `Snapshot.theme_notice` (seq/ok/message shown once as a
-  toast); unknown/deleted selected theme resets to Graphite.
+  16 `#RRGGBB` tokens; built-in hex lives single-source in `api::BUILTIN_PALETTES`,
+  `muted`/`faint` meet WCAG AA >= 4.5:1 with a unit test); id = file stem lowercased
+  `[a-z0-9_-]+`; built-in ids reserved; 256 KB guard; invalid/corrupt files skipped with
+  warnings; atomic writes; template creates `custom-theme.json` from Graphite if absent;
+  commands `ImportCustomTheme`, `ReloadCustomThemes`, `CreateCustomThemeTemplate`,
+  `DeleteCustomTheme`; results in `Snapshot.custom_themes` plus generic `Snapshot.notice`
+  toasts; unknown/deleted selected theme resets to Graphite.
 - **Covers** (`src/covers/`): blocking `load_cover(track, cache_dir, size)` on worker
   threads only (local embedded art via `lofty` or folder/stem files; YouTube thumbnail
   `i.ytimg.com/vi/<id>/mqdefault.jpg`), 96×96 RGBA, disk cache `config/covers/` named
   `{hash16}-{size}.rgba` with a source-only hash prefix shared by all sizes (read from
   cache before extracting/fetching; persists across restarts; corrupt regenerates), bounded
-  in-memory caches (~64 entries in core and UI). Core loads lazily on
-  `Command::RequestCover(track_id)` and publishes `Snapshot.covers`; the UI never touches
-  image files. `RemoveTrack` calls `covers::remove_cached_cover` (deletes all sizes of
-  that source) only when no remaining library track shares the prefix. Crates: `lofty`
-  (MIT OR Apache-2.0), `image` (MIT OR Apache-2.0).
+  in-memory caches (64 entries in core, oldest-first; 64-entry viewport-driven LRU in UI).
+  Core loads lazily on `Command::RequestCover(track_id)` and publishes `Snapshot.covers`;
+  if the core cache already holds the cover it re-emits `CoverLoaded` so an evicted UI copy
+  returns. The UI never touches image files; rows/cards report viewport visibility via
+  `.on_visible` into `AppState.cover_visible`, and the UI requests visible playlist ids
+  first then visible library ids (`wanted_cover_ids`), evicting off-screen LRU entries and
+  re-requesting on scroll/filter (`sync_covers`/`request_missing_covers`, unit-tested).
+  `RemoveTrack` calls `covers::remove_cached_cover` (deletes all sizes of that source) only
+  when no remaining library track shares the prefix. Crates: `lofty` (MIT OR Apache-2.0),
+  `image` (MIT OR Apache-2.0).
 - **App icon & Windows resource** (`src/icon.rs`, `assets/`, `build.rs`): `assets/icon.png`
   (512×512 RGBA master) is embedded with `include_bytes!`; `icon::decode_png` /
   `icon::resize_rgba` feed `icon::tray_pixels()` (32 px colored tray icon) and
@@ -206,42 +256,67 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   custom titlebar with a full-width 1 px bottom divider (`Heights::DIVIDER`), File (Settings,
   Help, Keyboard shortcuts, Exit) and Docks (Reset docks, Fullscreen selected pane, Guide)
   menus, transport bar, status bar, Settings tabs (OBS, Audio, Playback, YouTube,
-  Appearance, About), Help guide, Keyboard shortcuts screen.
+  Appearance, About), Help guide, Keyboard shortcuts screen. Modules: `mod.rs` (state/poll/
+  run/layouts/cover LRU), `demo.rs` (demo scenes/fixtures), `shortcuts.rs` (parsing/
+  validation/capture/global registration), `chrome.rs` (top bar/menus/dialogs/toasts),
+  `track_widgets.rs` (shared item surfaces), and `settings.rs` + `settings/{common,obs,
+  audio,playback,youtube,appearance,about}.rs`.
   - **Spacing tokens are mandatory:** all spacing/padding/gaps/radii/control heights come
-    from `Space` / `Radius` / `Heights` in `src/ui/theme.rs` (`Space` XXS..XXL =
-    2,4,6,8,12,16,24; `Radius` SM..XL = 4,6,8,10; `Heights` TOP_BAR=40, PANEL_HEADER=34,
-    ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78, TRANSPORT_BUTTON=38, STATUS=28,
-    COVER_LIST=28, COVER_GRID=104, MIN_PANE=220, DIVIDER=1). No raw geometry numbers for
-    these outside `theme.rs`/tokens. Transport bar: full-width seek row on top; bottom row
-    has now-playing left (subtitle omits a playlist name identical to the scene), prev /
-    play / stop / next exactly centered (`Heights::TRANSPORT_BUTTON` = 38 px, larger icons),
-    mode + paused + volume right. Selected Shuffle/Ordered segment uses a high-contrast
-    accent fill with inverse text (`SegmentedLook` + per-segment tint; light palette uses
-    `accent_text`). No paused badge (the play/pause icon conveys state). Error chip shows
-    "Playback error" with full tooltip/aria and opens the Log on click.
+    from `Space` / `Radius` / `Heights` / `Widths` in `src/ui/theme.rs` (`Space` XXS..XXL =
+    2,4,6,8,12,16,24; `Radius` SM..XL = 4,6,8,10, XXL=14, PILL=999; `Heights` TOP_BAR=40,
+    PANEL_HEADER=34, ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78,
+    TRANSPORT_BUTTON=38, STATUS=28, COVER_LIST=28, COVER_GRID=104, COVER_CARD_W=124,
+    MIN_PANE=220, DIVIDER=1; `Widths` for settings/fields/sliders/time/index/toast max).
+    No raw geometry numbers for these outside `theme.rs`/tokens. `ItemMetrics::new(scale)`
+    scales rows/cards/covers/titles/tags/metadata/padding from these tokens for the shared
+    `item_scale` preset (Small 0.85 / Mid 1.0 / Large 1.25) in both panels. Transport bar: full-width seek
+    row on top; bottom row has now-playing left (subtitle labelled `Scene: X` or
+    `No active scene playlist`, playlist name only if it ever differs), prev / play / stop /
+    next exactly centered (`Heights::TRANSPORT_BUTTON` = 38 px, larger icons), mode +
+    volume right. Selected Shuffle/Ordered segment uses a high-contrast accent fill with
+    inverse text (`SegmentedLook` + per-segment tint; light palette uses `accent_text`).
+    Play/Pause is the only pause control (no separate paused toggle, no paused badge);
+    Play is disabled when the active playlist is empty. Error chip shows "Playback error"
+    with full tooltip/aria and opens the Log on click or Enter/Space.
   - Panes: click a pane to select it (subtle accent outline); `~` (default = unshifted
     backquote, displayed `~`, configurable) or Docks → Fullscreen selected pane toggles
     maximize/restore of the selected pane; the per-pane maximize button is gone; minimum
     pane width 220 px (`Heights::MIN_PANE`).
   - Panels: Library and Scene Playlist have **List** (rows + small cover) and **Box**
-    (cover-card grid) via `settings.library_view` / `playlist_view` (toggled in Settings →
+    (cover-card grid) via `settings.library_view` / `playlist_view` (Settings →
     Appearance); lazy covers through `Command::RequestCover` + `Snapshot.covers`
-    (placeholder when missing). Library has Import files + Import folder (Rune
-    `open_files`/`open_folders`) and the window root accepts dropped files/folders
-    (`on_drop_files`); core scans folders recursively (path-only references, supported
-    extensions no Opus). Playlist rows/cards drag-reorder (↑/↓ buttons remain); drag a
-    library track/card or selection onto Scene Playlist to add it; click selects/highlights
-    a playlist item, blank click or Esc clears. The Scene Playlist panel edits on-enter and
-    items only — the name is read-only and equals the scene (no rename/pencil/inline edit,
-    no duplicate binding row); Shuffle/Ordered and paused toggles live in the transport bar;
-    no create/delete/assign/unbind controls anywhere. Scenes panel shows each scene's track
-    count only (`♪ Empty` / `♪ N tracks`), no duplicate OBS connection indicator (status
-    bar only; offline empty-state remains). Blank click in Library or Esc clears Library
-    selection.
+    (placeholder when missing; UI viewport LRU via `on_visible`/`cover_visible`). Box cards
+    center covers, reserve a fixed two-line title area (`ItemMetrics::title_height`, max 2
+    lines), equal heights, consistently aligned remove X. Both panels share
+    `track_widgets::{track_surface, kind_tag, cover_block, meta_row}`: playing = selected
+    fill + soft accent border; selected = accent border (selection wins); no tiny indicator
+    columns/glyphs (Library List now highlights the playing row). Library has Import files +
+    Import folder (Rune `open_files`/`open_folders`) and the window root accepts dropped
+    files/folders (`on_drop_files`); core scans folders on `omm-import` (path-only
+    references, supported extensions no Opus). Playlist rows/cards drag-reorder (↑/↓
+    buttons remain); drag a library track/card or selection onto Scene Playlist to add it;
+    click selects/highlights a playlist item, blank click or Esc clears; selection clears
+    on scene change; deleting the Show group resets to All with a fallback empty state.
+    The Scene Playlist panel edits on-enter and items only — the name is read-only and
+    equals the scene (no rename/pencil/inline edit, no duplicate binding row);
+    Shuffle/Ordered and Play/Pause live in the transport bar; no create/delete/assign/unbind
+    controls anywhere. Scenes panel shows each scene's track count only (`♪ Empty` /
+    `♪ N tracks`), no duplicate OBS connection indicator (status bar only; realistic
+    offline empty-state remains). Blank click in Library or Esc clears Library selection.
+  - **Keyboard activation** (`widgets::key_activate`/`is_activate_key`): Enter/Space
+    activates Settings tabs, theme cards, Playback on-enter radio rows, Library/Playlist
+    rows and cards, scene cards, group toggles, error chip, toast close and caption
+    buttons; Settings tabs and Playback radio rows also move with arrow keys (focus moves
+    with `tx.focus`). Built-in palette `muted`/`faint` pass WCAG AA contrast (unit-tested).
+  - **Engine notices**: `poll` reads `Snapshot.notice`; each new `seq` shows once via the
+    matching toast kind (Success/Info/Warning/Error). Log is consistently called "Log";
+    status ticker is prefixed `Last log:`; Refresh scenes is disabled while OBS is offline.
   - Shortcuts: all non-media bindings configurable in File → Keyboard shortcuts
-    (`ShortcutSettings`; Change/record per action, Esc cancels recording, validation rejects
-    reserved Escape, conflicts, invalid and unmodified-global bindings; Global Enabled
-    switch; Reset to defaults; error banner; Play/Pause button; fixed media keys reference).
+    (`ShortcutSettings`; Change/record per action, Esc cancels recording, validation via
+    shared `ShortcutSettings::enabled_conflict` rejects reserved Escape, conflicts, invalid
+    and unmodified-global bindings; Global Enabled switch also rejects an empty/conflicting
+    binding with the inline error; Reset to defaults; error banner; Play/Pause button; fixed
+    media keys reference).
     Defaults: Space play/pause, Ctrl+Alt+P global play/pause, Ctrl+Left/Right prev/next,
     Ctrl+. stop, `~` backquote pane fullscreen, Ctrl+, Settings, F1 Help, F2 Keyboard
     shortcuts, Ctrl+Q quit.
@@ -252,17 +327,22 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   - Toasts (`ToastKind`): top-right below titlebar, responsive up to 560 px, wrap long text,
     click/close dismiss; Success 3.2 s, Info 4.5 s, Warning 8 s, Error 9.5 s with distinct
     colors/icons; errors show full text. Demo scenes include `demo-toast-error` /
-    `demo-toast-warning`.
-  - Themes: five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`; hex
-    source colors in `C:\My files\Open code projects\active\SoundDeck\review\config\themes\*.json`)
-    plus custom themes from `Snapshot.custom_themes` resolved in memory by
-    `theme::resolve_palette` (UI does no theme disk I/O). Settings → Appearance lists
-    built-in + custom cards (single display title, no lowercase id subtitle; custom cards
-    have a delete button), Import theme… (JSON dialog), New theme template, Reload. Call
-    them built-in palettes/themes in user-facing text — no "inspired by SoundDeck" wording;
-    legacy MIT source-attribution comments stay in code.
+    `demo-toast-warning`; `demo-scaled` (Large), `demo-box-scaled` (Large),
+    `demo-scaled-small` (Small), `demo-custom-theme`, `demo-offline` (realistic offline
+    shape), `demo-box-latte`.
+  - Themes: five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`;
+    hex single-source in `api::BUILTIN_PALETTES`, `muted`/`faint` WCAG AA) plus custom
+    themes from `Snapshot.custom_themes` resolved in memory by `theme::resolve_palette`
+    (UI does no theme disk I/O). Settings → Appearance lists built-in + custom cards
+    (single display title, no lowercase id subtitle; custom cards have a delete button),
+    Import theme… (JSON dialog), New theme template, Reload. Call them built-in
+    palettes/themes in user-facing text — no "inspired by SoundDeck" wording; legacy MIT
+    source-attribution comments stay in code.
   - About: credits grouped into cards (UI, Audio, Networking/data, External tools) with
-    license pills; `THIRD_PARTY_NOTICES.md` stays in sync.
+    license pills; license sentence is truthful: "License identifiers and dependency
+    notices are listed in THIRD_PARTY_NOTICES.md; full license texts live in each package's
+    repository." `THIRD_PARTY_NOTICES.md` stays in sync with `Cargo.lock` (222 third-party
+    packages as of round 4: 161 crates.io + 61 Rune git).
   `ui::run` keeps the window on Rune's **CPU painter** (`app.cpu_first(CpuFirst::Only)`)
   unless `RUNE_CPU_FIRST` is set — that is the ~18 MB private working set vs ~54 MB on GPU;
   don't remove it. Tray (Show/Hide, Play/Pause, Exit) + `keep_running` + close-to-tray when
@@ -282,18 +362,27 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   later behind the audio sink; one playlist per scene auto-created, named after the scene
   and never renamed (no unbound state, empty = silence); on-enter default `fresh` with all
   3 options; paused stays paused; scene-switch crossfade default 500 ms (Cut option) with
-  pause/track crossfade switches default on sharing that duration; mode and paused controls
-  live in the transport bar only; List default with Box cover view and lazy covers;
-  multi-select + library groups; import files/folders/drag-drop as path-only references;
-  YouTube videos + playlists expanded on add; configurable shortcuts (unshifted backquote
-  `~` pane fullscreen; F2 Keyboard shortcuts screen; fixed media keys); built-in + custom
-  themes from `config/themes/`;
-  yt-dlp auto-installs to `config/tools/yt-dlp.exe` and is never bundled.
+  pause/track crossfade switches default on sharing that duration; mode and Play/Pause
+  (no separate paused toggle) live in the transport bar only; List default with Box cover
+  view and lazy covers (viewport LRU), fixed-height two-line Box cards and shared
+  playing/selected highlight; one universal item-scale preset (Small 0.85 / Mid 1.0 /
+  Large 1.25, default Mid, schema v4) via ItemMetrics;
+  multi-select + library groups; import files/folders/drag-drop as path-only references
+  scanned on `omm-import` with local durations from `lofty` (backfilled on startup);
+  YouTube videos + playlists expanded on add; generic engine notices/toasts; configurable
+  shortcuts (unshifted backquote `~` pane fullscreen; F2 Keyboard shortcuts screen; fixed
+  media keys; shared `enabled_conflict` validation incl. Global Enabled); built-in +
+  custom themes from `config/themes/` (single-source palette in api, WCAG AA
+  muted/faint); yt-dlp auto-installs to `config/tools/yt-dlp.exe` and is never bundled;
+  schema v4 with future-version quarantine; release exe GUI subsystem (no console).
 - One decision, one place: `playback` rules in `core/player.rs`, playlist auto-creation
-  and normalization in `core/playlists.rs`, storage rules in `storage/`, types in `api.rs`,
-  audio semantics in `audio/mod.rs`, UI spacing/radii/control heights in `ui/theme.rs`.
+  and normalization in `core/playlists.rs`, storage rules in `storage/`, types and the
+  built-in palette table in `api.rs`, shortcut conflict validation in
+  `api::ShortcutSettings::enabled_conflict`, audio semantics in `audio/mod.rs`, UI spacing/
+  radii/control heights/scaled item metrics in `ui/theme.rs`, shared track surfaces in
+  `ui/track_widgets.rs`, keyboard activation in `ui/widgets.rs`.
   All new UI spacing/padding/radii/control heights MUST use the `theme::Space` /
-  `theme::Radius` / `theme::Heights` tokens — never raw numbers.
+  `theme::Radius` / `theme::Heights` / `theme::Widths` tokens — never raw numbers.
 - **Public repo — never commit secrets.** OBS/Streamer.bot passwords and API tokens live only
   in runtime `config/settings.json` (gitignored). No real credentials in docs, tests, fixtures
   or logs. Before pushing: `git status` clean of `config/`, `.env`, logs; grep the staged diff
@@ -302,14 +391,19 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `config/covers/` or credentials; custom themes live under the gitignored `config/`.
 - Licensing (F-23): when adding a dependency or external tool, list it with its license in
   `THIRD_PARTY_NOTICES.md` and the in-app About credits (Rune, rune-kit, Symphonia,
-  windows, tungstenite, ureq, serde, crossbeam-channel, sha1/sha2/base64, `image` and
-  `lofty` both MIT OR Apache-2.0; external: yt-dlp (Unlicense/public domain), VB-Audio
-  Virtual Cable, OBS Studio; build-time only: `winres` (MIT), `toml` (MIT/Apache-2.0)).
+  windows, tungstenite, ureq, serde, crossbeam-channel, sha2/base64 (`sha1` 0.11 remains
+  transitive via tungstenite), `image` and `lofty` both MIT OR Apache-2.0; external:
+  yt-dlp (Unlicense/public domain), VB-Audio Virtual Cable, OBS Studio; build-time only:
+  `winres` (MIT), `toml` (MIT/Apache-2.0)).
   `THIRD_PARTY_NOTICES.md` is generated from `cargo metadata --format-version 1 --locked`
-  (`Cargo.lock`; date + package count in the header) — regenerate it when dependencies
-  change. Its license table covers every lock package; build-time-only tools (`winres`,
-  `toml`) are also called out in their own section. About groups components into UI,
-  Audio, Networking/data and External tools cards with license pills.
+  (`Cargo.lock`; date + package count in the header — latest: 222 third-party = 161
+  crates.io + 61 Rune git) — regenerate it when dependencies change. Its license table
+  covers every lock package; build-time-only tools (`winres`, `toml`) are also called out
+  in their own section. About groups components into UI, Audio, Networking/data and
+  External tools cards with license pills, and its copy states notices/identifiers are
+  listed in the notices file while full license texts live in each package's repository
+  (the file is a summary table, not bundled texts).
 - Docs split: `SPEC.md` = tracked behaviour contract; `docs/BACKLOG.md` = tracked post-MVP
-  backlog (F-01..F-24) + Streamer.bot spec + F-24 volume spec + playbook; `context.md` +
-  `plan.md` = local, gitignored handoff/work list (never commit them).
+  backlog (F-01..F-25) + Streamer.bot spec + F-24 volume spec + playbook; `context.md` +
+  `plan.md` = local, gitignored handoff/work list (never commit them). CI:
+  `.github/workflows/ci.yml`; UI smoke: `scripts/ui-smoke.ps1`.

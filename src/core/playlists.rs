@@ -55,12 +55,6 @@ pub fn ensure_scene_playlist(
     Some((id, true))
 }
 
-/// Retired: playlist names always equal their scene, so a rename is ignored.
-/// Kept as a compatibility no-op that always returns `false`.
-pub fn rename_playlist(_playlists: &mut [Playlist], _id: PlaylistId, _name: &str) -> bool {
-    false
-}
-
 /// Add track ids to a playlist, preserving order. Unknown track ids (not in the
 /// library) are ignored, and ids already present are skipped, so a playlist never
 /// contains duplicates. Returns how many items were appended.
@@ -276,7 +270,7 @@ mod tests {
         |_| true
     }
 
-    // ------------------------------------------------------------ ensure / rename
+    // ------------------------------------------------------------ ensure
 
     #[test]
     fn ensure_scene_playlist_defaults_and_ids() {
@@ -331,19 +325,6 @@ mod tests {
             "Scene 3",
             "custom wanted name is ignored; name = scene"
         );
-    }
-
-    #[test]
-    fn rename_playlist_is_a_retired_noop() {
-        let mut pls = vec![
-            pl(1, "Scene A", Some("Scene A"), &[]),
-            pl(2, "B", None, &[]),
-        ];
-        assert!(!rename_playlist(&mut pls, 1, "  Chill "));
-        assert!(!rename_playlist(&mut pls, 1, ""));
-        assert!(!rename_playlist(&mut pls, 42, "X"));
-        assert_eq!(pls[0].name, "Scene A", "name stays tied to the scene");
-        assert_eq!(pls[1].name, "B", "other playlist untouched");
     }
 
     // ------------------------------------------------------------ items
