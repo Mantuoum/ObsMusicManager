@@ -33,7 +33,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
   (1 ignored = YouTube through the core) + doc tests. Latest verified count (review round
-  4): **413 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed (1 ignored)** +
+  4): **425 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed (1 ignored)** +
   doc tests 0; verify again and read the latest count in `plan.md` when it changes.
   `mvp_flow` needs VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
@@ -120,8 +120,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   commands, internal events and a 250 ms tick; debounced atomic saves); `obsmm-mixer` +
   `obsmm-render` (WASAPI); one decoder thread per playing track; obs worker thread
   (obs-websocket v5, hand-rolled over blocking `tungstenite`); short-lived engine worker
-  threads: `omm-import` (recursive local scan + `lofty` durations → `LocalScanReady`),
-  `omm-durations` (startup backfill of missing local durations → `LocalDurations`),
+  threads: `omm-import` (recursive local scan + `local_audio_duration_ms`
+  durations → `LocalScanReady`), `omm-durations` (startup backfill of missing local
+  durations → `LocalDurations`),
   `omm-devices` (output-device friendly name → `OutputDeviceResolved`), `omm-yt-resolve`
   (YouTube → `YoutubeResolved`), `omm-cover` (cover loads → `CoverLoaded`),
   `omm-ytdlp-install` (installer → `YtdlpInstalled`), plus audio/source event forwarders.
@@ -130,11 +131,16 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `Command::ImportLocalFiles` never walks directories on the engine thread; it spawns
   `omm-import` calling `library::scan_local_audio` and applies `LocalScanReady` via
   `apply_local_scan`. Startup spawns `omm-durations` for local tracks with missing
-  `duration_ms` (`local_audio_duration_ms` via `lofty`). Engine publishes generic
+  `duration_ms` (`local_audio_duration_ms`: `lofty` tags first, then Symphonia
+  `source::probe_file_duration_ms` container fallback for formats such as Matroska `.mkv`;
+  metadata/headers only, no audio decoded). Engine publishes generic
   `Snapshot.notice` (`Notice { seq, level: NoticeLevel::{Success, Info, Warning, Error},
-  message }`, monotonic seq) for theme actions, import completion/failure/empty results and
-  YouTube resolve failures; the UI polls it and shows each new `seq` once as the matching
-  toast kind. Changing `settings.output_device` sends `AudioCommand::SetDevice` and resolves
+  message }`, monotonic seq) for theme actions, import outcomes and YouTube resolve
+  failures; import outcomes are pluralized: Success with added count/skipped summary,
+  Info `Already in library: N duplicates` when only duplicates were skipped, Error for
+  unsupported/missing when nothing was added, Info when nothing supported was found. The UI
+  polls it and shows each new `seq` once as the matching toast kind. Changing
+  `settings.output_device` sends `AudioCommand::SetDevice` and resolves
   its name on `omm-devices`; a later reply is ignored if the selection changed again.
 - **Test layout:** engine unit tests live in `src/core/engine/tests.rs`; mixer tests in
   `src/audio/mixer/tests.rs`. Covers/source test fixtures use portable `std::env::temp_dir()`
@@ -178,8 +184,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   OBS disconnect must not cut music; only a real scene change (re)activates.
 - **Stream-only, always.** No whole-track decode, no preload cache. Local files decode
   sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. Local track
-  durations come from `lofty` metadata on import and are backfilled at startup for older
-  tracks, so `Track.duration_ms` is real and seeking works locally. YouTube:
+  durations are probed by `local_audio_duration_ms` (`lofty` tags, then Symphonia
+  `probe_file_duration_ms` for containers like `.mkv`; no whole-file decode) on import and
+  backfilled at startup for older tracks, so `Track.duration_ms` is real and seeking works
+  for all supported formats. YouTube:
   yt-dlp `-g` direct audio URL streamed with Range via a custom Symphonia `MediaSource`
   (ureq 3). **Symphonia has no Opus decoder** — always request AAC/MP4
   (`bestaudio[ext=m4a]/…`), never webm/opus. yt-dlp is external (not bundled); Settings →
@@ -201,8 +209,11 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `shortcuts: ShortcutSettings` (defaults: play_pause `space`, global_play_pause
   `ctrl+alt+p`, global_play_pause_enabled true, prev `ctrl+left`, next `ctrl+right`, stop
   `ctrl+period`, fullscreen `backquote`, settings `ctrl+comma`, help `f1`, shortcuts `f2`,
-  quit `ctrl+q`; normalize trims/lowercases bindings; conflicts via shared
-  `ShortcutSettings::enabled_conflict`, used by recording and enabling Global Play/Pause).
+  quit `ctrl+q`; `api::canonical_shortcut_binding` is the single modifier/key alias +
+  canonical-order parser; `ShortcutSettings::normalize` stores valid bindings canonically
+  and invalid text trimmed lowercase; `enabled_conflict` canonicalizes both sides so
+  aliases like `control+alt+p` / `alt+ctrl+p` compare equal; used by recording and enabling
+  Global Play/Pause).
   Schema change = bump `SCHEMA_VERSION` + load old files (v1/v2/v3 load with defaults for
   new fields and playlist name = scene; v4 added `item_scale = mid`).
   **Custom themes** (`config/themes/{id}.json`): core-owned file I/O
@@ -223,10 +234,14 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   in-memory caches (64 entries in core, oldest-first; 64-entry viewport-driven LRU in UI).
   Core loads lazily on `Command::RequestCover(track_id)` and publishes `Snapshot.covers`;
   if the core cache already holds the cover it re-emits `CoverLoaded` so an evicted UI copy
-  returns. The UI never touches image files; rows/cards report viewport visibility via
-  `.on_visible` into `AppState.cover_visible`, and the UI requests visible playlist ids
-  first then visible library ids (`wanted_cover_ids`), evicting off-screen LRU entries and
-  re-requesting on scroll/filter (`sync_covers`/`request_missing_covers`, unit-tested).
+  returns. The UI never touches image files; rows/cards report viewport visibility through
+  `.on_visible` and clear it with `.on_unmount` into per-panel
+  `AppState.cover_visible` (`CoverVisibility { library, playlist }`; a shared track stays
+  wanted until both panels release it; stale ids are pruned on library/playlist changes).
+  Wanted covers are visible selected-playlist items (intersected with the current
+  playlist's items) first, then visible library ids in display order
+  (`wanted_cover_ids`, capped at 64); the UI evicts off-screen LRU entries and re-requests
+  on scroll/filter (`sync_covers`/`request_missing_covers`, unit-tested).
   `RemoveTrack` calls `covers::remove_cached_cover` (deletes all sizes of that source) only
   when no remaining library track shares the prefix. Crates: `lofty` (MIT OR Apache-2.0),
   `image` (MIT OR Apache-2.0).
@@ -266,7 +281,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     2,4,6,8,12,16,24; `Radius` SM..XL = 4,6,8,10, XXL=14, PILL=999; `Heights` TOP_BAR=40,
     PANEL_HEADER=34, ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78,
     TRANSPORT_BUTTON=38, STATUS=28, COVER_LIST=28, COVER_GRID=104, COVER_CARD_W=124,
-    MIN_PANE=220, DIVIDER=1; `Widths` for settings/fields/sliders/time/index/toast max).
+    MIN_PANE=220, DIVIDER=1, DIALOG_LOG_H=480; `Widths` for settings/fields/sliders/time/
+    index/toast max plus THEME_CARD=168, CAPTION_BUTTON=40, DIALOG_SM=440,
+    DIALOG_LOG_W=760, PLAYLIST_ON_ENTER=210).
     No raw geometry numbers for these outside `theme.rs`/tokens. `ItemMetrics::new(scale)`
     scales rows/cards/covers/titles/tags/metadata/padding from these tokens for the shared
     `item_scale` preset (Small 0.85 / Mid 1.0 / Large 1.25) in both panels. Transport bar: full-width seek
@@ -285,7 +302,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   - Panels: Library and Scene Playlist have **List** (rows + small cover) and **Box**
     (cover-card grid) via `settings.library_view` / `playlist_view` (Settings →
     Appearance); lazy covers through `Command::RequestCover` + `Snapshot.covers`
-    (placeholder when missing; UI viewport LRU via `on_visible`/`cover_visible`). Box cards
+    (placeholder when missing; UI viewport LRU via `on_visible`/`on_unmount` into
+    `CoverVisibility { library, playlist }`). Box cards
     center covers, reserve a fixed two-line title area (`ItemMetrics::title_height`, max 2
     lines), equal heights, consistently aligned remove X. Both panels share
     `track_widgets::{track_surface, kind_tag, cover_block, meta_row}`: playing = selected
@@ -312,11 +330,13 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     matching toast kind (Success/Info/Warning/Error). Log is consistently called "Log";
     status ticker is prefixed `Last log:`; Refresh scenes is disabled while OBS is offline.
   - Shortcuts: all non-media bindings configurable in File → Keyboard shortcuts
-    (`ShortcutSettings`; Change/record per action, Esc cancels recording, validation via
-    shared `ShortcutSettings::enabled_conflict` rejects reserved Escape, conflicts, invalid
-    and unmodified-global bindings; Global Enabled switch also rejects an empty/conflicting
-    binding with the inline error; Reset to defaults; error banner; Play/Pause button; fixed
-    media keys reference).
+    (`ShortcutSettings`; Change/record per action, Esc cancels recording; binding parsing/
+    canonicalization and alias/comparison helpers live in `api::canonical_shortcut_binding`
+    and the UI `shortcuts.rs` delegates to them; validation via shared
+    `ShortcutSettings::enabled_conflict` comparing canonical forms rejects reserved Escape,
+    conflicts, invalid and unmodified-global bindings; Global Enabled switch also rejects
+    an empty/conflicting binding with the inline error; Reset to defaults; error banner;
+    Play/Pause button; fixed media keys reference).
     Defaults: Space play/pause, Ctrl+Alt+P global play/pause, Ctrl+Left/Right prev/next,
     Ctrl+. stop, `~` backquote pane fullscreen, Ctrl+, Settings, F1 Help, F2 Keyboard
     shortcuts, Ctrl+Q quit.
@@ -368,16 +388,21 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   playing/selected highlight; one universal item-scale preset (Small 0.85 / Mid 1.0 /
   Large 1.25, default Mid, schema v4) via ItemMetrics;
   multi-select + library groups; import files/folders/drag-drop as path-only references
-  scanned on `omm-import` with local durations from `lofty` (backfilled on startup);
-  YouTube videos + playlists expanded on add; generic engine notices/toasts; configurable
-  shortcuts (unshifted backquote `~` pane fullscreen; F2 Keyboard shortcuts screen; fixed
-  media keys; shared `enabled_conflict` validation incl. Global Enabled); built-in +
-  custom themes from `config/themes/` (single-source palette in api, WCAG AA
-  muted/faint); yt-dlp auto-installs to `config/tools/yt-dlp.exe` and is never bundled;
-  schema v4 with future-version quarantine; release exe GUI subsystem (no console).
+  scanned on `omm-import` with local durations probed by `local_audio_duration_ms` (`lofty`
+  tags + Symphonia container probe fallback, e.g. `.mkv`; backfilled on startup);
+  YouTube videos + playlists expanded on add; generic pluralized engine notices/toasts
+  (duplicate-only imports report Info); configurable shortcuts (unshifted backquote `~`
+  pane fullscreen; F2 Keyboard shortcuts screen; fixed media keys; canonical binding
+  parsing via `api::canonical_shortcut_binding` and shared `enabled_conflict` validation
+  incl. Global Enabled); built-in + custom themes from `config/themes/` (single-source
+  palette in api, WCAG AA muted/faint); yt-dlp auto-installs to
+  `config/tools/yt-dlp.exe` and is never bundled; schema v4 with future-version
+  quarantine; release exe GUI subsystem (no console).
 - One decision, one place: `playback` rules in `core/player.rs`, playlist auto-creation
-  and normalization in `core/playlists.rs`, storage rules in `storage/`, types and the
-  built-in palette table in `api.rs`, shortcut conflict validation in
+  and normalization in `core/playlists.rs`, local duration probing in
+  `core::library::local_audio_duration_ms` (+ `source::probe_file_duration_ms`), storage
+  rules in `storage/`, types and the built-in palette table in `api.rs`, shortcut parsing/
+  canonicalization in `api::canonical_shortcut_binding`, shortcut conflict validation in
   `api::ShortcutSettings::enabled_conflict`, audio semantics in `audio/mod.rs`, UI spacing/
   radii/control heights/scaled item metrics in `ui/theme.rs`, shared track surfaces in
   `ui/track_widgets.rs`, keyboard activation in `ui/widgets.rs`.

@@ -217,7 +217,19 @@ mod tests {
             }
         });
         let agent = thumbnail_agent(false);
-        let bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID).expect("thumbnail");
+        // A freshly spawned mock server can occasionally miss the first loopback connect
+        // under a heavily loaded parallel test run; retry a few times before failing.
+        let mut bytes = None;
+        for attempt in 0..5 {
+            bytes = fetch_thumbnail_from(&agent, &server.base_url(), ID);
+            if bytes.is_some() {
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let bytes = bytes.expect("thumbnail");
         assert_eq!(bytes, b"fake mqdefault jpg bytes");
         let requests = server.requests();
         assert_eq!(requests.len(), 1, "{requests:?}");

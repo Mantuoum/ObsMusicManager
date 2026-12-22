@@ -147,6 +147,51 @@ pub enum ToastKind {
     Error,
 }
 
+/// Track ids whose cover row/card is currently visible in the viewport, tracked separately
+/// for the Library and Scene Playlist panels (`on_visible` / `on_unmount`). A track shown in
+/// both panels stays wanted until both observers report it gone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverVisibility {
+    pub library: BTreeSet<TrackId>,
+    pub playlist: BTreeSet<TrackId>,
+}
+
+/// Panel whose viewport visibility observer reported a change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CoverPanel {
+    Library,
+    Playlist,
+}
+
+impl CoverVisibility {
+    /// Updates `panel`'s visibility for `id` and returns true when the set changed.
+    fn set(&mut self, panel: CoverPanel, id: TrackId, visible: bool) -> bool {
+        let set = match panel {
+            CoverPanel::Library => &mut self.library,
+            CoverPanel::Playlist => &mut self.playlist,
+        };
+        if visible {
+            set.insert(id)
+        } else {
+            set.remove(&id)
+        }
+    }
+}
+
+/// Records viewport visibility for a Library or Playlist cover row/card (`on_visible` and
+/// `on_unmount`) and schedules a poll when the wanted set may have changed.
+pub(super) fn note_cover_visible(
+    s: &mut AppState,
+    panel: CoverPanel,
+    id: TrackId,
+    visible: bool,
+    tx: &mut Tx,
+) {
+    if s.cover_visible.set(panel, id, visible) {
+        tx.request_poll();
+    }
+}
+
 /// One transient toast: message, severity and clock time when it disappears.
 #[derive(Clone, Debug)]
 pub struct ToastState {
@@ -210,8 +255,9 @@ pub struct AppState {
     pub cover_pixels: HashMap<TrackId, Pixels>,
     /// Tracks whose cover has been requested from the core and not evicted (bounded).
     pub cover_requested: BTreeSet<TrackId>,
-    /// Track ids whose cover row/card is currently visible in the viewport (`on_visible`).
-    pub cover_visible: BTreeSet<TrackId>,
+    /// Track ids whose cover row/card is currently visible in the viewport (`on_visible` /
+    /// `on_unmount`), tracked per panel so a shared track stays wanted while either shows it.
+    pub cover_visible: CoverVisibility,
     /// Least-recently-used order of cover ids (front = oldest, back = newest).
     pub cover_lru: VecDeque<TrackId>,
     /// Headless snapshot fixture (`--scene demo*`): keeps the demo `Snapshot` instead of
@@ -285,7 +331,7 @@ impl AppState {
             selected_pane: PanelId::Playlist,
             cover_pixels: HashMap::new(),
             cover_requested: BTreeSet::new(),
-            cover_visible: BTreeSet::new(),
+            cover_visible: CoverVisibility::default(),
             cover_lru: VecDeque::new(),
             demo_frozen: false,
             tray,
@@ -1150,27 +1196,82 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 /// Maximum number of cover images kept in memory and requested from the core.
 const COVER_LIMIT: usize = 64;
 
-/// Ordered cover ids we want loaded: visible items of the selected scene's playlist first,
-/// then visible library items in display order. Duplicates are dropped and the result is
-/// capped at `limit`. An empty `visible` set yields nothing (the `on_visible` callbacks
-/// trigger a poll once the layout runs).
+/// Ordered cover ids we want loaded: visible items of the selected scene's playlist first
+/// (tracked by the Playlist panel's `cover_visible.playlist`), then visible library items in
+/// display order (tracked by the Library panel's `cover_visible.library`). Duplicates are
+/// dropped and the result is capped at `limit`. An empty visibility state yields nothing (the
+/// `on_visible` callbacks trigger a poll once the layout runs).
 fn wanted_cover_ids(
-    visible: &BTreeSet<TrackId>,
+    visible: &CoverVisibility,
     playlist_items: &[TrackId],
     library_order: &[TrackId],
     limit: usize,
 ) -> Vec<TrackId> {
     let mut wanted = Vec::new();
     let mut seen = BTreeSet::new();
-    for id in playlist_items.iter().chain(library_order.iter()) {
+    for id in playlist_items {
         if wanted.len() >= limit {
             break;
         }
-        if visible.contains(id) && seen.insert(*id) {
+        if visible.playlist.contains(id) && seen.insert(*id) {
+            wanted.push(*id);
+        }
+    }
+    for id in library_order {
+        if wanted.len() >= limit {
+            break;
+        }
+        if visible.library.contains(id) && seen.insert(*id) {
             wanted.push(*id);
         }
     }
     wanted
+}
+
+/// Item ids of the selected scene's playlist that still exist in the library (missing tracks
+/// have no cover to load).
+fn cover_playlist_items(s: &AppState) -> Vec<TrackId> {
+    let snap = &s.last_snapshot;
+    playlist_for_scene(snap, s.selected_scene.as_deref())
+        .map(|pl| {
+            pl.items
+                .iter()
+                .copied()
+                .filter(|id| snap.library.track(*id).is_some())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The selected scene's library-backed playlist items plus the cover ids currently wanted
+/// (visible playlist items first, then visible library rows in display order), capped at
+/// `COVER_LIMIT`.
+fn wanted_covers_now(s: &AppState) -> (Vec<TrackId>, Vec<TrackId>) {
+    let playlist_items = cover_playlist_items(s);
+    let library_order = s.visible_track_ids();
+    let wanted = wanted_cover_ids(
+        &s.cover_visible,
+        &playlist_items,
+        &library_order,
+        COVER_LIMIT,
+    );
+    (playlist_items, wanted)
+}
+
+/// Drops stale viewport visibility: Library rows must still be library tracks and Playlist
+/// rows must still belong to the selected scene's (library-backed) playlist. Catches rows
+/// that left the view without `on_unmount` (scene switch, filter/search change, view toggle).
+/// Returns true when either set changed.
+fn prune_cover_visibility(
+    visible: &mut CoverVisibility,
+    library_ids: &BTreeSet<TrackId>,
+    playlist_ids: &BTreeSet<TrackId>,
+) -> bool {
+    let before_library = visible.library.len();
+    visible.library.retain(|id| library_ids.contains(id));
+    let before_playlist = visible.playlist.len();
+    visible.playlist.retain(|id| playlist_ids.contains(id));
+    visible.library.len() != before_library || visible.playlist.len() != before_playlist
 }
 
 /// Moves `id` to the back (most-recently-used end) of the cover LRU order.
@@ -1231,16 +1332,7 @@ fn evict_covers(
 pub(super) fn sync_covers(s: &mut AppState) -> bool {
     let mut changed = false;
     let snapshot = Arc::clone(&s.last_snapshot);
-    let playlist_items: Vec<TrackId> = playlist_for_scene(&snapshot, s.selected_scene.as_deref())
-        .map(|pl| pl.items.clone())
-        .unwrap_or_default();
-    let library_order = s.visible_track_ids();
-    let wanted = wanted_cover_ids(
-        &s.cover_visible,
-        &playlist_items,
-        &library_order,
-        COVER_LIMIT,
-    );
+    let (playlist_items, wanted) = wanted_covers_now(s);
     let wanted_set: BTreeSet<TrackId> = wanted.iter().copied().collect();
     // In a live session only convert covers that are currently wanted; frozen demo fixtures
     // (and the first frame before layout callbacks run) convert every delivered cover.
@@ -1277,14 +1369,8 @@ pub(super) fn sync_covers(s: &mut AppState) -> bool {
         changed = true;
     }
 
-    // Drop entries for tracks that left the library; keep viewport visibility only for ids
-    // that still exist in the library or the selected scene's playlist.
+    // Drop entries for tracks that left the library and prune stale per-panel visibility.
     let lib_ids: BTreeSet<TrackId> = snapshot.library.tracks.iter().map(|t| t.id).collect();
-    let allowed: BTreeSet<TrackId> = lib_ids
-        .iter()
-        .copied()
-        .chain(playlist_items.iter().copied())
-        .collect();
     let before_pixels = s.cover_pixels.len();
     s.cover_pixels.retain(|id, _| lib_ids.contains(id));
     if s.cover_pixels.len() != before_pixels {
@@ -1296,9 +1382,8 @@ pub(super) fn sync_covers(s: &mut AppState) -> bool {
         changed = true;
     }
     s.cover_lru.retain(|id| lib_ids.contains(id));
-    let before_visible = s.cover_visible.len();
-    s.cover_visible.retain(|id| allowed.contains(id));
-    if s.cover_visible.len() != before_visible {
+    let playlist_allowed: BTreeSet<TrackId> = playlist_items.iter().copied().collect();
+    if prune_cover_visibility(&mut s.cover_visible, &lib_ids, &playlist_allowed) {
         changed = true;
     }
 
@@ -1308,17 +1393,7 @@ pub(super) fn sync_covers(s: &mut AppState) -> bool {
 /// Requests covers for the currently wanted (viewport-visible) tracks, making room by evicting
 /// least-recently-used off-screen entries. `wanted` is already capped at `COVER_LIMIT`.
 fn request_missing_covers(s: &mut AppState) {
-    let playlist_items: Vec<TrackId> =
-        playlist_for_scene(&s.last_snapshot, s.selected_scene.as_deref())
-            .map(|pl| pl.items.clone())
-            .unwrap_or_default();
-    let library_order = s.visible_track_ids();
-    let wanted = wanted_cover_ids(
-        &s.cover_visible,
-        &playlist_items,
-        &library_order,
-        COVER_LIMIT,
-    );
+    let (_, wanted) = wanted_covers_now(s);
     let wanted_set: BTreeSet<TrackId> = wanted.iter().copied().collect();
     for id in wanted {
         if s.cover_pixels.contains_key(&id) || s.cover_requested.contains(&id) {
@@ -1771,7 +1846,10 @@ mod tests {
 
     #[test]
     fn wanted_covers_prioritize_visible_playlist_then_visible_library() {
-        let visible: BTreeSet<TrackId> = (1..=80).collect();
+        let visible = CoverVisibility {
+            library: (1..=80).collect(),
+            playlist: (1..=80).collect(),
+        };
         let playlist = vec![40u64, 2, 70, 2, 999];
         let library: Vec<TrackId> = (1..=80).collect();
         let wanted = wanted_cover_ids(&visible, &playlist, &library, COVER_LIMIT);
@@ -1781,14 +1859,97 @@ mod tests {
         // Then visible library ids in display order, skipping ids already included.
         assert_eq!(&wanted[3..8], &[1, 3, 4, 5, 6]);
         // Nothing is wanted when no rows report visibility.
-        let empty = wanted_cover_ids(&BTreeSet::new(), &playlist, &library, COVER_LIMIT);
+        let empty = wanted_cover_ids(
+            &CoverVisibility::default(),
+            &playlist,
+            &library,
+            COVER_LIMIT,
+        );
         assert!(empty.is_empty());
-        // Playlist items are only wanted while visible.
-        let one: BTreeSet<TrackId> = [70].into_iter().collect();
+        // Playlist items are only wanted while visible in the Playlist panel.
+        let one = CoverVisibility {
+            playlist: [70].into_iter().collect(),
+            ..Default::default()
+        };
         assert_eq!(
             wanted_cover_ids(&one, &playlist, &library, COVER_LIMIT),
             vec![70]
         );
+    }
+
+    #[test]
+    fn shared_track_stays_wanted_until_both_panels_hide_it() {
+        let playlist = vec![7, 8];
+        let library = vec![6, 7, 9];
+        let mut vis = CoverVisibility {
+            library: [7, 6].into_iter().collect(),
+            playlist: [7].into_iter().collect(),
+        };
+        // Shared track 7 is wanted from the playlist first, then library-only 6.
+        assert_eq!(
+            wanted_cover_ids(&vis, &playlist, &library, COVER_LIMIT),
+            vec![7, 6]
+        );
+        // The Playlist panel stops showing 7: the Library observer keeps it wanted.
+        assert!(vis.set(CoverPanel::Playlist, 7, false));
+        assert_eq!(
+            wanted_cover_ids(&vis, &playlist, &library, COVER_LIMIT),
+            vec![6, 7]
+        );
+        // Once the Library panel also removes it, 7 is no longer wanted.
+        assert!(vis.set(CoverPanel::Library, 7, false));
+        assert_eq!(
+            wanted_cover_ids(&vis, &playlist, &library, COVER_LIMIT),
+            vec![6]
+        );
+        // An observer removing a track the other panel keeps only clears its own set.
+        assert!(!vis.set(CoverPanel::Playlist, 7, false));
+        assert_eq!(vis.library, [6].into_iter().collect());
+    }
+
+    #[test]
+    fn cover_visibility_tracks_panels_and_unmount_removes_ids() {
+        let mut vis = CoverVisibility::default();
+        assert!(vis.set(CoverPanel::Library, 3, true));
+        assert!(!vis.set(CoverPanel::Library, 3, true));
+        assert!(vis.set(CoverPanel::Playlist, 3, true));
+        assert!(!vis.set(CoverPanel::Playlist, 3, true));
+        assert!(vis.library.contains(&3) && vis.playlist.contains(&3));
+        // Unmounting one panel's row (cleanup fires `visible = false`) keeps the other panel's.
+        assert!(vis.set(CoverPanel::Playlist, 3, false));
+        assert!(vis.library.contains(&3));
+        assert!(!vis.playlist.contains(&3));
+        assert!(!vis.set(CoverPanel::Playlist, 3, false));
+        assert!(vis.set(CoverPanel::Library, 3, false));
+        assert!(vis.library.is_empty());
+    }
+
+    #[test]
+    fn stale_cover_visibility_is_pruned_when_rows_disappear() {
+        let mut vis = CoverVisibility {
+            library: [1, 2, 3].into_iter().collect(),
+            playlist: [2, 9, 10].into_iter().collect(),
+        };
+        let library_ids: BTreeSet<TrackId> = [1, 2, 3, 4].into_iter().collect();
+        let playlist_ids: BTreeSet<TrackId> = [2, 10].into_iter().collect();
+        assert!(prune_cover_visibility(
+            &mut vis,
+            &library_ids,
+            &playlist_ids
+        ));
+        assert_eq!(vis.library, [1, 2, 3].into_iter().collect());
+        assert_eq!(vis.playlist, [2, 10].into_iter().collect());
+        // Once clean, repeated polls report no change (no churn).
+        assert!(!prune_cover_visibility(
+            &mut vis,
+            &library_ids,
+            &playlist_ids
+        ));
+        // Switching to another scene drops the previous scene's playlist rows.
+        let other_scene: BTreeSet<TrackId> = [1].into_iter().collect();
+        assert!(prune_cover_visibility(&mut vis, &library_ids, &other_scene));
+        assert!(vis.playlist.is_empty());
+        assert_eq!(vis.library, [1, 2, 3].into_iter().collect());
     }
 
     #[test]
@@ -1851,8 +2012,9 @@ mod tests {
 
     #[test]
     fn cover_lru_serves_more_than_64_tracks_with_bounded_caches() {
-        // Simulate scrolling through 128 tracks in 20-row viewports: every track is requested
-        // at least once while the requested and pixel caches never exceed COVER_LIMIT.
+        // Simulate scrolling through 128 tracks in 20-row viewports with the Playlist panel
+        // also observing a 4-item viewport of the same tracks: every track is requested at
+        // least once while the requested and pixel caches never exceed COVER_LIMIT.
         let mut requested: BTreeSet<TrackId> = BTreeSet::new();
         let mut pixels: HashMap<TrackId, Pixels> = HashMap::new();
         let mut lru: VecDeque<TrackId> = VecDeque::new();
@@ -1860,8 +2022,11 @@ mod tests {
         let library: Vec<TrackId> = (1..=128).collect();
         for window_start in (1..=128u64).step_by(5) {
             let end = (window_start + 20).min(129);
-            let visible: BTreeSet<TrackId> = (window_start..end).collect();
-            let wanted = wanted_cover_ids(&visible, &[], &library, COVER_LIMIT);
+            let visible = CoverVisibility {
+                library: (window_start..end).collect(),
+                playlist: (window_start..(window_start + 4).min(129)).collect(),
+            };
+            let wanted = wanted_cover_ids(&visible, &library, &library, COVER_LIMIT);
             let protect: BTreeSet<TrackId> = wanted.iter().copied().collect();
             for id in wanted {
                 if pixels.contains_key(&id) || requested.contains(&id) {

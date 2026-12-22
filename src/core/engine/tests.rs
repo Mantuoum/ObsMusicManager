@@ -1581,7 +1581,7 @@ fn import_local_files_command_adds_dedupes_and_marks_dirty() {
     assert_eq!(added.id, 201);
     assert!(logs_contain(
         &e,
-        "Imported 1 track(s) (skipped 1 duplicate(s), 1 unsupported file(s), 1 missing/unreadable)"
+        "Imported 1 track (skipped 1 duplicate, 1 unsupported file, 1 missing/unreadable)"
     ));
     let notice = e.notice.clone().expect("import success notice");
     assert_eq!(notice.level, NoticeLevel::Success);
@@ -1599,17 +1599,11 @@ fn import_local_files_command_adds_dedupes_and_marks_dirty() {
     pump_until_local_scan(&mut e);
     assert_eq!(e.library.tracks.len(), 3);
     assert!(!e.dirty.library, "no change → no save scheduled");
-    assert!(logs_contain(&e, "Imported 0 track(s)"));
-    let notice = e.notice.clone().expect("import error notice");
-    assert_eq!(notice.level, NoticeLevel::Error);
+    assert!(logs_contain(&e, "Imported 0 tracks (skipped 1 duplicate)"));
+    let notice = e.notice.clone().expect("duplicate-only info notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
     assert_eq!(notice.seq, 2);
-    assert!(
-        notice
-            .message
-            .starts_with("Could not import local files: 1 skipped"),
-        "{}",
-        notice.message
-    );
+    assert_eq!(notice.message, "Already in library: 1 duplicate");
 }
 
 #[test]
@@ -1637,9 +1631,9 @@ fn import_zero_added_publishes_error_notice_and_empty_scan_is_info() {
     assert_eq!(notice.level, NoticeLevel::Error);
     assert_eq!(notice.seq, 1);
     assert!(
-        notice
-            .message
-            .contains("Could not import local files: 2 skipped"),
+        notice.message.contains(
+            "Could not import local files: 2 skipped (1 unsupported file, 1 missing/unreadable)"
+        ),
         "{}",
         notice.message
     );
@@ -1658,6 +1652,54 @@ fn import_zero_added_publishes_error_notice_and_empty_scan_is_info() {
     e.handle_command(Command::ImportLocalFiles(Vec::new()));
     assert_eq!(e.notice.as_ref().unwrap().seq, 2);
     assert!(e.ev_rx.try_recv().is_err());
+}
+
+#[test]
+fn duplicate_only_import_publishes_info_notice_and_logs() {
+    let dir = TestDir::new("import-duplicate-only");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    let first = touch(dir.path(), "first.mp3");
+    let second = touch(dir.path(), "second.mp3");
+
+    // Import both once: Success notice, plain plural skip-free log.
+    e.handle_command(Command::ImportLocalFiles(vec![
+        first.clone(),
+        second.clone(),
+    ]));
+    pump_until_local_scan(&mut e);
+    assert!(logs_contain(&e, "Imported 2 tracks"));
+    let notice = e.notice.clone().expect("success notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "Imported 2 tracks");
+    assert_eq!(notice.seq, 1);
+
+    // Re-import one: duplicate-only is Info, not an error.
+    e.dirty.library = false;
+    e.handle_command(Command::ImportLocalFiles(vec![first.clone()]));
+    pump_until_local_scan(&mut e);
+    assert!(logs_contain(&e, "Imported 0 tracks (skipped 1 duplicate)"));
+    let notice = e.notice.clone().expect("duplicate-only info notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.seq, 2);
+    assert_eq!(notice.message, "Already in library: 1 duplicate");
+    assert!(!e.dirty.library);
+
+    // Re-import both: plural duplicates, still Info and no Error text.
+    e.handle_command(Command::ImportLocalFiles(vec![first, second]));
+    pump_until_local_scan(&mut e);
+    assert!(logs_contain(&e, "Imported 0 tracks (skipped 2 duplicates)"));
+    let notice = e.notice.clone().expect("duplicate-only info notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.seq, 3);
+    assert_eq!(notice.message, "Already in library: 2 duplicates");
+    assert!(!notice.message.contains("Could not import"));
+    assert!(!logs_contain(&e, "Could not import"));
 }
 
 #[test]
@@ -1744,7 +1786,7 @@ fn local_durations_event_updates_library_and_current_playback() {
     assert_eq!(e.library.track(102).unwrap().duration_ms, Some(67_890));
     assert_eq!(e.playback.duration_ms, Some(12_345));
     assert!(e.dirty.library);
-    assert!(logs_contain(&e, "Updated durations for 2 local track(s)"));
+    assert!(logs_contain(&e, "Updated durations for 2 local tracks"));
 
     // A follow-up update never overwrites an existing duration.
     e.dirty.library = false;
@@ -1807,7 +1849,7 @@ fn remove_track_command_cleans_playlists_and_advances_if_playing() {
     assert!(audio_kinds(&w).is_empty());
     assert!(logs_contain(
         &e,
-        "Removed track \"Track 103\" and from 2 playlist(s)"
+        "Removed track \"Track 103\" and from 2 playlists"
     ));
 
     // Unknown id is a no-op.
@@ -3199,7 +3241,7 @@ fn spawn_core_in_backfills_missing_local_durations() {
     assert!(snap
         .logs
         .iter()
-        .any(|l| l.text.contains("Updated durations for 1 local track(s)")));
+        .any(|l| l.text.contains("Updated durations for 1 local track")));
 
     // Debounced save persists the enriched library.
     let start = Instant::now();
@@ -3789,7 +3831,7 @@ fn remove_track_removes_cover_disk_cache_unless_shared() {
     assert!(!covers_dir.join(format!("{p101}-96.rgba")).exists());
     assert!(!covers_dir.join(format!("{p101}-128.rgba")).exists());
     assert!(covers_dir.join(format!("{p102}-96.rgba")).exists());
-    assert!(logs_contain(&e, "Removed 3 cached cover file(s)"));
+    assert!(logs_contain(&e, "Removed 3 cached cover files"));
 
     // In-memory cleanup still works alongside disk cleanup.
     e.handle_internal(InternalEvent::CoverLoaded {
@@ -3861,10 +3903,10 @@ fn import_local_files_scans_directories_recursively() {
     assert!(titles.contains(&"nested".to_string()), "{titles:?}");
     assert!(logs_contain(
         &e,
-        "Imported 2 track(s) (skipped 1 unsupported file(s))"
+        "Imported 2 tracks (skipped 1 unsupported file)"
     ));
 
-    // Importing the directory again adds nothing (all duplicates).
+    // Importing the directory again adds nothing (all duplicates plus notes.txt).
     e.dirty.library = false;
     e.handle_command(Command::ImportLocalFiles(vec![dir.path().join("album")]));
     pump_until_local_scan(&mut e);
@@ -3872,7 +3914,7 @@ fn import_local_files_scans_directories_recursively() {
     assert!(!e.dirty.library);
     assert!(logs_contain(
         &e,
-        "Imported 0 track(s) (skipped 2 duplicate(s), 1 unsupported file(s))"
+        "Imported 0 tracks (skipped 2 duplicates, 1 unsupported file)"
     ));
     let notice = e.notice.clone().expect("zero-added error notice");
     assert_eq!(notice.level, NoticeLevel::Error);
@@ -4555,7 +4597,7 @@ fn theme_import_reload_template_delete_commands_publish_notices() {
     assert_eq!(n.seq, 9);
     assert_eq!(n.level, NoticeLevel::Success);
     assert!(
-        n.message.contains("Reloaded 2 custom theme(s)"),
+        n.message.contains("Reloaded 2 custom themes"),
         "{}",
         n.message
     );
@@ -4588,7 +4630,7 @@ fn theme_reload_missing_selection_and_update_settings_validation() {
     assert_eq!(n.seq, 1);
     assert_eq!(n.level, NoticeLevel::Success);
     assert!(
-        n.message.contains("Reloaded 1 custom theme(s)"),
+        n.message.contains("Reloaded 1 custom theme"),
         "{}",
         n.message
     );

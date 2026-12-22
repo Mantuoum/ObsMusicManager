@@ -9,7 +9,7 @@
 use rune::{Key, KeyEvent, ShortcutError, Tx};
 
 use super::{toast, toast_error, AppState};
-use crate::api::{Command, ShortcutAction, ShortcutSettings};
+use crate::api::{canonical_shortcut_binding, Command, ShortcutAction, ShortcutSettings};
 
 /// A parsed shortcut chord: canonical key token plus held modifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,128 +54,35 @@ impl ParsedBinding {
     }
 }
 
-/// Maps a key token (with the aliases accepted in settings JSON) to Rune's canonical key name.
-fn canonical_key(token: &str) -> Option<String> {
-    let t = token.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let lower = t.to_ascii_lowercase();
-    if lower.len() == 1 {
-        let c = lower.as_bytes()[0];
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            return Some(lower);
-        }
-    }
-    if let Some(rest) = lower.strip_prefix('f') {
-        if !rest.is_empty()
-            && rest.len() <= 2
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && !rest.starts_with('0')
-        {
-            if let Ok(n) = rest.parse::<u8>() {
-                if (1..=24).contains(&n) {
-                    return Some(format!("f{n}"));
-                }
-            }
-        }
-    }
-    let key = match lower.as_str() {
-        "space" | "spacebar" => "space",
-        "backquote" | "`" | "grave" | "tilde" | "~" => "backquote",
-        "comma" | "," | "<" => "comma",
-        "period" | "." | "dot" | ">" => "period",
-        "slash" | "/" | "?" => "slash",
-        "minus" | "-" | "_" => "minus",
-        "equal" | "=" | "plus" | "+" => "equal",
-        "semicolon" | ";" | ":" => "semicolon",
-        "quote" | "'" | "\"" => "quote",
-        "bracketleft" | "[" | "{" => "bracketleft",
-        "bracketright" | "]" | "}" => "bracketright",
-        "backslash" | "\\" | "|" => "backslash",
-        "left" | "arrowleft" => "left",
-        "right" | "arrowright" => "right",
-        "up" | "arrowup" => "up",
-        "down" | "arrowdown" => "down",
-        "home" => "home",
-        "end" => "end",
-        "pageup" | "pgup" => "pageup",
-        "pagedown" | "pgdn" => "pagedown",
-        "insert" | "ins" => "insert",
-        "delete" | "del" => "delete",
-        "backspace" | "back" => "backspace",
-        "enter" | "return" => "enter",
-        "tab" => "tab",
-        "escape" | "esc" => "escape",
-        "printscreen" | "print" | "prtsc" => "printscreen",
-        _ => return None,
-    };
-    Some(key.to_string())
-}
-
 /// Parses a binding string (any accepted alias) into a [`ParsedBinding`]. `None` if empty or
-/// invalid. Modifier order in the input does not matter; duplicates are rejected.
+/// invalid. The alias/canonicalization rules live in [`canonical_shortcut_binding`].
 pub(super) fn parse_binding(raw: &str) -> Option<ParsedBinding> {
-    let raw = raw.trim();
-    if raw.is_empty() {
+    let canonical = canonical_shortcut_binding(raw)?;
+    let mut parsed = ParsedBinding {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        super_key: false,
+        key: String::new(),
+    };
+    for part in canonical.split('+') {
+        match part {
+            "ctrl" => parsed.ctrl = true,
+            "alt" => parsed.alt = true,
+            "shift" => parsed.shift = true,
+            "super" => parsed.super_key = true,
+            key => parsed.key = key.to_string(),
+        }
+    }
+    if parsed.key.is_empty() {
         return None;
     }
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut sup = false;
-    let mut key: Option<String> = None;
-    for part in raw.split('+') {
-        let p = part.trim().to_ascii_lowercase();
-        if p.is_empty() {
-            return None;
-        }
-        match p.as_str() {
-            "ctrl" | "control" => {
-                if ctrl {
-                    return None;
-                }
-                ctrl = true;
-            }
-            "alt" | "option" | "opt" => {
-                if alt {
-                    return None;
-                }
-                alt = true;
-            }
-            "shift" => {
-                if shift {
-                    return None;
-                }
-                shift = true;
-            }
-            "super" | "win" | "windows" | "meta" | "logo" | "cmd" | "command" => {
-                if sup {
-                    return None;
-                }
-                sup = true;
-            }
-            _ => {
-                if key.is_some() {
-                    return None;
-                }
-                key = Some(canonical_key(&p)?);
-            }
-        }
-    }
-    let key = key?;
-    Some(ParsedBinding {
-        ctrl,
-        alt,
-        shift,
-        super_key: sup,
-        key,
-    })
+    Some(parsed)
 }
 
 /// Canonical storage form of `raw`, or `None` if it is empty/invalid.
 pub(super) fn canonical_binding(raw: &str) -> Option<String> {
-    parse_binding(raw).map(|b| b.canonical())
+    canonical_shortcut_binding(raw)
 }
 
 /// Canonical key token plus whether the typed character itself implies Shift.
@@ -709,6 +616,49 @@ mod tests {
         // An action never conflicts with its own current binding.
         assert_eq!(
             sc.enabled_conflict(ShortcutAction::PlayPause, "ctrl+alt+p"),
+            None
+        );
+    }
+
+    #[test]
+    fn enabled_conflict_rejects_aliased_chords_end_to_end() {
+        // Even an unnormalized stored alias still conflicts with canonical or alias text.
+        let mut sc = ShortcutSettings {
+            play_pause: " control + option + p ".into(),
+            ..ShortcutSettings::default()
+        };
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::GlobalPlayPause, "alt+ctrl+p"),
+            Some(ShortcutAction::PlayPause)
+        );
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::GlobalPlayPause, "CTRL + ALT + P"),
+            Some(ShortcutAction::PlayPause)
+        );
+        // With global disabled, PlayPause self-exclusion holds through aliases too.
+        sc.global_play_pause_enabled = false;
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::PlayPause, "control+option+p"),
+            None
+        );
+        // GlobalPlayPause still sees the enabled PlayPause chord while disabled.
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::GlobalPlayPause, "alt+ctrl+p"),
+            Some(ShortcutAction::PlayPause)
+        );
+        // Canonical stored binding conflicts with aliased candidate (Global Enabled switch).
+        sc.play_pause = "ctrl+alt+p".into();
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::GlobalPlayPause, "option+control+p"),
+            Some(ShortcutAction::PlayPause)
+        );
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::PlayPause, "alt+ctrl+p"),
+            None
+        );
+        // Invalid/duplicate-modifier candidate text never conflicts with a valid chord.
+        assert_eq!(
+            sc.enabled_conflict(ShortcutAction::GlobalPlayPause, "ctrl+alt+alt+p"),
             None
         );
     }

@@ -9,14 +9,81 @@ use std::io::Read;
 use std::path::Path;
 
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, Track, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::{Duration, TimeBase};
 
 use super::http::{HttpMediaSource, SOURCE_BUFFER_BYTES};
 use super::resampler::StereoResampler;
+
+/// TimeBase/Duration pair → whole milliseconds (0 or overflowing values yield `None`).
+fn time_base_duration_ms(time_base: TimeBase, duration: Duration) -> Option<u64> {
+    let time = time_base.calc_duration(duration)?;
+    let ms = time.as_millis();
+    if ms <= 0 {
+        return None;
+    }
+    u64::try_from(ms).ok()
+}
+
+fn track_duration_ms(track: &Track) -> Option<u64> {
+    time_base_duration_ms(track.time_base?, track.duration?)
+}
+
+fn probe_file_duration_inner(path: &Path) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    let mut hint = Hint::new();
+    if let Some(ext) = extension.as_deref() {
+        hint.with_extension(ext);
+    }
+    let stream = MediaSourceStream::new(Box::new(file), Decoder::stream_options());
+    let format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            stream,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .ok()?;
+    if let Some(track) = format.default_track(TrackType::Audio) {
+        if let Some(ms) = track_duration_ms(track) {
+            return Some(ms);
+        }
+    }
+    for track in format.tracks() {
+        if matches!(track.codec_params, Some(CodecParameters::Audio(_))) {
+            if let Some(ms) = track_duration_ms(track) {
+                return Some(ms);
+            }
+        }
+    }
+    // Containers like Matroska expose the duration on the media (segment), not the track.
+    let info = format.media_info();
+    time_base_duration_ms(info.time_base?, info.duration?)
+}
+
+/// Probes a local audio file's duration in milliseconds from container/track metadata via
+/// Symphonia (no packets are decoded; only demuxer headers are read). Covers containers
+/// whose duration `lofty` does not expose, notably Matroska. Returns `None` for missing,
+/// unsupported, unreadable or zero-length files; never panics.
+pub fn probe_file_duration_ms(path: &Path) -> Option<u64> {
+    if !path.is_file() {
+        return None;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        probe_file_duration_inner(path)
+    }))
+    .ok()
+    .flatten()
+}
 
 /// A corrupt stream can emit a few bad packets; this many in a row is fatal.
 const MAX_DECODE_ERRORS: usize = 64;

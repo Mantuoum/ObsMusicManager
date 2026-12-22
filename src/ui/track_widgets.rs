@@ -20,7 +20,6 @@ pub struct ItemCtx<'a> {
 pub fn kind_tag(
     is_youtube: bool,
     missing: bool,
-    _k: &Kit,
     p: &Pal,
     style: TextStyle,
     pill_height: f32,
@@ -42,11 +41,11 @@ pub fn kind_tag(
 
 /// Full-width, horizontally centered cover art wrapper so grid cards always center the art.
 /// Callers add keys (e.g. `lib-card-cover-*` / `pl-card-cover-*`) on the returned row.
-pub fn cover_block(pixels: Option<&Pixels>, size: f32, radius: f32, k: &Kit, p: &Pal) -> El {
+pub fn cover_block(pixels: Option<&Pixels>, size: f32, radius: f32, p: &Pal) -> El {
     row()
         .w_full()
         .justify_center()
-        .child(cover_el(pixels, size, radius, k, p))
+        .child(cover_el(pixels, size, radius, p))
 }
 
 /// Surface styling shared by Library and Playlist rows/cards: `(fill, border_width, border)`.

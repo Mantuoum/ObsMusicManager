@@ -579,8 +579,8 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
             "Last {} (newest at the bottom)",
             widgets::plural(lines.len(), "log line")
         ))
-        .width(760.0)
-        .height(480.0)
+        .width(Widths::DIALOG_LOG_W)
+        .height(Heights::DIALOG_LOG_H)
         .body_scrollable(true)
         .open(true)
         .on_close(|s: &mut AppState| s.log_open = false)

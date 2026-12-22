@@ -17,8 +17,8 @@ use super::theme::{Heights, ItemMetrics, Pal, Radius, Space};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
 use super::{
-    panel_header, playlist_for_scene, toast, toast_error, toast_info, toast_warn, toggle_select,
-    AppState, Confirm, LibraryFilter, PanelId,
+    note_cover_visible, panel_header, playlist_for_scene, toast, toast_error, toast_info,
+    toast_warn, toggle_select, AppState, Confirm, CoverPanel, LibraryFilter, PanelId,
 };
 use crate::api::{Command, Group, GroupId, ItemView, PlayState, Track, TrackId};
 use crate::core::library::SUPPORTED_EXTENSIONS;
@@ -1008,7 +1008,6 @@ fn track_row(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
     let tag = kind_tag(
         t.is_youtube(),
         false,
-        k,
         p,
         m.text(k.ty.small_medium),
         m.pill_height,
@@ -1041,16 +1040,12 @@ fn track_row(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         .on_drag_payload(move |s: &AppState| Some(library_drag(s, id)))
         .drag_preview_label(label)
         .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
-            let changed = if visible {
-                s.cover_visible.insert(id)
-            } else {
-                s.cover_visible.remove(&id)
-            };
-            if changed {
-                tx.request_poll();
-            }
+            note_cover_visible(s, CoverPanel::Library, id, visible, tx);
         })
-        .child(cover_el(s.cover_for(t.id), m.cover_list, Radius::SM, k, p))
+        .on_unmount(move |s: &mut AppState, tx: &mut Tx| {
+            note_cover_visible(s, CoverPanel::Library, id, false, tx);
+        })
+        .child(cover_el(s.cover_for(t.id), m.cover_list, Radius::SM, p))
         .child(tag)
         .child(
             text(title)
@@ -1084,7 +1079,6 @@ fn track_card(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
     let tag = kind_tag(
         t.is_youtube(),
         false,
-        k,
         p,
         m.text(k.ty.small_medium),
         m.pill_height,
@@ -1130,17 +1124,13 @@ fn track_card(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         .on_drag_payload(move |s: &AppState| Some(library_drag(s, id)))
         .drag_preview_label(label)
         .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
-            let changed = if visible {
-                s.cover_visible.insert(id)
-            } else {
-                s.cover_visible.remove(&id)
-            };
-            if changed {
-                tx.request_poll();
-            }
+            note_cover_visible(s, CoverPanel::Library, id, visible, tx);
+        })
+        .on_unmount(move |s: &mut AppState, tx: &mut Tx| {
+            note_cover_visible(s, CoverPanel::Library, id, false, tx);
         })
         .child(
-            cover_block(s.cover_for(t.id), m.cover_grid, Radius::MD, k, p)
+            cover_block(s.cover_for(t.id), m.cover_grid, Radius::MD, p)
                 .key(format!("lib-card-cover-{}", t.id)),
         )
         .child(

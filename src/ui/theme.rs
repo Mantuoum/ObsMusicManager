@@ -85,6 +85,7 @@ impl Heights {
     pub const COVER_GRID: f32 = 104.0;
     pub const COVER_CARD_W: f32 = 124.0;
     pub const MIN_PANE: f32 = 220.0;
+    pub const DIALOG_LOG_H: f32 = 480.0;
 }
 
 /// Fixed layout widths in points (navigation, pickers, sliders, labels, content columns and
@@ -95,7 +96,7 @@ impl Widths {
     pub const SETTINGS_CONTENT: f32 = 760.0;
     pub const FIELD_PORT: f32 = 120.0;
     pub const SELECT_DEVICE: f32 = 360.0;
-    pub const THEME_CARD: f32 = 152.0;
+    pub const THEME_CARD: f32 = 168.0;
     pub const SLIDER_TRANSITION: f32 = 260.0;
     pub const SLIDER_AUDIO: f32 = 260.0;
     pub const SLIDER_VOLUME: f32 = 88.0;
@@ -107,6 +108,10 @@ impl Widths {
     pub const HELP_CONTENT: f32 = 880.0;
     pub const STATUS_LOG: f32 = 46.0;
     pub const TOAST_MAX: f32 = 560.0;
+    pub const CAPTION_BUTTON: f32 = 40.0;
+    pub const DIALOG_SM: f32 = 440.0;
+    pub const DIALOG_LOG_W: f32 = 760.0;
+    pub const PLAYLIST_ON_ENTER: f32 = 210.0;
 }
 
 /// Base line height (points) of item text at 100% scale; matches rune-kit's `ui_medium`
@@ -686,6 +691,23 @@ mod tests {
         assert_eq!(small.card_width, Heights::COVER_CARD_W * 0.85);
         assert_eq!(small.row_height, Heights::ROW * 0.85);
         assert_eq!(small.size(14.0), 14.0 * 0.85);
+    }
+
+    #[test]
+    fn layout_tokens_keep_caption_dialogs_and_theme_cards_on_spec() {
+        assert_eq!(Widths::CAPTION_BUTTON, 40.0);
+        assert_eq!(Widths::DIALOG_SM, 440.0);
+        assert_eq!(Widths::DIALOG_LOG_W, 760.0);
+        assert_eq!(Heights::DIALOG_LOG_H, 480.0);
+        assert_eq!(Widths::PLAYLIST_ON_ENTER, 210.0);
+        // Four 168 px theme cards plus three LG gaps stay within the settings content width
+        // (inside the padded card the 680 px swatch row wraps them three per row at 960/1280).
+        assert_eq!(Widths::THEME_CARD, 168.0);
+        let row_width: f32 = [Widths::THEME_CARD; 4].iter().sum::<f32>() + 3.0 * Space::LG;
+        assert!(
+            row_width <= Widths::SETTINGS_CONTENT,
+            "theme card row width {row_width}"
+        );
     }
 
     #[test]

@@ -342,16 +342,19 @@ impl Engine {
         let theme_count = engine.custom_themes.len();
         engine.log("info", format!("Custom themes: {theme_count} loaded"));
         let loaded = format!(
-            "Loaded {} track(s) and {} playlist(s) from {}",
-            engine.library.tracks.len(),
-            engine.playlists.len(),
+            "Loaded {} and {} from {}",
+            plural(engine.library.tracks.len(), "track"),
+            plural(engine.playlists.len(), "playlist"),
             engine.dir.display()
         );
         engine.log("info", loaded);
         if dropped_playlists > 0 {
             engine.log(
                 "info",
-                format!("Dropped {dropped_playlists} playlist(s) without a scene binding"),
+                format!(
+                    "Dropped {} without a scene binding",
+                    plural(dropped_playlists, "playlist")
+                ),
             );
         }
         engine.spawn_missing_duration_probe();
@@ -1061,7 +1064,10 @@ impl Engine {
                 let changed = lib_logic::set_tracks_group(&mut self.library, &track_ids, group_id);
                 if changed > 0 {
                     self.dirty.library = true;
-                    self.log("info", format!("Updated group for {changed} track(s)"));
+                    self.log(
+                        "info",
+                        format!("Updated group for {}", plural(changed, "track")),
+                    );
                 }
             }
             Command::SetGroupCollapsed { id, collapsed } => {
@@ -1235,9 +1241,12 @@ impl Engine {
     fn cmd_reload_custom_themes(&mut self) {
         let (warnings, reset) = self.load_themes_into_state();
         let count = self.custom_themes.len();
-        let mut message = format!("Reloaded {count} custom theme(s)");
+        let mut message = format!("Reloaded {}", plural(count, "custom theme"));
         if warnings > 0 {
-            message.push_str(&format!(" with {warnings} warning(s); see the log"));
+            message.push_str(&format!(
+                " with {}; see the log",
+                plural(warnings, "warning")
+            ));
         }
         if let Some(old) = reset {
             message.push_str(&format!(
@@ -1328,23 +1337,39 @@ impl Engine {
         }
         let parts = import_skip_parts(&out);
         let skipped = out.skipped();
+        let duplicate_only =
+            out.added == 0 && out.duplicates > 0 && out.unsupported == 0 && out.not_files == 0;
         if out.added > 0 || skipped > 0 {
             let suffix = if parts.is_empty() {
                 String::new()
             } else {
                 format!(" (skipped {})", parts.join(", "))
             };
-            let level = if out.added == 0 { "warn" } else { "info" };
-            self.log(level, format!("Imported {} track(s){}", out.added, suffix));
+            let level = if out.added == 0 && !duplicate_only {
+                "warn"
+            } else {
+                "info"
+            };
+            self.log(
+                level,
+                format!("Imported {}{}", plural(out.added, "track"), suffix),
+            );
         }
 
         if out.added > 0 {
-            let noun = if out.added == 1 { "track" } else { "tracks" };
-            let mut message = format!("Imported {} {noun}", out.added);
+            let mut message = format!("Imported {}", plural(out.added, "track"));
             if skipped > 0 {
                 message.push_str(&format!(" ({skipped} skipped: {})", parts.join(", ")));
             }
             self.set_notice(NoticeLevel::Success, message);
+        } else if duplicate_only {
+            self.set_notice(
+                NoticeLevel::Info,
+                format!(
+                    "Already in library: {}",
+                    plural(out.duplicates, "duplicate")
+                ),
+            );
         } else if skipped > 0 {
             let mut message = format!(
                 "Could not import local files: {skipped} skipped ({})",
@@ -1385,7 +1410,7 @@ impl Engine {
             self.dirty.library = true;
             self.log(
                 "info",
-                format!("Updated durations for {updated} local track(s)"),
+                format!("Updated durations for {}", plural(updated, "local track")),
             );
         }
     }
@@ -1533,7 +1558,8 @@ impl Engine {
                 self.log(
                     "info",
                     format!(
-                        "Removed {removed} cached cover file(s) for \"{}\"",
+                        "Removed {} for \"{}\"",
+                        plural(removed, "cached cover file"),
                         track.title
                     ),
                 );
@@ -1568,7 +1594,7 @@ impl Engine {
             self.dirty.playlists = true;
         }
         let suffix = if affected > 0 {
-            format!(" and from {affected} playlist(s)")
+            format!(" and from {}", plural(affected, "playlist"))
         } else {
             String::new()
         };
@@ -1614,7 +1640,7 @@ impl Engine {
             .count();
         self.log(
             "info",
-            format!("Created group \"{gname}\" ({count} track(s))"),
+            format!("Created group \"{gname}\" ({})", plural(count, "track")),
         );
     }
 
@@ -1700,7 +1726,7 @@ impl Engine {
             let name = self.playlist_name(playlist_id);
             self.log(
                 "info",
-                format!("Added {added} track(s) to playlist \"{name}\""),
+                format!("Added {} to playlist \"{name}\"", plural(added, "track")),
             );
         }
     }
@@ -2263,8 +2289,12 @@ impl Engine {
             self.log(
                 "error",
                 format!(
-                    "All tracks failed in playlist \"{}\" ({limit} consecutive failure(s))",
-                    self.playlist_name(pid)
+                    "All tracks failed in playlist \"{}\" ({})",
+                    self.playlist_name(pid),
+                    plural(
+                        usize::try_from(limit).unwrap_or(usize::MAX),
+                        "consecutive failure"
+                    )
                 ),
             );
             return;
@@ -2368,14 +2398,19 @@ impl Drop for Engine {
     }
 }
 
+/// Simple English count phrase: `1 track`, `2 tracks`.
+fn plural(count: usize, singular: &str) -> String {
+    format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
+}
+
 /// Human-readable skip-count parts for an import outcome log/notice line.
 fn import_skip_parts(out: &lib_logic::ImportOutcome) -> Vec<String> {
     let mut parts = Vec::new();
     if out.duplicates > 0 {
-        parts.push(format!("{} duplicate(s)", out.duplicates));
+        parts.push(plural(out.duplicates, "duplicate"));
     }
     if out.unsupported > 0 {
-        parts.push(format!("{} unsupported file(s)", out.unsupported));
+        parts.push(plural(out.unsupported, "unsupported file"));
     }
     if out.not_files > 0 {
         parts.push(format!("{} missing/unreadable", out.not_files));

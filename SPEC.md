@@ -79,13 +79,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   on worker threads that report back through internal events:
   - **Local import scan (`omm-import`):** `Command::ImportLocalFiles` spawns a worker that
     calls `core::library::scan_local_audio` (recursive folder walk, sorted entries,
-    extension filter, durations read via `lofty` metadata) and returns
+    extension filter, durations probed via `local_audio_duration_ms`) and returns
     `InternalEvent::LocalScanReady`; the engine applies `apply_local_scan` on its thread and
     logs added/skipped counts. Nothing walks the filesystem on the engine thread.
   - **Missing local durations (`omm-durations`):** at startup a worker probes
     `local_audio_duration_ms` for existing local tracks with `duration_ms: None` and returns
     `InternalEvent::LocalDurations`; the engine fills the fields (and the active playback
-    duration) and persists `library.json`.
+    duration) and persists `library.json`. `local_audio_duration_ms` reads `lofty` tags
+    first and falls back to Symphonia `source::probe_file_duration_ms` for containers whose
+    duration `lofty` does not expose (notably Matroska `.mkv`); only headers/metadata are
+    read (no audio packets decoded), so durations are real for all supported formats.
   - **Output device lookup (`omm-devices`):** changing `settings.output_device` sends
     `AudioCommand::SetDevice` and resolves the friendly name on a worker; the result updates
     `settings.output_device_name` only if the selection did not change meanwhile.
@@ -94,10 +97,14 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - **Notices** (`Snapshot.notice`): the engine publishes transient user-facing results as
   `Notice { seq, level: NoticeLevel::{Success, Info, Warning, Error}, message }` with a
   monotonic `seq`. Sources include theme import/reload/delete/template results, local-import
-  completion (Success with added count and skipped summary; Error with skipped count and
-  example paths when nothing was added; Info when nothing supported was found) and YouTube
-  resolve failures (Error with the full resolver message). The UI polls `Snapshot.notice` and
-  shows each new `seq` once as a toast matching the level; failures remain in the log too.
+  completion (Success with pluralized added count and skipped summary; Info
+  `Already in library: N duplicate(s)` when only duplicates were skipped; Error with skipped
+  counts and example paths when nothing was added for other reasons; Info when nothing
+  supported was found) and YouTube resolve failures (Error with the full resolver message).
+  The UI polls `Snapshot.notice` and shows each new `seq` once as a toast matching the
+  level; failures remain in the log too. Log and toast counts use pluralized copy
+  (`Imported 1 track`, `2 duplicates`, `1 unsupported file`, `Updated durations for 1 local
+  track`).
 - Decoder → mixer channel is bounded (8 chunks × 1024 frames); the decoder blocks when
   full; the mixer pulls at device pace. Back-pressure is the memory bound.
 - **Audio semantics** (`src/audio/mod.rs` doc comment is authoritative): one audible voice;
@@ -191,8 +198,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `storage::{load_custom_themes, import_custom_theme, delete_custom_theme, create_custom_theme_template}`
   — and publishes `Snapshot.custom_themes`; commands `ImportCustomTheme { path }`,
   `ReloadCustomThemes`, `CreateCustomThemeTemplate`, `DeleteCustomTheme { id }`. Results
-  and failures appear once as a toast via `Snapshot.theme_notice` (seq/ok/message) and in
-  the log. The UI resolves palettes in memory (`theme::resolve_palette`) and never reads
+  and failures appear once as a toast via the generic `Snapshot.notice`
+  (`Notice { seq, level, message }`, levels Success/Info/Warning/Error) and in the log.
+  The UI resolves palettes in memory (`theme::resolve_palette`) and never reads
   or writes theme files.
 - **yt-dlp installer** (`src/source/ytdlp.rs` → `install_ytdlp`): `Command::InstallYtdlp`
   downloads the official Windows `yt-dlp.exe` from
@@ -274,11 +282,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   skipped) and files are never copied, moved or altered — only the original path is
   stored. Supported extensions (case-insensitive): `mp3`, `wav`, `flac`, `ogg`, `m4a`,
   `aac`, `aiff`, `aif`, `mp4`, `mkv` (**no Opus**). Each imported local track records its
-  duration from `lofty` metadata when readable (so `duration_ms` is real and the seek slider
-  works); tracks imported before this was recorded are backfilled at startup by
+  duration via `local_audio_duration_ms` (`lofty` tags first, then the Symphonia container
+  probe `source::probe_file_duration_ms` for formats such as Matroska `.mkv`; no audio
+  packets are decoded), so `duration_ms` is real and the seek slider works for every
+  supported format; tracks imported before this was recorded are backfilled at startup by
   `omm-durations`. Duplicates are skipped; added and skipped counts (duplicates,
-  unsupported, missing/unreadable) are logged and surfaced as a notice/toast (Success with
-  counts when added; Error with skipped counts and example paths when nothing was added).
+  unsupported, missing/unreadable) are logged and surfaced as a notice/toast: Success with
+  added count and skipped summary when tracks were added; Info `Already in library: N
+  duplicates` when only duplicates were skipped; Error with skipped counts and example
+  paths when nothing was added for unsupported/missing reasons; Info when nothing
+  supported was found.
 - Runtime-only per playlist (not persisted): shuffle bag, last played, cursor, history,
   saved resume position.
 - `settings.json`: OBS host/port/password/source name; output device id + name; master
@@ -298,8 +311,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   (`ctrl+comma`), `help` (`f1`), `shortcuts` (`f2`), `quit` (`ctrl+q`); an empty binding is
   unbound.
   Normalized on every load (clamp volume and `scene_transition_ms`; non-empty
-  host/source/theme, ports, trim `ytdlp_path`, trim/lowercase shortcut bindings; older
-  files without `item_scale` default to `mid`).
+  host/source/theme, ports, trim `ytdlp_path`; shortcut bindings canonicalized through
+  `api::canonical_shortcut_binding` — modifier/key aliases resolved, modifiers ordered
+  `ctrl+alt+shift+super`, lowercase — with invalid text kept trimmed lowercase; older files
+  without `item_scale` default to `mid`). Shortcut conflict checks compare canonical forms
+  via `enabled_conflict`, so aliases such as `control+alt+p`, `alt+ctrl+p` or padded text
+  are treated as the same chord for recording, saving and enabling the global shortcut.
 - **Custom theme files** (`config/themes/{id}.json`): `id` is the file stem lowercased
   and must match `[a-z0-9_-]+`; built-in ids (`graphite`, `macchiato`, `mocha`, `frappe`,
   `latte`) are reserved and rejected. Max file size 256 KB; every colour token must be
@@ -442,9 +459,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   - `Radius`: `SM` 4 · `MD` 6 · `LG` 8 · `XL` 10 · `XXL` 14 · `PILL` 999
   - `Heights`: `TOP_BAR` 40 · `PANEL_HEADER` 34 · `ROW` 34 · `BUTTON_SM` 26 ·
     `BUTTON_MD` 30 · `TRANSPORT` 78 · `TRANSPORT_BUTTON` 38 · `STATUS` 28 ·
-    `COVER_LIST` 28 · `COVER_GRID` 104 · `COVER_CARD_W` 124 · `MIN_PANE` 220 · `DIVIDER` 1
-  - `Widths`: settings nav/content, fields, selects, theme cards, sliders, time/duration,
-    index, help columns, status log, toast max (560), icon-button hit targets (26 px).
+    `COVER_LIST` 28 · `COVER_GRID` 104 · `COVER_CARD_W` 124 · `MIN_PANE` 220 · `DIVIDER` 1 ·
+    `DIALOG_LOG_H` 480
+  - `Widths`: settings nav/content, fields, selects, theme cards (`THEME_CARD` 168 so names
+    like "Ocean Custom" fit and cards wrap 3+3 at 960 px), sliders, time/duration, index,
+    help columns, status log, toast max (560), icon-button hit targets (26 px),
+    `CAPTION_BUTTON` 40, `DIALOG_SM` 440, `DIALOG_LOG_W` 760, `PLAYLIST_ON_ENTER` 210.
 - **Item scaling (`ItemScale` / `ItemMetrics`).** One shared `settings.item_scale` chooses
   **Small / Mid / Large** (default **Mid**; serialized `small`/`mid`/`large`; factors
   0.85 / 1.0 / 1.25) for both the Library and Scene Playlist panels together.
@@ -479,7 +499,7 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   folder** (native folder dialog), plus drag/drop files or folders anywhere on the window
   (recursive folder scan on a worker; path-only references, never copied/moved; supported
   formats `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv`, no Opus; duplicates
-  skipped; local durations read from metadata); Add URL (inline YouTube URL field); groups
+  skipped; local durations probed from metadata with the Symphonia fallback); Add URL (inline YouTube URL field); groups
   as collapsible sections with rename/delete + an Ungrouped section; "New group" from
   selection; multi-select (click, Ctrl+click, Shift+click range); bulk selection footer with
   **Add selected (N)**, **New group**, **Remove** (bulk actions, no per-item add/remove
@@ -495,8 +515,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   can be dragged onto the Scene Playlist panel to add it. Clicking empty space in the panel
   or pressing `Esc` clears the Library selection. If the chosen Show group is deleted, the
   filter resets to All; deleting the filtered group or an empty filter shows a clear
-  fallback empty state. Cover art is lazy with a placeholder when missing; items report
-  viewport visibility via `on_visible` into `AppState.cover_visible`.
+  fallback empty state. Cover art is lazy with a placeholder when missing; rows/cards report
+  viewport visibility via `on_visible` and clean up via `on_unmount` into per-panel
+  `AppState.cover_visible` (`CoverVisibility { library, playlist }`).
 - **Scene Playlist panel** (edits the selected scene's playlist; default = live scene;
   every OBS scene has one auto-created playlist): read-only header showing the scene /
   playlist name once (no rename, pencil or inline edit, no duplicate binding row);
@@ -519,7 +540,7 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   No assign/unassign/create/delete-playlist actions.
 - **Transport bar** (`Heights::TRANSPORT`): top row is a full-width seek/progress row
   (elapsed/total; a real seek slider when duration is known — local durations come from
-  import metadata/backfill — otherwise an inert bar); bottom row has three columns —
+  metadata/container probe and startup backfill — otherwise an inert bar); bottom row has three columns —
   now-playing title + labelled scene subtitle left (`Scene: <name>`, or
   `No active scene playlist` when none; a playlist name is only added if it ever differs
   from the scene), prev / play-pause / stop / next **exactly centered**
@@ -544,10 +565,15 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   shortcut, **Reset to defaults**, an error banner, and a fixed reference for the
   hardware media keys. Recording rejects Escape (reserved), invalid combinations,
   unmodified global bindings (global requires Ctrl/Alt/Win, or a standalone F-key), and
-  conflicts with another enabled action. Enabling the Global Play/Pause switch runs the same
+  conflicts with another enabled action; conflict comparisons canonicalize both sides
+  through the single `api::canonical_shortcut_binding` parser, so modifier/key aliases and
+  different modifier order (e.g. `control+alt+p` vs `alt+ctrl+p`) are treated as the same
+  chord. Enabling the Global Play/Pause switch runs the same
   conflict validation against every other enabled action (empty binding, or a binding
   already used locally, is rejected with the inline error and the setting stays off).
-  Changes save immediately via `UpdateSettings`.
+  Changes save immediately via `UpdateSettings`; `ShortcutSettings::normalize` stores valid
+  bindings in canonical form and the UI shortcut code delegates parsing/formatting to the
+  API helpers.
   The global Play/Pause shortcut is registered at runtime with
   `AppHandle::register_shortcut`/`unregister_shortcut` (headless runs skip OS hooks);
   registration errors appear on the shortcuts screen and as an error toast. Hardware
@@ -608,12 +634,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   List (small square) and Box (large square) views; placeholder when missing or still
   loading. The UI requests covers with `Command::RequestCover(track_id)` and renders
   `Snapshot.covers`; it never reads or decodes image files itself. Row/card widgets report
-  viewport visibility through `.on_visible`; desired covers are the visible selected-playlist
-  ids followed by visible library ids (capped at 64), the UI keeps an LRU of requested and
-  pixel entries and evicts off-screen covers (re-requesting on scroll/filter), and the core
-  re-emits cached covers on `RequestCover` after UI eviction. Cached covers persist across
-  restarts under `config/covers/` and are cleaned up when the last library track sharing a
-  source's cache prefix is removed (§3, §4).
+  viewport visibility through `.on_visible` and clear it with `.on_unmount` into
+  per-panel `AppState.cover_visible` (`CoverVisibility { library, playlist }`; a track shown
+  in both panels stays wanted until both release it); stale ids are pruned when the library
+  or selected playlist changes. Desired covers are the visible selected-playlist ids
+  (intersected with the current playlist's items) followed by visible library ids in
+  display order (capped at 64); the UI keeps an LRU of requested and pixel entries and
+  evicts off-screen covers (re-requesting on scroll/filter), and the core re-emits cached
+  covers on `RequestCover` after UI eviction. Cached covers persist across restarts under
+  `config/covers/` and are cleaned up when the last library track sharing a source's cache
+  prefix is removed (§3, §4).
 - Headless verification is mandatory for UI work: `--snap` PNGs + `--tree` checks from
   debug builds; never claim a UI feature works without a snapshot/manual check.
 
@@ -627,11 +657,14 @@ Play/Pause; hardware media keys remain fixed), F-14 built-in + custom palette th
 (`config/themes/{id}.json`), and F-02 scene-switch transition plus pause/track crossfades
 (remaining: gapless/pre-open track chaining). Review round 4 also delivered universal
 item-scale presets (Small / Mid / Large, default Mid, shared by Library and Scene Playlist;
-new F-25), schema v4, async local import scanning and duration backfill with
-seekable local tracks, generic engine notices/toasts, Windows GUI-subsystem release builds,
-WCAG AA palette contrast, keyboard activation/focus across custom controls, Library List
+new F-25), schema v4, async local import scanning and duration backfill (lofty tags plus
+Symphonia container probe fallback, including MKV) with seekable local tracks, generic
+engine notices/toasts (duplicate-only imports report Info with pluralized counts), Windows
+GUI-subsystem release builds, WCAG AA palette contrast, keyboard activation/focus across
+custom controls, canonical shortcut binding parsing/alias comparison, Library List
 playing highlights with shared track surfaces, fixed-height Box cards, and viewport-driven
-cover LRU loading. Feature work follows the playbook in that file.
+per-panel cover LRU loading (`CoverVisibility` + `on_unmount`). Feature work follows the
+playbook in that file.
 
 ## 10. Settled decisions (do not re-litigate)
 
@@ -646,16 +679,16 @@ cover LRU loading. Feature work follows the playbook in that file.
 | Mode & pause controls | Shuffle/Ordered toggle and Play/Pause (pause/resume — no separate paused toggle) live in the transport bar only (no paused badge — the play/pause icon conveys state); transport bottom row centers prev/play/stop/next |
 | Group select | Multi-select **and** Discord-style library groups, both in MVP |
 | YouTube URLs | Single videos and playlist URLs (playlists expand at add time); yt-dlp auto-installs from Settings → YouTube into `config/tools/yt-dlp.exe`, never bundled |
-| Covers | Lazy track art in Library and Scene Playlist (List small, Box large), local embedded/folder art or YouTube thumbnail; cached under `config/covers/{hash16}-{size}.rgba` (source-only hash prefix shared by sizes; read from cache first; persists across restarts; corrupt regenerates); `RemoveTrack` deletes a source's cached files when no remaining track shares the prefix; bounded memory caches (core ~64 oldest-first, UI viewport-driven LRU of 64 requested/pixel entries via `.on_visible`; core re-emits cached covers on `RequestCover`); placeholder when missing |
+| Covers | Lazy track art in Library and Scene Playlist (List small, Box large), local embedded/folder art or YouTube thumbnail; cached under `config/covers/{hash16}-{size}.rgba` (source-only hash prefix shared by sizes; read from cache first; persists across restarts; corrupt regenerates); `RemoveTrack` deletes a source's cached files when no remaining track shares the prefix; bounded memory caches (core ~64 oldest-first, UI viewport-driven LRU of 64 requested/pixel entries; per-panel `CoverVisibility { library, playlist }` updated by `.on_visible` / `.on_unmount`, wanted covers = visible selected-playlist items ∩ current playlist first then visible library display order, stale ids pruned; core re-emits cached covers on `RequestCover`); placeholder when missing |
 | List vs Box views | `library_view` and `playlist_view` (`List` default, `Box` cover cards), toggled in Settings → Appearance, persisted; Box cards use centered covers, a fixed two-line title area, max 2 title lines, equal row heights and consistently aligned remove buttons; playing/selected items share the `track_widgets::track_surface` highlight (selection wins; no tiny indicator glyph) |
 | Item scaling | Round 4 (F-25): one universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, schema v4 `#[serde(default)]`; factors 0.85 / 1.0 / 1.25), shared by both panels; edited in Settings → Appearance via one segmented control (`settings-item-scale`, label "Item scale", choices Small / Mid / Large), applied immediately and persisted; scales item rows/cards, covers, titles, format tags, metadata/durations, pill heights, padding and gaps in Library and Scene Playlist (List & Box) together via `theme::ItemMetrics`; transport/panel chrome unchanged; demo scenes `demo-scaled` (Large), `demo-box-scaled` (Large), `demo-scaled-small` (Small) |
 | Storage schema | Schema v4 (`{ "version": 4, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1–v3 files load with defaults for new fields; a file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
-| Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) surfaces theme actions, import success/failure/empty, and YouTube resolve failures as toasts once per `seq`, matching toast kind; failures also logged; local durations come from `lofty` metadata so local tracks are seekable |
+| Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) surfaces theme actions, import outcomes (Success with counts; Info `Already in library: N duplicates` when only duplicates skipped; Error for unsupported/missing when nothing added; Info when nothing supported found), and YouTube resolve failures as toasts once per `seq`, matching toast kind, with pluralized copy; failures also logged; local durations probed by `local_audio_duration_ms` (`lofty` tags first, then Symphonia `source::probe_file_duration_ms` fallback for containers such as `.mkv`; no audio decoded) so all supported local formats are seekable |
 | Packaging & accessibility | Release exe uses Windows GUI subsystem (`windows_subsystem = "windows"` under `not(debug_assertions)`, no console window); debug/headless keeps console logging. Built-in palettes single-source in `api::BUILTIN_PALETTES` (`muted`/`faint` >= 4.5:1 WCAG AA on bg/panel/panel_deep, hierarchy preserved; Latte card-faint ~4.05:1 noted); keyboard activation via `widgets::key_activate` on Settings tabs (Enter/Space + arrow navigation), theme cards, Playback radio rows (Enter/Space + arrows), Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons; Transport subtitle `Scene: <name>`/`No active scene playlist`; status ticker `Last log:`; Log naming unified; Refresh scenes disabled offline; Play disabled when the active playlist has no tracks; selection clears on scene change; stale Show group resets to All with fallback empty states; truthful About license wording (notices table, full texts in package repositories) |
 | Pane fullscreen | Click a pane to select it, `~` (default binding = unshifted backquote key labelled `~`, configurable) or Docks → Fullscreen selected pane toggles maximize/restore; no per-pane maximize button; minimum pane width 220 px |
-| Configurable shortcuts | File → Keyboard shortcuts (default F2) edits every non-media binding (Play/Pause, Global Play/Pause + enabled toggle, Prev, Next, Stop, Fullscreen, Settings, Help, Keyboard shortcuts, Quit) with recording, validation via shared `ShortcutSettings::enabled_conflict` (Esc reserved; conflicts/invalid/unmodified-global rejected), Global Enabled also rejected with inline error when its binding is empty or conflicts with an enabled local action; Reset to defaults; global shortcut runtime-registered via Rune `register_shortcut`/`unregister_shortcut` (headless skips OS hooks); hardware media keys Play/Pause/Next/Previous fixed |
+| Configurable shortcuts | File → Keyboard shortcuts (default F2) edits every non-media binding (Play/Pause, Global Play/Pause + enabled toggle, Prev, Next, Stop, Fullscreen, Settings, Help, Keyboard shortcuts, Quit) with recording, canonical binding parsing via `api::canonical_shortcut_binding` (modifier/key aliases resolved, modifiers ordered, lowercase) used by storage normalization, UI shortcuts and conflict checks, validation via shared `ShortcutSettings::enabled_conflict` comparing canonical forms (Esc reserved; conflicts/invalid/unmodified-global rejected), Global Enabled also rejected with inline error when its binding is empty or conflicts with an enabled local action; Reset to defaults; global shortcut runtime-registered via Rune `register_shortcut`/`unregister_shortcut` (headless skips OS hooks); hardware media keys Play/Pause/Next/Previous fixed |
 | Custom themes | Built-in five palettes plus user themes in `config/themes/{id}.json` using the same 16-token template (`name` optional, `light`, hex colours; SoundDeck-compatible); id = file stem lowercased `[a-z0-9_-]+`, built-in ids reserved, 256 KB guard, atomic writes; built-in palette hex single-source in `api::BUILTIN_PALETTES`/`builtin_palette` (template uses Graphite); core owns all theme disk I/O (load/import/delete/template/reload); invalid files skipped with warnings; unknown/deleted selection falls back to Graphite and resets the setting; UI resolves palettes in memory only; built-in `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on surfaces |
-| Local imports | Import files, Import folder, and drag/drop files or folders anywhere on the window; directories scanned recursively on `omm-import` (multiple roots, deterministic order, symlink/junction loops skipped, depth cap 32, unreadable skipped); local durations read via `lofty` on import (`Track.duration_ms` real, seek slider works) and missing durations backfilled at startup by `omm-durations`; only the original path is stored — never copied/moved; supported `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv` (no Opus); duplicates skipped and counts logged; completion/failure surfaced as a generic `Snapshot.notice` toast (Success with counts; Error with skipped counts and example paths when nothing added; Info when nothing supported found) |
+| Local imports | Import files, Import folder, and drag/drop files or folders anywhere on the window; directories scanned recursively on `omm-import` (multiple roots, deterministic order, symlink/junction loops skipped, depth cap 32, unreadable skipped); local durations probed by `local_audio_duration_ms` (`lofty` tags + Symphonia container probe fallback for e.g. `.mkv`) on import (`Track.duration_ms` real, seek slider works for all supported formats) and missing durations backfilled at startup by `omm-durations`; only the original path is stored — never copied/moved; supported `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv` (no Opus); duplicates skipped and counts logged; completion/failure surfaced as a generic `Snapshot.notice` toast (Success with pluralized added/skipped counts; Info `Already in library: N duplicates` when only duplicates were skipped; Error with skipped counts and example paths when nothing added for unsupported/missing reasons; Info when nothing supported found) |
 | Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s / Info 4.5 s / Warning 8 s / Error 9.5 s with distinct colours/icons and full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) drives theme, import and YouTube resolve outcome toasts once per `seq`; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; log dialog wraps full lines; status ticker prefixed `Last log:`; transport subtitle labelled `Scene: X` or `No active scene playlist`; Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
 | UI spacing & scaling | All spacing/padding/gaps/radii/control heights come from `src/ui/theme.rs` tokens (`Space`, `Radius`, `Heights`, `Widths`); no raw numbers outside the tokens; item panels scale through `theme::ItemMetrics` (shared `ui/track_widgets.rs` primitives; one shared `item_scale` preset Small/Mid/Large, schema v4) |
 | Volume layering | Master volume now; per-scene × per-track multipliers planned as F-24 (effective = master × scene × track, each 0..=1, default 1) |

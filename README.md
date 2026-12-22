@@ -36,15 +36,17 @@ debug builds keep the console for logs. The first build compiles Rune from git a
    recursively on a worker thread), or drag files/folders onto the window. Only the path
    reference is stored in `config/library.json` — files are never copied or moved, and
    playback streams from the original location. Local tracks record their duration from
-   metadata when imported (existing tracks missing a duration are backfilled in the
-   background at startup), so total time and the transport seek slider work for local files
-   too. Supported formats: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF and MP4/MKV audio
-   containers (no Opus); duplicates are skipped. Import completion and failures appear as
-   toasts (with added/skipped counts and example paths when nothing could be added) and in
-   the Log; failed YouTube resolves also show an error toast. You can also *Add URL* for
-   YouTube videos or playlists. Organize tracks into groups, select one or more tracks, and
-   add them to a scene's playlist with **Add selected** or by dragging them onto the Scene
-   Playlist panel.
+   metadata when imported (`lofty` tags first, then a Symphonia container probe for formats
+   such as Matroska `.mkv`; no audio is decoded; existing tracks missing a duration are
+   backfilled in the background at startup), so total time and the transport seek slider work
+   for every supported format. Supported formats: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC,
+   AIFF/AIF and MP4/MKV audio containers (no Opus); duplicates are skipped. Import completion
+   and failures appear as toasts with pluralized counts and example paths when nothing could
+   be added; a selection containing only already-imported duplicates shows an Info
+   "Already in library: N duplicates" toast instead of an error. Failed YouTube resolves
+   also show an error toast. You can also *Add URL* for YouTube videos or playlists. Organize
+   tracks into groups, select one or more tracks, and add them to a scene's playlist with
+   **Add selected** or by dragging them onto the Scene Playlist panel.
 4. **Scenes:** every OBS scene gets its own playlist automatically (an empty playlist plays
    silence). The playlist is always named after its scene and cannot be renamed. In the
    Scenes panel pick the scene to edit (default = the live scene), add tracks, and choose
@@ -79,11 +81,13 @@ different default/reset preset:
 
 File → **Keyboard shortcuts** (default `F2`) opens the in-app screen (with a Play/Pause
 button). Every non-media shortcut is configurable: click **Change**, press the key
-combination (**Esc** cancels recording), and it saves immediately. Invalid combinations,
-conflicts with another enabled action, unmodified global shortcuts and `Esc` are rejected
-with an inline error. The Global Play/Pause row has an **Enabled** switch, and **Reset to
-defaults** restores the bindings below. Global registration errors appear on the screen and
-as an error toast. Hardware media keys are fixed and not rebindable.
+combination (**Esc** cancels recording), and it saves immediately. Bindings are stored in a
+canonical form (modifier/key aliases resolved, modifiers ordered, lowercased) so
+`control+alt+p`, `alt+ctrl+p` and `Ctrl+Alt+P` are treated as the same chord. Invalid
+combinations, conflicts with another enabled action, unmodified global shortcuts and `Esc` are
+rejected with an inline error. The Global Play/Pause row has an **Enabled** switch, and
+**Reset to defaults** restores the bindings below. Global registration errors appear on the
+screen and as an error toast. Hardware media keys are fixed and not rebindable.
 
 | Default binding | Action |
 | --- | --- |
@@ -125,10 +129,10 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 - **Covers:** cover art loads lazily — embedded art or a folder/stem image for local files, the
   YouTube thumbnail for videos — and is cached under `config/covers/` (files are
   `{hash16}-{size}.rgba`, read from cache across restarts). Visible rows/cards report their
-  viewport visibility, the UI keeps a bounded LRU of the selected playlist's visible covers
-  then the Library's, and the core re-emits cached covers on request after UI eviction. A
-  placeholder shows while a cover is missing; removing the last library track that uses a
-  cached cover deletes its cache files.
+  viewport visibility per panel (and clear it on unmount), the UI keeps a bounded LRU of the
+  selected playlist's visible covers then the Library's, and the core re-emits cached covers
+  on request after UI eviction. A placeholder shows while a cover is missing; removing the
+  last library track that uses a cached cover deletes its cache files.
 - **Crossfades:** Settings → Playback has a **Cut / Crossfade** choice for OBS scene
   switches plus one shared duration (default 500 ms, 0–2000 ms). Two switches share that
   duration: **Play / Pause** (default on — pause fades out, resume fades back in; the paused
@@ -206,7 +210,7 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: **413 library tests passed** (5 ignored live YouTube) + doc tests
+Current verified counts: **425 library tests passed** (5 ignored live YouTube) + doc tests
 (0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and

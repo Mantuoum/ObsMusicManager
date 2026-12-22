@@ -80,20 +80,23 @@ impl ImportOutcome {
     }
 }
 
-/// Duration of a local audio file in milliseconds, probed from its container/stream
-/// properties (no audio is decoded). Returns `None` for missing, unsupported, unreadable
-/// or zero-length files; never panics.
+/// Duration of a local audio file in milliseconds, probed from its tags/container/stream
+/// properties (no audio is decoded): `lofty` first, then a Symphonia metadata probe for
+/// containers `lofty` misses (e.g. Matroska `.mkv`). Returns `None` for missing,
+/// unsupported, unreadable or zero-length files; never panics.
 pub fn local_audio_duration_ms(path: &Path) -> Option<u64> {
     if !path.is_file() {
         return None;
     }
-    let tagged = Probe::open(path).ok()?.read().ok()?;
-    let ms = tagged.properties().duration().as_millis();
-    if ms == 0 {
-        None
-    } else {
-        u64::try_from(ms).ok()
+    if let Ok(tagged) = Probe::open(path).and_then(|probe| probe.read()) {
+        let ms = tagged.properties().duration().as_millis();
+        if let Ok(ms) = u64::try_from(ms) {
+            if ms > 0 {
+                return Some(ms);
+            }
+        }
     }
+    crate::source::probe_file_duration_ms(path)
 }
 
 /// One supported local file found by [`scan_local_audio`].
@@ -693,6 +696,103 @@ mod tests {
         assert_eq!(local_audio_duration_ms(&garbage), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symphonia_probe_reads_wav_generated_duration_and_rejects_bad_files() {
+        let dir = temp_dir("probe-duration");
+        let wav = dir.join("two-seconds.wav");
+        write_pcm_wav(&wav, 2);
+        let ms = crate::source::probe_file_duration_ms(&wav).expect("symphonia wav duration");
+        assert!((1_900..=2_100).contains(&ms), "expected ~2000 ms, got {ms}");
+        assert_eq!(
+            crate::source::probe_file_duration_ms(&dir.join("missing.wav")),
+            None
+        );
+        let garbage = dir.join("garbage.mkv");
+        fs::write(&garbage, b"not an audio stream").unwrap();
+        assert_eq!(crate::source::probe_file_duration_ms(&garbage), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ffmpeg_available() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Optional end-to-end metadata check: when ffmpeg is installed, generate real 2 s
+    /// files in every supported container (including Matroska `.mkv`, which `lofty`
+    /// misses) and verify `local_audio_duration_ms` returns ~2000 ms for each.
+    #[test]
+    fn generated_audio_formats_report_expected_duration_when_ffmpeg_is_available() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir()
+            .join("opencode")
+            .join("omm-core-check")
+            .join(format!("formats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let cases: [(&str, &[&str]); 9] = [
+            ("wav", &[]),
+            ("mp3", &["-c:a", "libmp3lame", "-q:a", "2"]),
+            ("flac", &["-c:a", "flac"]),
+            ("ogg", &["-c:a", "libvorbis"]),
+            ("m4a", &["-c:a", "aac"]),
+            ("aac", &["-c:a", "aac"]),
+            ("aiff", &["-c:a", "pcm_s16be"]),
+            ("mp4", &["-c:a", "aac"]),
+            ("mkv", &["-c:a", "aac"]),
+        ];
+        let mut tested = 0usize;
+        for (ext, args) in cases {
+            let out = dir.join(format!("tone.{ext}"));
+            let generated = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=2:sample_rate=44100",
+                ])
+                .args(args)
+                .arg(&out)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !generated || !out.is_file() {
+                continue;
+            }
+            let ms = local_audio_duration_ms(&out)
+                .unwrap_or_else(|| panic!("duration for generated .{ext}"));
+            let probe = crate::source::probe_file_duration_ms(&out);
+            eprintln!(".{ext}: local_audio_duration_ms={ms} ms, symphonia_probe={probe:?}");
+            assert!(
+                (1_800..=2_300).contains(&ms),
+                ".{ext}: expected ~2000 ms, got {ms}"
+            );
+            // Matroska relies on the Symphonia fallback; its probe must work directly too.
+            if ext == "mkv" {
+                let probe_ms = probe.expect("mkv symphonia probe duration");
+                assert!(
+                    (1_800..=2_300).contains(&probe_ms),
+                    ".mkv: expected ~2000 ms from probe, got {probe_ms}"
+                );
+            }
+            tested += 1;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(tested >= 3, "ffmpeg generated only {tested} formats");
     }
 
     #[test]

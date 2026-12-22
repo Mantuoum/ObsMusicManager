@@ -229,7 +229,145 @@ impl SceneTransition {
 /// Upper bound (ms) for crossfade transition settings.
 pub const SCENE_TRANSITION_MAX_MS: u32 = 2000;
 
-/// Configurable keyboard shortcut bindings (normalized keys, e.g. `"ctrl+alt+p"`).
+/// Maps a shortcut key token (with the aliases accepted in settings JSON) to its
+/// canonical lowercase key name.
+fn canonical_shortcut_key(token: &str) -> Option<String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let c = lower.as_bytes()[0];
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            return Some(lower);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if !rest.is_empty()
+            && rest.len() <= 2
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && !rest.starts_with('0')
+        {
+            if let Ok(n) = rest.parse::<u8>() {
+                if (1..=24).contains(&n) {
+                    return Some(format!("f{n}"));
+                }
+            }
+        }
+    }
+    let key = match lower.as_str() {
+        "space" | "spacebar" => "space",
+        "backquote" | "`" | "grave" | "tilde" | "~" => "backquote",
+        "comma" | "," | "<" => "comma",
+        "period" | "." | "dot" | ">" => "period",
+        "slash" | "/" | "?" => "slash",
+        "minus" | "-" | "_" => "minus",
+        "equal" | "=" | "plus" | "+" => "equal",
+        "semicolon" | ";" | ":" => "semicolon",
+        "quote" | "'" | "\"" => "quote",
+        "bracketleft" | "[" | "{" => "bracketleft",
+        "bracketright" | "]" | "}" => "bracketright",
+        "backslash" | "\\" | "|" => "backslash",
+        "left" | "arrowleft" => "left",
+        "right" | "arrowright" => "right",
+        "up" | "arrowup" => "up",
+        "down" | "arrowdown" => "down",
+        "home" => "home",
+        "end" => "end",
+        "pageup" | "pgup" => "pageup",
+        "pagedown" | "pgdn" => "pagedown",
+        "insert" | "ins" => "insert",
+        "delete" | "del" => "delete",
+        "backspace" | "back" => "backspace",
+        "enter" | "return" => "enter",
+        "tab" => "tab",
+        "escape" | "esc" => "escape",
+        "printscreen" | "print" | "prtsc" => "printscreen",
+        _ => return None,
+    };
+    Some(key.to_string())
+}
+
+/// Canonical storage/registration form of a shortcut binding: modifier and key aliases
+/// are resolved, modifiers are ordered `ctrl+alt+shift+super+key` and everything is
+/// lowercase. Returns `None` for empty, invalid or duplicate-modifier bindings.
+pub fn canonical_shortcut_binding(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut sup = false;
+    let mut key: Option<String> = None;
+    for part in raw.split('+') {
+        let p = part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return None;
+        }
+        match p.as_str() {
+            "ctrl" | "control" => {
+                if ctrl {
+                    return None;
+                }
+                ctrl = true;
+            }
+            "alt" | "option" | "opt" => {
+                if alt {
+                    return None;
+                }
+                alt = true;
+            }
+            "shift" => {
+                if shift {
+                    return None;
+                }
+                shift = true;
+            }
+            "super" | "win" | "windows" | "meta" | "logo" | "cmd" | "command" => {
+                if sup {
+                    return None;
+                }
+                sup = true;
+            }
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(canonical_shortcut_key(&p)?);
+            }
+        }
+    }
+    let key = key?;
+    let mut out = String::new();
+    for (on, name) in [
+        (ctrl, "ctrl"),
+        (alt, "alt"),
+        (shift, "shift"),
+        (sup, "super"),
+    ] {
+        if on {
+            out.push_str(name);
+            out.push('+');
+        }
+    }
+    out.push_str(&key);
+    Some(out)
+}
+
+/// Comparison key for conflict checks: canonical when valid; invalid non-empty text falls
+/// back to trimmed lowercase so identical raw values still compare, empty is `None`.
+fn shortcut_comparison_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(canonical_shortcut_binding(trimmed).unwrap_or_else(|| trimmed.to_ascii_lowercase()))
+}
+
+/// Configurable keyboard shortcut bindings (canonical keys, e.g. `"ctrl+alt+p"`).
 /// An empty string means the action is unbound.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -266,7 +404,8 @@ impl Default for ShortcutSettings {
 }
 
 impl ShortcutSettings {
-    /// Trim and ASCII-lowercase every binding; empty bindings stay unbound.
+    /// Canonicalize every binding through [`canonical_shortcut_binding`]; invalid text
+    /// stays as trimmed lowercase and empty bindings stay unbound.
     pub fn normalize(&mut self) {
         for binding in [
             &mut self.play_pause,
@@ -280,7 +419,12 @@ impl ShortcutSettings {
             &mut self.shortcuts,
             &mut self.quit,
         ] {
-            *binding = binding.trim().to_ascii_lowercase();
+            let normalized = if let Some(canonical) = canonical_shortcut_binding(binding) {
+                canonical
+            } else {
+                binding.trim().to_ascii_lowercase()
+            };
+            *binding = normalized;
         }
     }
 
@@ -322,21 +466,18 @@ impl ShortcutSettings {
         }
     }
 
-    /// First other enabled action whose normalized binding equals `binding`
-    /// (empty bindings never conflict).
+    /// First other enabled action whose binding is the same chord as `binding` (aliases
+    /// and modifier order are canonicalized; empty bindings never conflict).
     pub fn enabled_conflict(
         &self,
         action: ShortcutAction,
         binding: &str,
     ) -> Option<ShortcutAction> {
-        let wanted = binding.trim().to_ascii_lowercase();
-        if wanted.is_empty() {
-            return None;
-        }
+        let wanted = shortcut_comparison_key(binding)?;
         ShortcutAction::ALL.into_iter().find(|&other| {
             other != action
                 && self.is_enabled(other)
-                && self.binding(other).trim().eq_ignore_ascii_case(&wanted)
+                && shortcut_comparison_key(self.binding(other)).as_deref() == Some(wanted.as_str())
         })
     }
 
@@ -979,7 +1120,7 @@ impl Snapshot {
             logs: vec![
                 LogLine {
                     level: "info".into(),
-                    text: "Connected to OBS 33.0.3".into(),
+                    text: "Connected to OBS Studio 33.0.3 (WebSocket 5.5.0)".into(),
                 },
                 LogLine {
                     level: "info".into(),
@@ -1122,6 +1263,63 @@ mod tests {
     }
 
     #[test]
+    fn canonical_shortcut_binding_resolves_aliases_and_rejects_invalid() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("control+alt+p", Some("ctrl+alt+p")),
+            ("alt+ctrl+p", Some("ctrl+alt+p")),
+            ("ctrl + alt + p", Some("ctrl+alt+p")),
+            ("  CONTROL + Option + P  ", Some("ctrl+alt+p")),
+            ("option+control+shift+a", Some("ctrl+alt+shift+a")),
+            ("Shift+Control+A", Some("ctrl+shift+a")),
+            ("Win+Spacebar", Some("super+space")),
+            ("meta + x", Some("super+x")),
+            ("command+win+x", None),
+            ("Ctrl+, ", Some("ctrl+comma")),
+            ("ctrl+.", Some("ctrl+period")),
+            ("backquOTE", Some("backquote")),
+            ("~", Some("backquote")),
+            ("f12", Some("f12")),
+            ("", None),
+            ("   ", None),
+            ("ctrl+ctrl+a", None),
+            ("control+alt+alt+p", None),
+            ("ctrl+a+b", None),
+            ("f25", None),
+            ("f01", None),
+            ("ctrl+unknown", None),
+            ("ctrl++", None),
+            ("+", None),
+            ("ctrl + ", None),
+            ("windows+opt+cmd?+x", None),
+        ];
+        for &(raw, expected) in cases {
+            assert_eq!(
+                canonical_shortcut_binding(raw).as_deref(),
+                expected,
+                "canonical_shortcut_binding({raw:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_normalize_canonicalizes_valid_aliases_and_keeps_invalid_trimmed() {
+        let mut s = ShortcutSettings {
+            play_pause: " Control + Option + P ".into(),
+            global_play_pause: "alt + ctrl + shift + q".into(),
+            next: " Win + Spacebar ".into(),
+            prev: "ctrl + ctrl + a".into(),
+            stop: "  ".into(),
+            ..ShortcutSettings::default()
+        };
+        s.normalize();
+        assert_eq!(s.play_pause, "ctrl+alt+p");
+        assert_eq!(s.global_play_pause, "ctrl+alt+shift+q");
+        assert_eq!(s.next, "super+space");
+        assert_eq!(s.prev, "ctrl + ctrl + a");
+        assert_eq!(s.stop, "");
+    }
+
+    #[test]
     fn builtin_theme_ids_are_reserved() {
         for id in BUILTIN_THEME_IDS {
             assert!(is_builtin_theme_id(id));
@@ -1254,6 +1452,60 @@ mod tests {
                 "{action:?}"
             );
         }
+    }
+
+    #[test]
+    fn enabled_conflict_canonicalizes_aliases_on_both_sides() {
+        let mut s = ShortcutSettings {
+            global_play_pause_enabled: false,
+            play_pause: " Control + Option + P ".into(),
+            ..ShortcutSettings::default()
+        };
+        // Self excluded while global is disabled; stored alias matches canonical candidate.
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "alt+ctrl+p"),
+            None
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::GlobalPlayPause, "ctrl+alt+p"),
+            Some(ShortcutAction::PlayPause)
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::GlobalPlayPause, "alt + control + p"),
+            Some(ShortcutAction::PlayPause)
+        );
+        // Same chord once global is enabled conflicts from either side through aliases.
+        s.global_play_pause_enabled = true;
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "alt+ctrl+p"),
+            Some(ShortcutAction::GlobalPlayPause)
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, " CTRL + ALT + P "),
+            Some(ShortcutAction::GlobalPlayPause)
+        );
+        // Different chords, duplicates/invalid or empty candidates never conflict.
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "ctrl+shift+p"),
+            None
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "ctrl+ctrl+p"),
+            None
+        );
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::GlobalPlayPause, "alt+alt+ctrl+p"),
+            None
+        );
+        assert_eq!(s.enabled_conflict(ShortcutAction::PlayPause, ""), None);
+        assert_eq!(s.enabled_conflict(ShortcutAction::PlayPause, "   "), None);
+        // Stored canonical binding matches an aliased candidate too.
+        s.global_play_pause = "alt + control + shift + q".into();
+        s.play_pause = "ctrl+alt+shift+q".into();
+        assert_eq!(
+            s.enabled_conflict(ShortcutAction::PlayPause, "alt+ctrl+shift+q"),
+            Some(ShortcutAction::GlobalPlayPause)
+        );
     }
 
     #[test]

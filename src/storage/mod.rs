@@ -1426,7 +1426,7 @@ mod tests {
         );
         let s = load_settings(d.path());
         assert_eq!(s.shortcuts.play_pause, "space");
-        assert_eq!(s.shortcuts.global_play_pause, "ctrl + alt + p");
+        assert_eq!(s.shortcuts.global_play_pause, "ctrl+alt+p");
         assert!(!s.shortcuts.global_play_pause_enabled);
         assert_eq!(s.shortcuts.next, "ctrl+right");
         assert_eq!(s.shortcuts.prev, "ctrl+left");
@@ -1449,6 +1449,41 @@ mod tests {
         assert!(s
             .shortcuts
             .is_enabled(crate::api::ShortcutAction::PlayPause));
+    }
+
+    #[test]
+    fn shortcut_aliases_canonicalize_on_load_and_invalid_stays_lowercased() {
+        let d = TempDir::new("shortcuts-aliases");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 4,
+                "settings": {
+                    "shortcuts": {
+                        "play_pause": " Control + Option + P ",
+                        "global_play_pause": "alt + win + ctrl + spacebar",
+                        "next": "ctrl + ctrl + q",
+                        "prev": "  ALT + CTRL + LEFT  "
+                    }
+                }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.shortcuts.play_pause, "ctrl+alt+p");
+        assert_eq!(s.shortcuts.global_play_pause, "ctrl+alt+super+space");
+        assert_eq!(
+            s.shortcuts.next, "ctrl + ctrl + q",
+            "invalid duplicate modifiers stay trimmed lowercase raw text"
+        );
+        assert_eq!(s.shortcuts.prev, "ctrl+alt+left");
+        // Canonicalized storage now conflicts correctly through aliases too.
+        assert_eq!(
+            s.shortcuts.enabled_conflict(
+                crate::api::ShortcutAction::GlobalPlayPause,
+                "option+control+p"
+            ),
+            Some(crate::api::ShortcutAction::PlayPause)
+        );
     }
 
     #[test]

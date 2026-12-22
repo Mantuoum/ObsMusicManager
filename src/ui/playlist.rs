@@ -8,10 +8,13 @@ use rune::{col, icon, row, text, Cursor, DragPayload, El, ScrollSpec, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectAppearance};
 
 use super::library::LibraryDrag;
-use super::theme::{ItemMetrics, Pal, Radius, Space};
+use super::theme::{ItemMetrics, Pal, Radius, Space, Widths};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
-use super::{panel_header, playlist_for_scene, toggle_select, AppState, PanelId};
+use super::{
+    note_cover_visible, panel_header, playlist_for_scene, toggle_select, AppState, CoverPanel,
+    PanelId,
+};
 use crate::api::{Command, ItemView, OnEnter, PlayState, Playlist, PlaylistId, TrackId};
 use rune_kit::ScrollBar as _;
 
@@ -73,14 +76,7 @@ fn item_parts(s: &AppState, tid: TrackId, ctx: &ItemCtx) -> ItemParts {
         .unwrap_or_else(|| format!("(missing track #{tid})"));
     let is_yt = track.map(|t| t.is_youtube()).unwrap_or(false);
     let missing = track.is_none();
-    let tag = kind_tag(
-        is_yt,
-        missing,
-        k,
-        p,
-        m.text(k.ty.small_medium),
-        m.pill_height,
-    );
+    let tag = kind_tag(is_yt, missing, p, m.text(k.ty.small_medium), m.pill_height);
     let duration = track
         .and_then(|t| t.duration_ms)
         .map(format_ms)
@@ -170,14 +166,10 @@ fn playlist_item_row(
         .help("Drag to reorder")
         .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
         .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
-            let changed = if visible {
-                s.cover_visible.insert(tid)
-            } else {
-                s.cover_visible.remove(&tid)
-            };
-            if changed {
-                tx.request_poll();
-            }
+            note_cover_visible(s, CoverPanel::Playlist, tid, visible, tx);
+        })
+        .on_unmount(move |s: &mut AppState, tx: &mut Tx| {
+            note_cover_visible(s, CoverPanel::Playlist, tid, false, tx);
         })
         .on_drag_payload(move |_: &AppState| {
             Some(DragPayload::new(PlaylistItemDrag {
@@ -209,7 +201,7 @@ fn playlist_item_row(
                 .w(m.index_width)
                 .nowrap(),
         )
-        .child(cover_el(s.cover_for(tid), m.cover_list, Radius::SM, k, p))
+        .child(cover_el(s.cover_for(tid), m.cover_list, Radius::SM, p))
         .child(tag)
         .child(
             text(title)
@@ -292,14 +284,10 @@ fn playlist_item_card(
         .help("Drag to reorder")
         .on_press(move |s: &mut AppState, _tx: &mut Tx| select_item(s, tid))
         .on_visible(move |s: &mut AppState, visible, tx: &mut Tx| {
-            let changed = if visible {
-                s.cover_visible.insert(tid)
-            } else {
-                s.cover_visible.remove(&tid)
-            };
-            if changed {
-                tx.request_poll();
-            }
+            note_cover_visible(s, CoverPanel::Playlist, tid, visible, tx);
+        })
+        .on_unmount(move |s: &mut AppState, tx: &mut Tx| {
+            note_cover_visible(s, CoverPanel::Playlist, tid, false, tx);
         })
         .on_drag_payload(move |_: &AppState| {
             Some(DragPayload::new(PlaylistItemDrag {
@@ -324,7 +312,7 @@ fn playlist_item_card(
             },
         )
         .child(
-            cover_block(s.cover_for(tid), m.cover_grid, Radius::MD, k, p)
+            cover_block(s.cover_for(tid), m.cover_grid, Radius::MD, p)
                 .key(format!("pl-card-cover-{idx}")),
         )
         .child(
@@ -468,7 +456,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         .appearance(SelectAppearance::Field)
         .label("When this scene becomes active")
         .current(Some(cur_enter))
-        .width(210.0)
+        .width(Widths::PLAYLIST_ON_ENTER)
         .open(s.is_select_open("pl-onenter"))
         .on_toggle(|s: &mut AppState| toggle_select(s, "pl-onenter"))
         .on_close(|s: &mut AppState| {

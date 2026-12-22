@@ -282,7 +282,7 @@ pub fn keycap(label: &str, k: &Kit, p: &Pal) -> El {
 
 /// Cover art element: the decoded RGBA pixels clipped to a rounded square, or a neutral music
 /// placeholder when no cover is available yet. Callers add keys.
-pub fn cover_el(pixels: Option<&rune::Pixels>, size: f32, radius: f32, _k: &Kit, p: &Pal) -> El {
+pub fn cover_el(pixels: Option<&rune::Pixels>, size: f32, radius: f32, p: &Pal) -> El {
     match pixels {
         Some(px) => el().size(size, size).radius(radius).pixels(px),
         None => el()

@@ -839,7 +839,7 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
     wait_snap(&handle, "duplicate import reported as skipped", STEP, |s| {
         s.logs
             .iter()
-            .any(|l| l.text.contains("Imported 0 track(s)") && l.text.contains("2 duplicate"))
+            .any(|l| l.text.contains("Imported 0 tracks") && l.text.contains("2 duplicates"))
     });
     assert_eq!(
         handle.snapshot().library.tracks.len(),

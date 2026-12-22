@@ -216,7 +216,7 @@ fn caption_button(
         .role("button")
         .label(label)
         .focusable(true)
-        .size(40.0, Heights::BUTTON_MD)
+        .size(Widths::CAPTION_BUTTON, Heights::BUTTON_MD)
         .center()
         .radius(Radius::SM)
         .hover(p.hover())
@@ -368,7 +368,7 @@ pub(super) fn confirm_dialog(
         );
     Dialog::new(key, title)
         .description(desc)
-        .width(440.0)
+        .width(Widths::DIALOG_SM)
         .fit()
         .open(true)
         .on_close(|s: &mut AppState| s.confirm = None)

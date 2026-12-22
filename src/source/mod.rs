@@ -30,6 +30,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::audio::{StreamMsg, CHANNELS, CHUNK_FRAMES, SAMPLE_RATE};
 
+pub use self::decode::probe_file_duration_ms;
 use self::decode::Decoder;
 
 /// Chunks buffered between the decoder thread and the mixer (~170 ms at 48 kHz).

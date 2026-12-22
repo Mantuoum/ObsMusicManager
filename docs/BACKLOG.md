@@ -25,7 +25,12 @@ Scene Playlist via `theme::ItemMetrics`), plus F-21 accessibility progress (keyb
 activation/focus across custom controls,
 arrow-key navigation, WCAG AA muted/faint contrast, labels), asynchronous local import
 scanning (`omm-import`) and startup duration backfill (`omm-durations`) with seekable local
-tracks, generic engine notices shown as toasts, a viewport-driven cover LRU, fixed-height
+tracks (duration probes use `lofty` tags plus a Symphonia container-probe fallback, so
+formats such as MKV get real durations too), generic pluralized engine notices shown as
+toasts (duplicate-only imports report an Info "Already in library: N duplicates" toast),
+canonical shortcut binding parsing/alias conflict checks (`api::canonical_shortcut_binding`),
+a viewport-driven cover LRU with per-panel `CoverVisibility { library, playlist }` tracking
+and `on_unmount` cleanup, fixed-height
 Box cards with shared playing/selected highlights, honest offline states, and a Windows
 GUI-subsystem release executable (no console window). F-21 still has remaining
 screen-reader/full-a11y audit work.
@@ -41,7 +46,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | --- | --- | --- | --- | --- |
 | F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | `AudioSink` impl over localhost pipe; C/C++ `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
 | F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22; extended review round 3): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) plus Play/Pause and track-change crossfade switches (both default on, sharing that duration) | — | See `SPEC.md` §3, §5, §8, §10. Remaining unimplemented: gapless/pre-open chaining between tracks; pick it up as a new item if wanted |
-| F-03 | ~~Global hotkeys + media keys~~ | Delivered in MVP review round 3 | — | All app shortcuts configurable in File → Keyboard shortcuts: Play/Pause, global Play/Pause + enabled switch (default `Ctrl+Alt+P`), previous, next, stop, fullscreen, settings, help, open Keyboard shortcuts screen (default `F2`), quit; recording with Esc-cancel and conflict/invalid/unmodified-global validation, Reset to defaults, runtime Rune `register_shortcut`/`unregister_shortcut`; fixed hardware media Play/Pause/Next/Previous keys. See `SPEC.md` §2, §3, §8, §10 |
+| F-03 | ~~Global hotkeys + media keys~~ | Delivered in MVP review round 3 | — | All app shortcuts configurable in File → Keyboard shortcuts: Play/Pause, global Play/Pause + enabled switch (default `Ctrl+Alt+P`), previous, next, stop, fullscreen, settings, help, open Keyboard shortcuts screen (default `F2`), quit; recording with Esc-cancel and conflict/invalid/unmodified-global validation (round 4: canonical alias/modifier-order parsing via `api::canonical_shortcut_binding`, conflict checks compare canonical forms), Reset to defaults, runtime Rune `register_shortcut`/`unregister_shortcut`; fixed hardware media Play/Pause/Next/Previous keys. See `SPEC.md` §2, §3, §8, §10 |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
 | F-05 | Playlist import/export (M3U/M3U8 + JSON) | Move setups between PCs, import existing libraries | S | Map paths to library tracks; unresolved entries reported |
 | F-06 | Duplicate detection / relink | Adding an existing file or moved files | S | Normalized path; relink dialog per track |
