@@ -49,7 +49,6 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
                         .placeholder("Search scenes\u{2026}")
                         .label("Search scenes")
                         .leading_icon(&widgets::SEARCH)
-                        .clear_button()
                         .width(None)
                         .on_edit(|s: &mut AppState| &mut s.scene_search)
                         .build(k)

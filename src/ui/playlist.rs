@@ -53,14 +53,20 @@ fn is_live_playlist(s: &AppState, pl: &Playlist) -> bool {
     pb.playlist_id == Some(pl.id)
 }
 
-/// Shared display bits for one playlist item: title, kind tag, formatted duration, playing
-/// indicator, and whether the track is missing from the library.
-fn item_parts(
-    s: &AppState,
-    tid: TrackId,
-    k: &Kit,
-    p: &Pal,
-) -> (String, El, String, Option<El>, bool) {
+/// Shared display bits for one playlist item.
+struct ItemParts {
+    title: String,
+    tag: El,
+    duration: String,
+    /// `true` when this item's track is the live (playing or paused) one.
+    is_playing: bool,
+    /// Play/pause glyph for box cards; list rows rely on the highlight fill only.
+    indicator: Option<El>,
+    /// `true` when the track is missing from the library.
+    missing: bool,
+}
+
+fn item_parts(s: &AppState, tid: TrackId, k: &Kit, p: &Pal) -> ItemParts {
     let snap = s.snap();
     let pb = &snap.playback;
     let track = snap.library.track(tid);
@@ -100,7 +106,14 @@ fn item_parts(
         .and_then(|t| t.duration_ms)
         .map(format_ms)
         .unwrap_or_else(|| "--:--".to_string());
-    (title, tag, duration, indicator, track.is_none())
+    ItemParts {
+        title,
+        tag,
+        duration,
+        is_playing,
+        indicator,
+        missing: track.is_none(),
+    }
 }
 
 fn playlist_item_row(
@@ -112,8 +125,14 @@ fn playlist_item_row(
     k: &Kit,
     p: &Pal,
 ) -> El {
-    let (title, tag, duration, indicator, missing) = item_parts(s, tid, k, p);
-    let is_playing = indicator.is_some();
+    let ItemParts {
+        title,
+        tag,
+        duration,
+        is_playing,
+        missing,
+        ..
+    } = item_parts(s, tid, k, p);
     let selected = s.selected_playlist_item == Some(tid);
     let up = icon_btn_ghost(&widgets::UP, "Move up")
         .disabled(idx == 0)
@@ -207,7 +226,6 @@ fn playlist_item_row(
                 .w(22.0)
                 .nowrap(),
         )
-        .child(indicator_slot(indicator))
         .child(cover_el(
             s.cover_for(tid),
             Heights::COVER_LIST,
@@ -247,8 +265,14 @@ fn playlist_item_card(
     k: &Kit,
     p: &Pal,
 ) -> El {
-    let (title, tag, duration, indicator, missing) = item_parts(s, tid, k, p);
-    let is_playing = indicator.is_some();
+    let ItemParts {
+        title,
+        tag,
+        duration,
+        is_playing,
+        indicator,
+        missing,
+    } = item_parts(s, tid, k, p);
     let selected = s.selected_playlist_item == Some(tid);
     let remove = icon_btn_ghost(&widgets::CLOSE, "Remove from playlist")
         .on_press(move |s: &mut AppState| {
@@ -326,13 +350,19 @@ fn playlist_item_card(
                 }
             },
         )
-        .child(cover_el(
-            s.cover_for(tid),
-            Heights::COVER_GRID,
-            Radius::MD,
-            k,
-            p,
-        ))
+        .child(
+            row()
+                .key(format!("pl-card-cover-{idx}"))
+                .w_full()
+                .justify_center()
+                .child(cover_el(
+                    s.cover_for(tid),
+                    Heights::COVER_GRID,
+                    Radius::MD,
+                    k,
+                    p,
+                )),
+        )
         .child(
             row()
                 .key(format!("pl-card-title-row-{idx}"))
@@ -345,7 +375,7 @@ fn playlist_item_card(
                         .key("title")
                         .font(k.ty.ui_medium)
                         .color(if missing { p.red_text() } else { p.text })
-                        .truncate()
+                        .max_lines(2)
                         .grow(1.0)
                         .min_w(0.0)
                         .help(title),

@@ -295,15 +295,6 @@ pub fn shorten(s: &str, max: usize) -> String {
     }
 }
 
-/// Small chevron/play indicator column sized so rows stay aligned.
-pub fn indicator_slot(child: Option<El>) -> El {
-    let mut slot = row().w(16.0).h(16.0).center();
-    if let Some(c) = child {
-        slot = slot.child(c);
-    }
-    slot
-}
-
 /// Helper for a pressable row with hover/press overlays (not a kit Button).
 pub fn pressable_row(key: String, p: &Pal) -> El {
     row()

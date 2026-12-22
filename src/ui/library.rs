@@ -389,7 +389,6 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             .placeholder("Search title or channel\u{2026}")
             .label("Search library")
             .leading_icon(&widgets::SEARCH)
-            .clear_button()
             .width(None)
             .on_edit(|s: &mut AppState| &mut s.library_search)
             .build(k)
@@ -996,7 +995,6 @@ fn ungrouped_header(count: usize, k: &Kit, p: &Pal) -> El {
 fn track_row(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
     let selected = s.library_selection.contains(&t.id);
     let id = t.id;
-    let indicator = playing_indicator(s, t, p);
     let tag = kind_tag(t, k, p);
     let help = track_help(t);
     let label = drag_label(s, selected, &t.title);
@@ -1030,7 +1028,6 @@ fn track_row(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
         })
         .on_drag_payload(move |s: &AppState| Some(library_drag(s, id)))
         .drag_preview_label(label)
-        .child(indicator_slot(indicator))
         .child(cover_el(
             s.cover_for(t.id),
             Heights::COVER_LIST,
@@ -1121,19 +1118,27 @@ fn track_card(s: &AppState, t: &Track, k: &Kit, p: &Pal) -> El {
         })
         .on_drag_payload(move |s: &AppState| Some(library_drag(s, id)))
         .drag_preview_label(label)
-        .child(cover_el(
-            s.cover_for(t.id),
-            Heights::COVER_GRID,
-            Radius::MD,
-            k,
-            p,
-        ))
+        .child(
+            row()
+                .key(format!("lib-card-cover-{}", t.id))
+                .w_full()
+                .justify_center()
+                .child(cover_el(
+                    s.cover_for(t.id),
+                    Heights::COVER_GRID,
+                    Radius::MD,
+                    k,
+                    p,
+                )),
+        )
         .child(
             text(t.title.clone())
                 .key("title")
                 .font(k.ty.ui_medium)
                 .color(p.text)
-                .truncate()
+                .w_full()
+                .min_w(0.0)
+                .max_lines(2)
                 .help(t.title.clone()),
         )
         .child(meta)
