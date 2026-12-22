@@ -34,3 +34,22 @@ jobs:
       # OBS server; CI only verifies that it compiles. Live YouTube tests are ignored as well.
       - name: Compile end-to-end test
         run: cargo test --test mvp_flow --no-run
+
+  # OBS plugin host tests + plugin-tone + full plugin DLL compile/link check.
+  #
+  # The plugin host tests (protocol/framing/HELLO/STATE/AUDIO/ring/playout clock) and
+  # plugin-tone are pure host targets with no OBS dependency. To also compile-check every
+  # OBS plugin source and link the real plugin DLL without an OBS Studio installation on the
+  # runner, build.ps1 sparse-clones the OBS 33.0.3 libobs headers and generates a stub
+  # obs.lib from the explicit list of libobs symbols plugin.cpp imports (CI link-check only;
+  # release builds use the import library generated from the installed obs.dll). CTest runs
+  # plugin-tests.exe after the build.
+  plugin:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build plugin DLL (OBS 33 headers + stub obs.lib), plugin-tone and host tests; run CTest
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File plugin\build.ps1 -StubObsImportLib -BuildDir "$env:RUNNER_TEMP\omm-plugin-build"

@@ -11,38 +11,79 @@ This is the Phase 0 proof of concept specified in `docs/BACKLOG.md` §5:
 - Speaks protocol v1: `HELLO` (including its own `plugin_version` `0.1.0` and
   `protocol 1`), `STATE`, `AUDIO`, `CREDIT`, `STATUS`, `PING`/`PONG`.
 - Receives 48 kHz stereo f32 interleaved 480-frame packets (10 ms) into an 8-packet
-  ring and outputs 48 kHz stereo f32 **planar** audio to OBS at a 100 Hz monotonic grid
+  ring and outputs 48 kHz stereo f32 **planar** audio to OBS at a 100 Hz grid
   via `obs_source_output_audio`. Prefill is 2 packets (20 ms); underrun outputs silence.
+- Playout timestamps come from a resynchronizable 100 Hz `next_tick` clock fed by a fresh
+  monotonic reading after each wait: a stall over 20 ms resyncs the grid to real time so
+  later timestamps do not lag permanently. The playout wait uses a high-resolution
+  waitable timer (with a documented coarse-sleep fallback) instead of a busy-wait loop.
+- Pipe handles are closed only after all threads release the connection: writer failures
+  and teardown cancel pending overlapped I/O without closing a handle under a pending
+  read, then stop signals + thread joins finish before the handle closes.
 - Reconnects every 500 ms / 1 s when the app/pipe is absent.
 - Shows version, connection, buffer, underrun/overflow status in source Properties.
-- Uses overlapped Windows named-pipe I/O so reading and writing can run concurrently.
+- Uses overlapped Windows named-pipe I/O so reading and writing run concurrently.
 
-`plugin-tone.exe` is a throwaway Phase 0 test client: it opens the named-pipe server,
-performs the app side of the handshake and streams a 440 Hz stereo tone at 100 packets/s
-for the requested number of seconds (default 15).
+`plugin-tone.exe` is a Phase 0 host-side test client (no OBS headers): it opens the
+named-pipe server, performs the app side of the handshake (requires the plugin `HELLO`),
+and streams a 440 Hz stereo tone at 100 packets/s for the requested number of seconds
+(default 15, up to 300). A concurrent reader drains and validates the plugin's
+`HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR` frames; `CREDIT` frames provide flow control so
+long runs do not fill the plugin's outbound pipe buffer. It fails clearly on a missing or
+invalid `HELLO`, plugin `ERROR`, malformed frame, flow-control timeout, or write failure,
+and prints credit/status/PONG counts at the end. Shutdown cancels and drains the pending
+overlapped read, joins the reader, then closes the pipe handle.
+
+## Layout / testable units
+
+- `src/plugin.cpp` — OBS source, named-pipe receiver/writer threads, playout loop.
+- `src/protocol.h` — pure C++17 protocol v1 framing, `HELLO`/`STATE`/`AUDIO`/`CREDIT`/
+  `STATUS`/nonce codecs and validation (shared by plugin, tone client and tests).
+- `src/ring.h` — pure jitter ring with overflow-drop-oldest, 2-packet prefill and
+  underrun policy.
+- `src/playout.h` — pure 100 Hz `PlayoutClock` with stall resync.
+- `tests/plugin_tests.cpp` — host unit tests (`plugin-tests.exe`, run via CTest) covering
+  frame roundtrip and bad magic/protocol/oversize rejection, `HELLO`/`STATE`/`AUDIO`
+  validation (including non-finite sample sanitization), ring overflow/prefill/underrun,
+  and playout timestamp cadence + stall resync.
+- `tools/tone_client.cpp` — `plugin-tone.exe`, the Phase 0 flow-controlled test client.
 
 ## Build
 
-Prerequisites: OBS Studio 33+ installed (default `C:\Program Files\obs-studio`),
-Visual Studio 2022 with the C++ desktop workload, CMake (bundled with VS), Git, Python.
+Prerequisites for the full plugin: OBS Studio 33+ installed (default
+`C:\Program Files\obs-studio`), Visual Studio 2022 with the C++ desktop workload, CMake
+(bundled with VS), Git, Python.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File plugin\build.ps1
 ```
 
 `build.ps1` sparse-clones the OBS 33.0.3 `libobs` headers, generates `obs.lib` from the
-installed `obs.dll`, and builds with CMake into a temporary folder (default
-`%TEMP%\omm-plugin-build`). Override with:
+installed `obs.dll`, builds with CMake into a temporary folder (default
+`%TEMP%\omm-plugin-build`) and runs the host tests with CTest. Override with:
 
 ```powershell
 plugin\build.ps1 -ObsDir "C:\Program Files\obs-studio" -BuildDir "C:\temp\omm-plugin-build"
 ```
+
+Host-only build (no OBS install/headers; builds `plugin-tests` + `plugin-tone` and runs
+CTest):
+
+```powershell
+plugin\build.ps1 -HostTestsOnly -BuildDir "C:\temp\omm-plugin-host"
+```
+
+CI compile/link check without OBS: `-StubObsImportLib` sparse-clones the OBS 33.0.3
+headers and generates a stub `obs.lib` from the libobs symbols the plugin imports, then
+builds the DLL, tone client and tests and runs CTest. Release builds should still use the
+real installed `obs.dll` path.
 
 Outputs:
 
 - `layout\obs-music-manager\obs-music-manager.dll` — OBS 33 plugin payload
 - `bin\Release\obs-music-manager.dll` — the same plugin DLL
 - `bin\Release\plugin-tone.exe` — Phase 0 test tone client
+- `bin\Release\plugin-tests.exe` — host protocol/ring/playout tests
 
 Manual CMake build after preparing `OBS_INCLUDE_DIR` (OBS 33 `libobs` headers including
 `obs.h`/`obs-module.h`) and `OBS_IMPORT_LIB` (import library generated from `obs.dll`):
@@ -52,7 +93,12 @@ cmake -S plugin -B $env:TEMP\omm-plugin-build -G "Visual Studio 17 2022" -A x64 
   -DOBS_INCLUDE_DIR=C:\path\to\obs-studio\libobs `
   -DOBS_IMPORT_LIB=C:\path\to\obs.lib
 cmake --build $env:TEMP\omm-plugin-build --config Release
+ctest --test-dir $env:TEMP\omm-plugin-build -C Release --output-on-failure
 ```
+
+Pass `-DOMM_BUILD_OBS_PLUGIN=OFF` to build only `plugin-tone` and `plugin-tests` without
+OBS headers/import library. CI runs the host tests and the full plugin compile/link check
+in a separate `plugin` job in `.github/workflows/ci.yml`.
 
 ## Install (Phase 0 manual; later phases make this app-managed)
 
@@ -74,8 +120,10 @@ This PC was tested with a portable OBS 33.0.3 copy and the layout above.
    ```powershell
    plugin-tone.exe 10
    ```
-   It waits for the OBS plugin to connect, prints the plugin handshake version, and
-   streams a 440 Hz tone for 10 seconds.
+   It waits for the OBS plugin to connect, requires the plugin handshake `HELLO`, prints
+   version/status, and streams a 440 Hz tone for 10 seconds while draining plugin frames
+   (reports credits/status/PONGs). Long durations (`plugin-tone.exe 60` … `300`) are
+   supported.
 4. In OBS, record or use *Monitor and Output*; verify the source meter moves / the
    recording contains the 440 Hz tone.
 

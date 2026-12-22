@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,9 @@ struct Current {
     /// `Transition` sent, so `TrackEnded`/`DeviceError` can be matched to the
     /// voice the engine currently believes is loaded.
     voice_token: u64,
+    /// Cancellation token for this voice's source thread; set when the voice is
+    /// stopped, replaced or released so the decoder stops promptly and quietly.
+    cancel: Arc<AtomicBool>,
 }
 
 /// The voice currently loaded in the independent preview mixer (if any).
@@ -108,6 +111,8 @@ struct PreviewCurrent {
     generation: u64,
     /// Voice token mirrored from the preview mixer's `Play` counter.
     voice_token: u64,
+    /// Cancellation token for this preview's source thread.
+    cancel: Arc<AtomicBool>,
 }
 
 /// Which persisted documents need writing.
@@ -276,7 +281,7 @@ impl Engine {
 
         // --- output device selection (blocking; before the loop) ---
         let mut dirty = Dirty::default();
-        if settings.output_device.is_none() {
+        if !settings.output_device_selected && settings.output_device.is_none() {
             if let Some(dev) = audio::find_cable_render_device() {
                 settings.output_device = Some(dev.id);
                 settings.output_device_name = dev.name;
@@ -446,6 +451,11 @@ impl Engine {
         loop {
             crossbeam_channel::select! {
                 recv(self.cmd_rx) -> msg => match msg {
+                    Ok(Command::Shutdown { ack }) => {
+                        self.shutdown();
+                        let _ = ack.send(());
+                        return;
+                    }
                     Ok(cmd) => {
                         self.handle_command(cmd);
                         self.publish();
@@ -618,7 +628,9 @@ impl Engine {
     /// itself: `Play` replaces an active voice immediately and silently (no
     /// `TrackEnded`), and `SetDevice` drops it silently as well.
     fn release_voice(&mut self) {
-        self.current = None;
+        if let Some(cur) = self.current.take() {
+            cur.cancel.store(true, Ordering::Release);
+        }
         self.pending_source_error = None;
     }
 
@@ -635,7 +647,8 @@ impl Engine {
     /// Go silent for a scene switch: with a crossfade (`Some(ms)`, ms > 0) the
     /// active voice fades out over `ms` instead of the quick stop fade.
     fn silence_voice(&mut self, crossfade_ms: Option<u32>) {
-        if self.current.take().is_some() {
+        if let Some(cur) = self.current.take() {
+            cur.cancel.store(true, Ordering::Release);
             self.pending_source_error = None;
             let cmd = match crossfade_ms {
                 Some(ms) if ms > 0 => AudioCommand::FadeOut { duration_ms: ms },
@@ -995,7 +1008,8 @@ impl Engine {
                     }
                 }
             });
-        let rx = source::spawn_stream(input, start_ms, src_tx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx = source::spawn_stream_with_cancel(input, start_ms, src_tx, Arc::clone(&cancel));
 
         // Every `Play` or `Transition` sent opens a new engine-tracked voice and
         // carries the next monotonic token; the mixer assigns the same counter
@@ -1032,6 +1046,7 @@ impl Engine {
             base_offset_ms: start_ms,
             generation,
             voice_token,
+            cancel,
         });
         self.playback.state = if paused {
             PlayState::Paused
@@ -1226,6 +1241,8 @@ impl Engine {
             // ----- Settings & OBS -----
             Command::SetVolume(v) => self.cmd_set_volume(v),
             Command::UpdateSettings(settings) => self.cmd_update_settings(*settings),
+            // Intercepted by `Engine::run` so the loop can exit after acking.
+            Command::Shutdown { .. } => unreachable!("shutdown is handled in Engine::run"),
             Command::RefreshObsScenes => {
                 let _ = self.obs_cmd.send(ObsCommand::RefreshScenes);
             }
@@ -2115,7 +2132,9 @@ impl Engine {
         if let Some(tx) = self.preview_audio.take() {
             let _ = tx.send(AudioCommand::Shutdown);
         }
-        self.preview_current = None;
+        if let Some(cur) = self.preview_current.take() {
+            cur.cancel.store(true, Ordering::Release);
+        }
         self.preview = PreviewView::default();
         was_active
     }
@@ -2189,6 +2208,11 @@ impl Engine {
                 ytdlp: self.settings.ytdlp_path.clone(),
             },
         };
+        // A new preview replaces any active one: cancel the old source promptly
+        // before spawning the replacement.
+        if let Some(old) = self.preview_current.take() {
+            old.cancel.store(true, Ordering::Release);
+        }
         let Some(audio_tx) = self.ensure_preview_audio() else {
             self.stop_preview_internal();
             return;
@@ -2221,7 +2245,8 @@ impl Engine {
             );
             return;
         }
-        let rx = source::spawn_stream(input, 0, src_tx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx = source::spawn_stream_with_cancel(input, 0, src_tx, Arc::clone(&cancel));
 
         // One `Play` per preview start: mirrors the preview mixer's voice counter.
         self.next_preview_voice_token = self.next_preview_voice_token.wrapping_add(1);
@@ -2237,6 +2262,7 @@ impl Engine {
             track_id: id,
             generation,
             voice_token,
+            cancel,
         });
         self.preview = PreviewView {
             track_id: Some(id),
@@ -2295,6 +2321,14 @@ impl Engine {
             || old.obs_password != new.obs_password
             || old.obs_source_name != new.obs_source_name;
         let device_changed = old.output_device != new.output_device;
+        if device_changed {
+            // Choosing a device (including Windows default = None) is an explicit
+            // user choice that must persist across restarts.
+            new.output_device_selected = true;
+        } else {
+            // A settings echo or unrelated edit must not change the explicit flag.
+            new.output_device_selected = old.output_device_selected;
+        }
         let volume_changed = (old.volume - new.volume).abs() > f32::EPSILON;
         let preview_device_changed = old.preview_device != new.preview_device;
         let preview_volume_changed = (old.preview_volume - new.preview_volume).abs() > f32::EPSILON;
@@ -2337,6 +2371,7 @@ impl Engine {
             let paused = self.playback.state == PlayState::Paused;
             self.save_current_to_runtime();
             let resume = self.current.take().map(|cur| {
+                cur.cancel.store(true, Ordering::Release);
                 let position_ms = cur.base_offset_ms.saturating_add(self.frames_ms());
                 (cur.playlist_id, cur.track_id, position_ms)
             });
@@ -2531,7 +2566,9 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|cur| Some(cur.voice_token) == voice_token);
                 if matches_current {
-                    self.current.take();
+                    if let Some(cur) = self.current.take() {
+                        cur.cancel.store(true, Ordering::Release);
+                    }
                     self.pending_source_error = None;
                     self.clear_playback_track();
                     // Keep playlist_id / scene so a scene change, Next or unpause can
@@ -2643,6 +2680,7 @@ impl Engine {
         let Some(cur) = self.current.take() else {
             return;
         };
+        cur.cancel.store(true, Ordering::Release);
         if self.live_playlist_id() != Some(cur.playlist_id) {
             // Voice belongs to a playlist that is no longer live: stay silent.
             self.pending_source_error = None;
@@ -2735,6 +2773,10 @@ impl Engine {
                 let was_connected = self.obs.connected;
                 let reason_changed = self.obs.error.as_deref() != Some(reason.as_str());
                 self.obs.connected = false;
+                // Drop the stale scene view so the Scenes panel does not show
+                // old cards or a false LIVE scene while disconnected.
+                self.obs.scenes.clear();
+                self.obs.current_scene = None;
                 if was_connected || reason_changed {
                     self.obs.error = Some(reason.clone());
                     // Keep playing and keep `live_scene`: a reconnect that reports

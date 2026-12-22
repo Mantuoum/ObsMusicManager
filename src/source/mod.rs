@@ -4,6 +4,9 @@
 //! - `spawn_stream` starts a decoder thread that streams 48 kHz stereo f32 chunks
 //!   through a bounded channel (`StreamMsg::Chunk`), ending with `StreamMsg::End`.
 //!   Memory stays constant regardless of track length. It never buffers a whole track.
+//! - `spawn_stream_with_cancel` is the same, plus a cancellation token: setting it
+//!   stops the stream promptly and quietly (`StreamMsg::End`, no `SourceEvent::Failed`)
+//!   even while blocked waiting for yt-dlp pipe data.
 //! - `start_ms` skips that much decoded audio (resume support).
 //! - Failures are reported through `SourceEvent::Failed` (the stream still ends).
 //! - `resolve_youtube` / `find_ytdlp` are blocking helpers for worker threads.
@@ -24,9 +27,11 @@ mod ytdlp;
 mod testutil;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 
 use crate::audio::{StreamMsg, CHANNELS, CHUNK_FRAMES, SAMPLE_RATE};
 
@@ -35,6 +40,9 @@ use self::decode::Decoder;
 
 /// Chunks buffered between the decoder thread and the mixer (~170 ms at 48 kHz).
 const STREAM_CHANNELS: usize = 8;
+
+/// How long a bounded send waits before re-checking the cancellation token.
+const SEND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Debug)]
 pub enum StreamInput {
@@ -61,31 +69,58 @@ pub fn spawn_stream(
     start_ms: u64,
     events: Sender<SourceEvent>,
 ) -> Receiver<StreamMsg> {
+    spawn_stream_with_cancel(input, start_ms, events, Arc::new(AtomicBool::new(false)))
+}
+
+/// Like [`spawn_stream`], but stops promptly and quietly when `cancel` becomes `true`:
+/// the decoder loop and any blocked yt-dlp pipe read are abandoned, the child process is
+/// killed and reaped, no `SourceEvent::Failed` is emitted, and `StreamMsg::End` is sent.
+pub fn spawn_stream_with_cancel(
+    input: StreamInput,
+    start_ms: u64,
+    events: Sender<SourceEvent>,
+    cancel: Arc<AtomicBool>,
+) -> Receiver<StreamMsg> {
     let (tx, rx) = crossbeam_channel::bounded(STREAM_CHANNELS);
     let worker_tx = tx.clone();
     let worker_events = events.clone();
+    let worker_cancel = Arc::clone(&cancel);
     let spawned = std::thread::Builder::new()
         .name("obsmm-source".into())
         .spawn(move || {
-            let outcome = open_decoder(&input)
-                .and_then(|decoder| stream_decoder(decoder, start_ms, &worker_tx));
+            let outcome = if worker_cancel.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                open_decoder(&input, &worker_cancel).and_then(|decoder| {
+                    stream_decoder(decoder, start_ms, &worker_tx, &worker_cancel)
+                })
+            };
             if let Err(message) = outcome {
-                let _ = worker_events.send(SourceEvent::Failed { message });
+                // A cancelled stop/replace is neutral, never a playback failure.
+                if !worker_cancel.load(Ordering::Acquire) {
+                    let _ = worker_events.send(SourceEvent::Failed { message });
+                }
             }
-            // `End` follows success and failure alike; a dropped receiver makes this a no-op.
+            // `End` follows success, failure and cancellation alike; a dropped receiver
+            // makes this a no-op.
             let _ = worker_tx.send(StreamMsg::End);
         });
     if let Err(err) = spawned {
-        let _ = events.send(SourceEvent::Failed {
-            message: format!("Could not start the decoder thread: {err}"),
-        });
+        if !cancel.load(Ordering::Acquire) {
+            let _ = events.send(SourceEvent::Failed {
+                message: format!("Could not start the decoder thread: {err}"),
+            });
+        }
         let _ = tx.send(StreamMsg::End);
     }
     rx
 }
 
 /// Opens the decoder for a stream input (blocking; runs on the decoder thread).
-fn open_decoder(input: &StreamInput) -> Result<Decoder, String> {
+fn open_decoder(input: &StreamInput, cancel: &Arc<AtomicBool>) -> Result<Decoder, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("stream cancelled".into());
+    }
     match input {
         StreamInput::File { path } => Decoder::open_file(path),
         StreamInput::Youtube { url, ytdlp } => {
@@ -96,15 +131,26 @@ fn open_decoder(input: &StreamInput) -> Result<Decoder, String> {
             let exe = ytdlp::find_ytdlp(ytdlp).ok_or_else(|| {
                 "yt-dlp was not found; install it or set its path in Settings".to_string()
             })?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("stream cancelled".into());
+            }
             match ytdlp::resolve_stream(url, &exe) {
-                Ok(Some(stream)) => match Decoder::open_http(&stream.url, &stream.headers) {
-                    Ok(decoder) => Ok(decoder),
-                    // A direct URL can expire or be refused (403); fall back to piping yt-dlp's output.
-                    Err(direct_err) => open_youtube_pipe(url, &exe)
-                        .map_err(|pipe_err| format!("{pipe_err} (direct stream: {direct_err})")),
-                },
+                Ok(Some(stream)) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("stream cancelled".into());
+                    }
+                    match Decoder::open_http(&stream.url, &stream.headers) {
+                        Ok(decoder) => Ok(decoder),
+                        // A direct URL can expire or be refused (403); fall back to piping yt-dlp's output.
+                        Err(direct_err) => {
+                            open_youtube_pipe(url, &exe, cancel).map_err(|pipe_err| {
+                                format!("{pipe_err} (direct stream: {direct_err})")
+                            })
+                        }
+                    }
+                }
                 // yt-dlp resolved the track but exposed no plain HTTP(S) audio stream.
-                Ok(None) => open_youtube_pipe(url, &exe),
+                Ok(None) => open_youtube_pipe(url, &exe, cancel),
                 Err(message) => Err(message),
             }
         }
@@ -112,14 +158,20 @@ fn open_decoder(input: &StreamInput) -> Result<Decoder, String> {
 }
 
 /// Fallback: let yt-dlp download the selected audio to stdout and decode that.
-fn open_youtube_pipe(url: &str, exe: &Path) -> Result<Decoder, String> {
-    let pipe = ytdlp::YtdlpPipe::spawn(url, exe)?;
+fn open_youtube_pipe(url: &str, exe: &Path, cancel: &Arc<AtomicBool>) -> Result<Decoder, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("stream cancelled".into());
+    }
+    let pipe = ytdlp::YtdlpPipe::spawn(url, exe, Arc::clone(cancel))?;
     let tail = pipe.tail_handle();
     // `ReadOnlySource` is `Send + Sync`; the decoder thread is the pipe's only reader.
     let source: Box<dyn std::io::Read + Send + Sync> = Box::new(SyncPipe(Mutex::new(pipe)));
     match Decoder::open_readonly(source, Some("mp4")) {
         Ok(decoder) => Ok(decoder),
         Err(err) => {
+            if cancel.load(Ordering::Acquire) {
+                return Err("stream cancelled".into());
+            }
             let detail = ytdlp::pipe_tail(&tail);
             if detail.is_empty() {
                 Err(format!("YouTube audio stream failed: {err}"))
@@ -145,11 +197,12 @@ impl std::io::Read for SyncPipe {
 /// Decodes `decoder` into the bounded chunk channel, skipping the first
 /// `start_ms` of output (decode-and-discard; no seek or full buffer needed).
 ///
-/// Returns `Ok(())` at end of stream or once the receiver is gone.
+/// Returns `Ok(())` at end of stream, once the receiver is gone, or when cancelled.
 fn stream_decoder(
     mut decoder: Decoder,
     start_ms: u64,
     tx: &Sender<StreamMsg>,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mut to_skip: u64 = start_ms.saturating_mul(SAMPLE_RATE as u64) / 1000;
     let chunk_samples = CHUNK_FRAMES * CHANNELS;
@@ -157,39 +210,78 @@ fn stream_decoder(
     let mut block: Vec<f32> = Vec::new();
 
     loop {
-        block.clear();
-        if decoder.next_block(&mut block)? {
-            if !feed(&block, &mut to_skip, &mut staging, tx) {
-                return Ok(());
-            }
-            continue;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
         }
-        // End of stream: drain the resampler's interpolation tail.
         block.clear();
-        decoder.flush(&mut block);
-        let _ = feed(&block, &mut to_skip, &mut staging, tx);
-        break;
+        match decoder.next_block(&mut block) {
+            Ok(true) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if !feed(&block, &mut to_skip, &mut staging, tx, cancel) {
+                    return Ok(());
+                }
+            }
+            Ok(false) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                // End of stream: drain the resampler's interpolation tail.
+                block.clear();
+                decoder.flush(&mut block);
+                let _ = feed(&block, &mut to_skip, &mut staging, tx, cancel);
+                break;
+            }
+            Err(message) => {
+                // A read aborted by cancellation is a neutral stop, not a failure.
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                return Err(message);
+            }
+        }
     }
 
     // Flush the trailing partial chunk (whole stereo frames only).
-    let whole = staging.len() - staging.len() % CHANNELS;
-    if whole > 0 {
-        let _ = tx.send(StreamMsg::Chunk {
-            samples: staging[..whole].to_vec(),
-        });
+    if !cancel.load(Ordering::Acquire) {
+        let whole = staging.len() - staging.len() % CHANNELS;
+        if whole > 0 {
+            let _ = send_chunk(tx, staging[..whole].to_vec(), cancel);
+        }
     }
     Ok(())
 }
 
+/// Sends one chunk to the bounded channel while staying responsive to cancellation.
+/// Returns `false` if cancelled or the receiver is gone.
+fn send_chunk(tx: &Sender<StreamMsg>, samples: Vec<f32>, cancel: &AtomicBool) -> bool {
+    let mut msg = StreamMsg::Chunk { samples };
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.send_timeout(msg, SEND_POLL_INTERVAL) {
+            Ok(()) => return true,
+            Err(SendTimeoutError::Timeout(returned)) => msg = returned,
+            Err(SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 /// Skips, stages and sends `samples` as whole 1024-frame chunks (the final
 /// partial chunk is flushed by the caller). Returns `false` once the receiver
-/// is gone so the decoder thread can stop promptly.
+/// is gone or the stream is cancelled so the decoder thread can stop promptly.
 fn feed(
     samples: &[f32],
     to_skip: &mut u64,
     staging: &mut Vec<f32>,
     tx: &Sender<StreamMsg>,
+    cancel: &AtomicBool,
 ) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
     let mut rest = samples;
     if *to_skip > 0 {
         let frames = (rest.len() / CHANNELS) as u64;
@@ -205,7 +297,7 @@ fn feed(
     let mut offset = 0usize;
     while staging.len() - offset >= chunk_samples {
         let chunk = staging[offset..offset + chunk_samples].to_vec();
-        if tx.send(StreamMsg::Chunk { samples: chunk }).is_err() {
+        if !send_chunk(tx, chunk, cancel) {
             return false;
         }
         offset += chunk_samples;

@@ -273,6 +273,9 @@ fn scene_demo_settings_audio(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Audio);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.preview_volume = 0.5;
+    snap.settings.output_device = Some("demo-cable-input".into());
+    snap.settings.output_device_name = "CABLE Input (VB-Audio Virtual Cable)".into();
+    snap.settings.output_device_selected = true;
     s.last_snapshot = Arc::new(snap);
     s.devices = DeviceList::Loaded(vec![
         AudioDevice {

@@ -1288,8 +1288,14 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         }
         Some((library, playlists))
     });
-    assert_eq!(saved.0["version"], 5);
-    assert_eq!(saved.1["version"], 5);
+    assert_eq!(
+        saved.0["version"],
+        json!(obs_music_manager::storage::SCHEMA_VERSION)
+    );
+    assert_eq!(
+        saved.1["version"],
+        json!(obs_music_manager::storage::SCHEMA_VERSION)
+    );
     let saved_scene_a = saved.1["playlists"]
         .as_array()
         .unwrap()
@@ -1306,7 +1312,10 @@ fn mvp_local_flow_plays_pauses_resumes_setup_and_persists() {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .expect("settings.json must exist on disk");
-    assert_eq!(saved_settings["version"], 5);
+    assert_eq!(
+        saved_settings["version"],
+        json!(obs_music_manager::storage::SCHEMA_VERSION)
+    );
     assert_eq!(
         saved_settings["settings"]["obs_port"],
         json!(mock.port),

@@ -4,7 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::audio::{StreamMsg, CHANNELS, CHUNK_FRAMES, SAMPLE_RATE};
 use crossbeam_channel::Receiver;
@@ -236,7 +237,10 @@ pub fn collect_file(path: &Path, start_ms: u64) -> Collected {
 pub fn drain_decoder(decoder: Decoder, start_ms: u64, max_frames: usize) -> Collected {
     let (tx, rx) = crossbeam_channel::bounded::<StreamMsg>(8);
     let events = crossbeam_channel::never::<SourceEvent>();
-    let handle = std::thread::spawn(move || super::stream_decoder(decoder, start_ms, &tx));
+    let handle = std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        super::stream_decoder(decoder, start_ms, &tx, &cancel)
+    });
     let collected = collect_chunks(&rx, &events, max_frames);
     drop(rx);
     drop(events);
@@ -452,7 +456,10 @@ fn dropping_the_receiver_stops_the_decoder_promptly() {
     make_wav_44k_mono(&path, 30.0);
     let decoder = Decoder::open_file(&path).expect("open long wav");
     let (tx, rx) = crossbeam_channel::bounded::<StreamMsg>(8);
-    let handle = std::thread::spawn(move || super::stream_decoder(decoder, 0, &tx));
+    let handle = std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        super::stream_decoder(decoder, 0, &tx, &cancel)
+    });
     for _ in 0..2 {
         match rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(StreamMsg::Chunk { .. }) => {}
@@ -507,6 +514,70 @@ fn spawn_stream_reports_events_on_the_shared_channel() {
     assert!(collected.ended);
     assert_eq!(collected.failures.len(), 1);
     assert!(rx.recv().is_err(), "no messages may follow End");
+}
+
+#[test]
+fn cancelled_stream_stops_promptly_without_failure_event() {
+    let dir = TempDir::new("cancel-stream");
+    let path = dir.path().join("tone.wav");
+    make_wav_44k_mono(&path, 5.0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let rx = super::spawn_stream_with_cancel(
+        StreamInput::File { path },
+        0,
+        events_tx,
+        Arc::clone(&cancel),
+    );
+    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(StreamMsg::Chunk { .. }) => {}
+        other => panic!("expected a first chunk, got {other:?}"),
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let stopped_at = std::time::Instant::now();
+    let collected = collect_spawned(&rx, &events_rx);
+    assert!(
+        collected.ended,
+        "a cancelled stream must still end with End"
+    );
+    assert!(
+        collected.failures.is_empty(),
+        "cancellation must not emit a failure: {:?}",
+        collected.failures
+    );
+    assert!(
+        stopped_at.elapsed() < std::time::Duration::from_secs(2),
+        "cancellation took too long: {:?}",
+        stopped_at.elapsed()
+    );
+    assert!(
+        collected.frames < 5 * SAMPLE_RATE as usize,
+        "decoder kept reading the whole 5 s file after cancellation: {} frames",
+        collected.frames
+    );
+    assert!(rx.recv().is_err(), "no messages may follow End");
+}
+
+#[test]
+fn pre_cancelled_stream_ends_quietly_even_for_missing_input() {
+    let cancel = Arc::new(AtomicBool::new(true));
+    let (events_tx, events_rx) = crossbeam_channel::unbounded();
+    let rx = super::spawn_stream_with_cancel(
+        StreamInput::File {
+            path: PathBuf::from(r"Z:\definitely\missing\cancelled.wav"),
+        },
+        0,
+        events_tx,
+        cancel,
+    );
+    let collected = collect_spawned(&rx, &events_rx);
+    assert!(collected.ended);
+    assert_eq!(collected.frames, 0);
+    assert!(
+        collected.failures.is_empty(),
+        "pre-cancelled stream must not report a failure: {:?}",
+        collected.failures
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +707,8 @@ fn live_youtube_direct_http_decodes() {
 #[ignore = "live network: pipes a real YouTube video through yt-dlp (manual verification)"]
 fn live_youtube_pipe_fallback_decodes() {
     let exe = super::find_ytdlp("").expect("yt-dlp on PATH");
-    let decoder = super::open_youtube_pipe(LIVE_VIDEO, &exe).expect("open yt-dlp pipe");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let decoder = super::open_youtube_pipe(LIVE_VIDEO, &exe, &cancel).expect("open yt-dlp pipe");
     let target = 5 * SAMPLE_RATE as usize + 1;
     let collected = drain_decoder(decoder, 0, target);
     println!(

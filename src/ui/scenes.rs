@@ -145,7 +145,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
     for (i, scene) in matching.iter().enumerate() {
         let scene_name: String = (*scene).clone();
         let bound = playlist_for_scene(snap, Some(&scene_name));
-        let live = obs.current_scene.as_deref() == Some(scene_name.as_str());
+        let live = obs.connected && obs.current_scene.as_deref() == Some(scene_name.as_str());
         let selected = s.selected_scene.as_deref() == Some(scene_name.as_str());
 
         let select_scene_press = {

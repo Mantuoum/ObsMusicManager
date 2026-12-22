@@ -16,6 +16,10 @@
 #include <windows.h>
 #include <timeapi.h>
 
+#include "playout.h"
+#include "protocol.h"
+#include "ring.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -29,31 +33,20 @@
 #include <thread>
 #include <vector>
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace {
 
 constexpr const char *PLUGIN_VERSION = "0.1.0";
-constexpr uint16_t PROTOCOL_VERSION = 1;
+constexpr uint16_t PROTOCOL_VERSION = omm::PROTOCOL_VERSION;
 constexpr const char *PIPE_NAME = "\\\\.\\pipe\\obs-music-manager-audio-v1";
 constexpr const wchar_t *PIPE_NAME_W = L"\\\\.\\pipe\\obs-music-manager-audio-v1";
-constexpr uint32_t SAMPLE_RATE = 48000;
-constexpr uint16_t PACKET_FRAMES = 480;
-constexpr uint8_t CHANNELS = 2;
-constexpr uint8_t SAMPLE_FORMAT_F32_INTERLEAVED = 1;
-constexpr uint16_t RING_PACKETS = 8;
-constexpr uint32_t MAX_PAYLOAD = 16 * 1024;
-constexpr uint64_t TICK_NS = 10'000'000; // 10 ms / 480 frames at 48 kHz
-constexpr uint32_t TICK_BUDGET = 1000;   // STATUS every second
-
-enum FrameKind : uint16_t {
-	KIND_HELLO = 1,
-	KIND_ERROR = 2,
-	KIND_AUDIO = 3,
-	KIND_CREDIT = 4,
-	KIND_STATE = 5,
-	KIND_STATUS = 6,
-	KIND_PING = 7,
-	KIND_PONG = 8,
-};
+constexpr uint32_t SAMPLE_RATE = omm::SAMPLE_RATE;
+constexpr uint16_t PACKET_FRAMES = omm::PACKET_FRAMES;
+constexpr uint8_t CHANNELS = omm::CHANNELS;
+constexpr uint16_t RING_PACKETS = omm::RING_PACKETS;
 
 static std::string log_prefix()
 {
@@ -67,71 +60,22 @@ template<typename... Args> static void plugin_log(int level, const char *fmt, Ar
 	blog(level, "[obs-music-manager] %s", buf);
 }
 
-static void put_u8(std::vector<uint8_t> &out, uint8_t v)
+// Cancels and drains one overlapped operation. On stop/cancel/timeout the
+// specific operation is canceled and GetOverlappedResult(..., TRUE) waits for
+// it to complete before this returns, so no I/O is left pending on `ov`.
+static bool await_io(HANDLE h, HANDLE event, HANDLE stop_event, HANDLE cancel_event,
+		     DWORD timeout_ms, OVERLAPPED &ov, DWORD &transferred)
 {
-	out.push_back(v);
-}
-static void put_u16(std::vector<uint8_t> &out, uint16_t v)
-{
-	out.push_back(static_cast<uint8_t>(v & 0xff));
-	out.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
-}
-static void put_u32(std::vector<uint8_t> &out, uint32_t v)
-{
-	for (int i = 0; i < 4; ++i)
-		out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
-}
-static void put_u64(std::vector<uint8_t> &out, uint64_t v)
-{
-	for (int i = 0; i < 8; ++i)
-		out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
-}
-
-static bool get_u8(const std::vector<uint8_t> &in, size_t &off, uint8_t &v)
-{
-	if (off + 1 > in.size())
-		return false;
-	v = in[off++];
-	return true;
-}
-static bool get_u16(const std::vector<uint8_t> &in, size_t &off, uint16_t &v)
-{
-	if (off + 2 > in.size())
-		return false;
-	v = static_cast<uint16_t>(in[off]) | (static_cast<uint16_t>(in[off + 1]) << 8);
-	off += 2;
-	return true;
-}
-static bool get_u32(const std::vector<uint8_t> &in, size_t &off, uint32_t &v)
-{
-	if (off + 4 > in.size())
-		return false;
-	v = 0;
-	for (int i = 0; i < 4; ++i)
-		v |= static_cast<uint32_t>(in[off + i]) << (8 * i);
-	off += 4;
-	return true;
-}
-static bool get_u64(const std::vector<uint8_t> &in, size_t &off, uint64_t &v)
-{
-	if (off + 8 > in.size())
-		return false;
-	v = 0;
-	for (int i = 0; i < 8; ++i)
-		v |= static_cast<uint64_t>(in[off + i]) << (8 * i);
-	off += 8;
-	return true;
-}
-
-static bool await_io(HANDLE h, HANDLE event, HANDLE stop_event, DWORD timeout_ms,
-		     OVERLAPPED &ov, DWORD &transferred)
-{
-	HANDLE waits[2] = {event, stop_event ? stop_event : event};
-	const DWORD count = stop_event ? 2 : 1;
+	HANDLE waits[3];
+	DWORD count = 0;
+	waits[count++] = event;
+	if (stop_event)
+		waits[count++] = stop_event;
+	if (cancel_event)
+		waits[count++] = cancel_event;
 	const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, timeout_ms);
-	if (wr == WAIT_OBJECT_0) {
+	if (wr == WAIT_OBJECT_0)
 		return GetOverlappedResult(h, &ov, &transferred, FALSE) != FALSE;
-	}
 	CancelIoEx(h, &ov);
 	DWORD dummy = 0;
 	GetOverlappedResult(h, &ov, &dummy, TRUE);
@@ -139,7 +83,8 @@ static bool await_io(HANDLE h, HANDLE event, HANDLE stop_event, DWORD timeout_ms
 }
 
 static bool write_exact_ov(HANDLE h, HANDLE event, OVERLAPPED &ov, HANDLE stop_event,
-			   DWORD timeout_ms, const uint8_t *data, size_t len)
+			   HANDLE cancel_event, DWORD timeout_ms, const uint8_t *data,
+			   size_t len)
 {
 	size_t sent = 0;
 	while (sent < len) {
@@ -152,7 +97,7 @@ static bool write_exact_ov(HANDLE h, HANDLE event, OVERLAPPED &ov, HANDLE stop_e
 			const DWORD err = GetLastError();
 			if (err != ERROR_IO_PENDING)
 				return false;
-			if (!await_io(h, event, stop_event, timeout_ms, ov, n))
+			if (!await_io(h, event, stop_event, cancel_event, timeout_ms, ov, n))
 				return false;
 		}
 		if (n == 0)
@@ -163,7 +108,7 @@ static bool write_exact_ov(HANDLE h, HANDLE event, OVERLAPPED &ov, HANDLE stop_e
 }
 
 static bool read_exact_ov(HANDLE h, HANDLE event, OVERLAPPED &ov, HANDLE stop_event,
-			  uint8_t *data, size_t len)
+			  HANDLE cancel_event, uint8_t *data, size_t len)
 {
 	size_t got = 0;
 	while (got < len) {
@@ -176,7 +121,7 @@ static bool read_exact_ov(HANDLE h, HANDLE event, OVERLAPPED &ov, HANDLE stop_ev
 			const DWORD err = GetLastError();
 			if (err != ERROR_IO_PENDING)
 				return false;
-			if (!await_io(h, event, stop_event, INFINITE, ov, n))
+			if (!await_io(h, event, stop_event, cancel_event, INFINITE, ov, n))
 				return false;
 		}
 		if (n == 0)
@@ -186,99 +131,104 @@ static bool read_exact_ov(HANDLE h, HANDLE event, OVERLAPPED &ov, HANDLE stop_ev
 	return true;
 }
 
-static std::vector<uint8_t> frame_bytes(uint16_t kind, const std::vector<uint8_t> &payload)
-{
-	std::vector<uint8_t> out;
-	out.reserve(12 + payload.size());
-	out.push_back('O');
-	out.push_back('M');
-	out.push_back('M');
-	out.push_back('A');
-	out.push_back(static_cast<uint8_t>(PROTOCOL_VERSION & 0xff));
-	out.push_back(static_cast<uint8_t>((PROTOCOL_VERSION >> 8) & 0xff));
-	out.push_back(static_cast<uint8_t>(kind & 0xff));
-	out.push_back(static_cast<uint8_t>((kind >> 8) & 0xff));
-	const uint32_t len = static_cast<uint32_t>(payload.size());
-	for (int i = 0; i < 4; ++i)
-		out.push_back(static_cast<uint8_t>((len >> (8 * i)) & 0xff));
-	out.insert(out.end(), payload.begin(), payload.end());
-	return out;
-}
-
+// One named-pipe connection epoch. The handle is owned solely by this object
+// and is closed only in the destructor, which runs after every thread has
+// dropped its shared_ptr (so no overlapped I/O can still be pending). Writer
+// failures and teardown call cancel(): it marks the connection broken, wakes
+// waiters through cancel_event and cancels pending I/O via CancelIoEx without
+// closing the handle.
 struct PipeConn {
 	HANDLE h = INVALID_HANDLE_VALUE;
 	HANDLE read_event = nullptr;
 	HANDLE write_event = nullptr;
+	HANDLE cancel_event = nullptr;
 	OVERLAPPED read_ov = {};
 	OVERLAPPED write_ov = {};
 	std::mutex write_mu;
-	bool closed = false;
+	std::atomic<bool> cancelled{false};
 
 	explicit PipeConn(HANDLE handle) : h(handle)
 	{
 		read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		cancel_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	}
 
 	~PipeConn()
 	{
-		close();
+		// Last reference is gone: both threads are done with this connection,
+		// so it is safe to cancel any leftover I/O (defensive) and close.
+		if (h != INVALID_HANDLE_VALUE) {
+			CancelIoEx(h, nullptr);
+			CloseHandle(h);
+		}
 		if (read_event)
 			CloseHandle(read_event);
 		if (write_event)
 			CloseHandle(write_event);
+		if (cancel_event)
+			CloseHandle(cancel_event);
 	}
 
 	bool valid() const
 	{
-		return h != INVALID_HANDLE_VALUE && read_event && write_event;
+		return h != INVALID_HANDLE_VALUE && read_event && write_event && cancel_event;
+	}
+
+	void cancel()
+	{
+		cancelled.store(true);
+		if (cancel_event)
+			SetEvent(cancel_event);
+		if (h != INVALID_HANDLE_VALUE)
+			CancelIoEx(h, nullptr);
 	}
 
 	bool write(uint16_t kind, const std::vector<uint8_t> &payload, HANDLE stop_event)
 	{
-		if (payload.size() > MAX_PAYLOAD)
+		std::vector<uint8_t> bytes;
+		if (!omm::encode_frame(kind, payload, bytes))
 			return false;
-		const std::vector<uint8_t> bytes = frame_bytes(kind, payload);
 		std::lock_guard<std::mutex> lock(write_mu);
-		if (closed || !valid())
+		if (cancelled.load() || !valid())
 			return false;
-		return write_exact_ov(h, write_event, write_ov, stop_event, 200, bytes.data(),
-				      bytes.size());
-	}
-
-	bool read(uint16_t &kind, std::vector<uint8_t> &payload, HANDLE stop_event)
-	{
-		uint8_t hdr[12];
-		if (!valid() || !read_exact_ov(h, read_event, read_ov, stop_event, hdr, sizeof(hdr)))
+		if (!write_exact_ov(h, write_event, write_ov, stop_event, cancel_event, 200,
+				    bytes.data(), bytes.size())) {
+			// Mark broken and wake the receiver's pending read; do not close
+			// the handle here (another thread may be inside ReadFile).
+			cancelled.store(true);
+			if (cancel_event)
+				SetEvent(cancel_event);
+			if (h != INVALID_HANDLE_VALUE)
+				CancelIoEx(h, nullptr);
 			return false;
-		if (std::memcmp(hdr, "OMMA", 4) != 0)
-			return false;
-		const uint16_t proto = static_cast<uint16_t>(hdr[4]) |
-				       (static_cast<uint16_t>(hdr[5]) << 8);
-		if (proto != PROTOCOL_VERSION)
-			return false;
-		kind = static_cast<uint16_t>(hdr[6]) | (static_cast<uint16_t>(hdr[7]) << 8);
-		uint32_t len = 0;
-		for (int i = 0; i < 4; ++i)
-			len |= static_cast<uint32_t>(hdr[8 + i]) << (8 * i);
-		if (len > MAX_PAYLOAD)
-			return false;
-		payload.resize(len);
-		return len == 0 ||
-		       read_exact_ov(h, read_event, read_ov, stop_event, payload.data(), len);
-	}
-
-	void close()
-	{
-		std::lock_guard<std::mutex> lock(write_mu);
-		if (closed)
-			return;
-		closed = true;
-		if (h != INVALID_HANDLE_VALUE) {
-			CancelIoEx(h, nullptr);
-			CloseHandle(h);
-			h = INVALID_HANDLE_VALUE;
 		}
+		return true;
+	}
+
+	bool read(uint16_t &kind, std::vector<uint8_t> &payload, HANDLE stop_event,
+		  std::string *why = nullptr)
+	{
+		if (cancelled.load() || !valid())
+			return false;
+		uint8_t hdr[omm::FRAME_HEADER_BYTES];
+		if (!read_exact_ov(h, read_event, read_ov, stop_event, cancel_event, hdr,
+				   sizeof(hdr)))
+			return false;
+		omm::FrameHeader fh;
+		omm::DecodeError err = omm::DecodeError::None;
+		if (!omm::decode_header(hdr, sizeof(hdr), fh, &err)) {
+			if (why)
+				*why = omm::decode_error_text(err);
+			return false;
+		}
+		payload.resize(fh.length);
+		if (fh.length != 0 &&
+		    !read_exact_ov(h, read_event, read_ov, stop_event, cancel_event,
+				   payload.data(), fh.length))
+			return false;
+		kind = fh.kind;
+		return true;
 	}
 };
 
@@ -293,10 +243,7 @@ struct SourceData {
 	uint64_t connection_epoch = 0;
 
 	std::mutex ring_mu;
-	float ring[RING_PACKETS][PACKET_FRAMES * CHANNELS] = {};
-	int ring_head = 0;
-	int ring_count = 0;
-	bool prefill = false;
+	omm::PacketRing ring;
 
 	std::atomic<bool> app_hello{false};
 	std::atomic<bool> streaming{false};
@@ -336,50 +283,28 @@ static std::shared_ptr<PipeConn> current_conn(SourceData *d, uint64_t *epoch = n
 static void reset_ring(SourceData *d)
 {
 	std::lock_guard<std::mutex> lock(d->ring_mu);
-	d->ring_head = 0;
-	d->ring_count = 0;
-	d->prefill = false;
+	d->ring.reset();
 }
 
 static void push_audio(SourceData *d, const std::vector<uint8_t> &payload)
 {
-	size_t off = 0;
-	uint64_t seq = 0, sample_pos = 0;
-	uint16_t frames = 0, flags = 0;
-	if (!get_u64(payload, off, seq) || !get_u64(payload, off, sample_pos) ||
-	    !get_u16(payload, off, frames) || !get_u16(payload, off, flags))
+	omm::AudioPacket packet;
+	if (!omm::parse_audio(payload, packet))
 		return;
-	(void)seq;
-	(void)sample_pos;
-	(void)flags;
-	if (frames != PACKET_FRAMES)
-		return;
-	const size_t need = static_cast<size_t>(frames) * CHANNELS * sizeof(float);
-	if (off + need > payload.size())
-		return;
-	float samples[PACKET_FRAMES * CHANNELS];
-	std::memcpy(samples, payload.data() + off, need);
-	for (float &s : samples) {
-		if (!std::isfinite(s))
-			s = 0.0f;
+	bool overflowed = false;
+	{
+		std::lock_guard<std::mutex> lock(d->ring_mu);
+		overflowed = d->ring.push(packet.samples);
 	}
-	std::lock_guard<std::mutex> lock(d->ring_mu);
-	if (d->ring_count >= RING_PACKETS) {
-		// Drop oldest, keep latest.
-		d->ring_head = (d->ring_head + 1) % RING_PACKETS;
-		--d->ring_count;
+	if (overflowed)
 		d->overflows.fetch_add(1, std::memory_order_relaxed);
-	}
-	int tail = (d->ring_head + d->ring_count) % RING_PACKETS;
-	std::memcpy(d->ring[tail], samples, need);
-	++d->ring_count;
 	if (!d->first_audio_logged.exchange(true)) {
 		float peak = 0.0f;
-		for (float s : samples)
+		for (float s : packet.samples)
 			peak = std::max(peak, std::fabs(s));
 		plugin_log(LOG_INFO, "first AUDIO packet received (seq %llu, %u frames, peak %.4f)",
-			   static_cast<unsigned long long>(seq),
-			   static_cast<unsigned>(frames), peak);
+			   static_cast<unsigned long long>(packet.seq),
+			   static_cast<unsigned>(packet.frames), peak);
 	}
 }
 
@@ -392,71 +317,6 @@ static void note_error(SourceData *d, std::string message)
 	plugin_log(LOG_WARNING, "%s", message.c_str());
 }
 
-static bool parse_hello(const std::vector<uint8_t> &payload, uint8_t expected_role,
-			std::string &version_out, std::string &obs_out, std::string &why)
-{
-	size_t off = 0;
-	uint16_t protocol = 0;
-	uint8_t role = 0, channels = 0, format = 0, version_len = 0, obs_len = 0;
-	uint32_t sample_rate = 0;
-	uint16_t packet_frames = 0, reserved = 0;
-	if (!get_u16(payload, off, protocol) || !get_u8(payload, off, role) ||
-	    !get_u32(payload, off, sample_rate) || !get_u8(payload, off, channels) ||
-	    !get_u8(payload, off, format) || !get_u16(payload, off, packet_frames) ||
-	    !get_u16(payload, off, reserved) || !get_u8(payload, off, version_len)) {
-		why = "malformed HELLO";
-		return false;
-	}
-	(void)reserved;
-	if (protocol != PROTOCOL_VERSION) {
-		why = "protocol mismatch (expected " + std::to_string(PROTOCOL_VERSION) +
-		      ", got " + std::to_string(protocol) + ")";
-		return false;
-	}
-	if (role != expected_role) {
-		why = "wrong HELLO role";
-		return false;
-	}
-	if (sample_rate != SAMPLE_RATE || channels != CHANNELS || format != SAMPLE_FORMAT_F32_INTERLEAVED ||
-	    packet_frames != PACKET_FRAMES) {
-		why = "unsupported audio format (need 48000 Hz stereo f32 interleaved, 480-frame packets)";
-		return false;
-	}
-	if (off + version_len > payload.size()) {
-		why = "malformed HELLO version";
-		return false;
-	}
-	version_out.assign(reinterpret_cast<const char *>(payload.data() + off), version_len);
-	off += version_len;
-	if (!get_u8(payload, off, obs_len) || off + obs_len > payload.size()) {
-		why = "malformed HELLO obs version";
-		return false;
-	}
-	obs_out.assign(reinterpret_cast<const char *>(payload.data() + off), obs_len);
-	return true;
-}
-
-static std::vector<uint8_t> build_hello(uint8_t role, const std::string &version,
-					const std::string &obs_version)
-{
-	std::vector<uint8_t> p;
-	p.reserve(64);
-	put_u16(p, PROTOCOL_VERSION);
-	put_u8(p, role);
-	put_u32(p, SAMPLE_RATE);
-	put_u8(p, CHANNELS);
-	put_u8(p, SAMPLE_FORMAT_F32_INTERLEAVED);
-	put_u16(p, PACKET_FRAMES);
-	put_u16(p, 0);
-	uint8_t vlen = static_cast<uint8_t>(std::min<size_t>(version.size(), 255));
-	put_u8(p, vlen);
-	p.insert(p.end(), version.begin(), version.begin() + vlen);
-	uint8_t olen = static_cast<uint8_t>(std::min<size_t>(obs_version.size(), 255));
-	put_u8(p, olen);
-	p.insert(p.end(), obs_version.begin(), obs_version.begin() + olen);
-	return p;
-}
-
 static void receiver_thread(SourceData *d)
 {
 	bool first_attempt = true;
@@ -464,7 +324,7 @@ static void receiver_thread(SourceData *d)
 		HANDLE h = CreateFileW(PIPE_NAME_W, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
 				       OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
 		if (h == INVALID_HANDLE_VALUE) {
-			DWORD wait_ms = first_attempt ? 500 : 1000;
+			const DWORD wait_ms = first_attempt ? 500 : 1000;
 			first_attempt = false;
 			if (WaitForSingleObject(d->stop_event, wait_ms) == WAIT_OBJECT_0)
 				break;
@@ -475,7 +335,7 @@ static void receiver_thread(SourceData *d)
 		auto conn = std::make_shared<PipeConn>(h);
 		if (!conn->valid()) {
 			plugin_log(LOG_WARNING, "could not create pipe I/O events");
-			conn->close();
+			conn.reset();
 			if (WaitForSingleObject(d->stop_event, 1000) == WAIT_OBJECT_0)
 				break;
 			continue;
@@ -503,26 +363,29 @@ static void receiver_thread(SourceData *d)
 		while (WaitForSingleObject(d->stop_event, 0) != WAIT_OBJECT_0) {
 			uint16_t kind = 0;
 			std::vector<uint8_t> payload;
-			if (!conn->read(kind, payload, d->stop_event)) {
-				close_reason = "pipe closed or read error";
+			std::string read_why;
+			if (!conn->read(kind, payload, d->stop_event, &read_why)) {
+				close_reason = read_why;
 				break;
 			}
-			if (kind == KIND_HELLO) {
-				std::string version, obs_version, why;
-				if (!parse_hello(payload, 0, version, obs_version, why)) {
+			if (kind == omm::KIND_HELLO) {
+				omm::HelloInfo hello;
+				std::string why;
+				if (!omm::parse_hello(payload, omm::ROLE_APP, hello, why)) {
 					note_error(d, "HELLO rejected: " + why);
 					close_reason = why;
 					break;
 				}
 				{
 					std::lock_guard<std::mutex> lock(d->status_mu);
-					d->app_version = version;
-					d->app_obs_version = obs_version;
+					d->app_version = hello.version;
+					d->app_obs_version = hello.obs_version;
 				}
 				hello_seen = true;
 				d->app_hello.store(true);
 				plugin_log(LOG_INFO, "handshake ok: app version %s",
-					   version.empty() ? "(unknown)" : version.c_str());
+					   hello.version.empty() ? "(unknown)" :
+								   hello.version.c_str());
 				continue;
 			}
 			if (!hello_seen) {
@@ -531,7 +394,7 @@ static void receiver_thread(SourceData *d)
 				break;
 			}
 			switch (kind) {
-			case KIND_ERROR: {
+			case omm::KIND_ERROR: {
 				std::string msg(reinterpret_cast<const char *>(payload.data()),
 						payload.size());
 				if (msg.size() > 300)
@@ -540,45 +403,43 @@ static void receiver_thread(SourceData *d)
 				close_reason = "app error";
 				break;
 			}
-			case KIND_STATE: {
-				size_t off = 0;
-				uint8_t streaming = 0, route = 0;
-				uint16_t reserved = 0;
-				if (!get_u8(payload, off, streaming) || !get_u8(payload, off, route) ||
-				    !get_u16(payload, off, reserved)) {
+			case omm::KIND_STATE: {
+				omm::StateInfo state;
+				if (!omm::parse_state(payload, state)) {
 					note_error(d, "malformed STATE frame");
 					close_reason = "malformed STATE";
 					break;
 				}
-				d->state_route.store(route);
-				const bool was_streaming = d->streaming.exchange(streaming != 0 && route == 1);
-				if (was_streaming != d->streaming.load()) {
-					plugin_log(LOG_INFO, "app state: streaming=%s route=%u%s",
-						   d->streaming.load() ? "yes" : "no", route,
-						   route == 0 ? " (cable route)" : "");
+				d->state_route.store(state.route);
+				const bool was_streaming = d->streaming.exchange(state.streaming);
+				if (was_streaming != state.streaming) {
+					plugin_log(LOG_INFO,
+						   "app state: streaming=%s route=%u%s",
+						   state.streaming ? "yes" : "no", state.route,
+						   state.route == omm::ROUTE_CABLE ?
+							   " (cable route)" :
+							   "");
 				}
 				{
 					std::lock_guard<std::mutex> lock(d->ring_mu);
-					if (!d->streaming.load())
-						d->prefill = false;
+					d->ring.set_streaming(state.streaming);
 				}
 				break;
 			}
-			case KIND_AUDIO:
+			case omm::KIND_AUDIO:
 				push_audio(d, payload);
 				break;
-			case KIND_PING: {
-				size_t off = 0;
+			case omm::KIND_PING: {
 				uint64_t nonce = 0;
-				if (get_u64(payload, off, nonce)) {
+				if (omm::parse_nonce(payload, nonce)) {
 					d->ping_nonce.store(nonce);
 					d->ping_pending.store(true);
 				}
 				break;
 			}
-			case KIND_CREDIT:
-			case KIND_STATUS:
-			case KIND_PONG:
+			case omm::KIND_CREDIT:
+			case omm::KIND_STATUS:
+			case omm::KIND_PONG:
 				// Not sent by the app in protocol v1; ignore.
 				break;
 			default:
@@ -590,19 +451,23 @@ static void receiver_thread(SourceData *d)
 				break;
 		}
 
-		if (close_reason != "pipe closed or read error" && !close_reason.empty())
-			plugin_log(LOG_WARNING, "disconnected: %s", close_reason.c_str());
-		else
+		if (close_reason.empty() || close_reason == "pipe closed or read error")
 			plugin_log(LOG_INFO, "disconnected from app");
+		else
+			plugin_log(LOG_WARNING, "disconnected: %s", close_reason.c_str());
 
 		d->app_hello.store(false);
 		d->streaming.store(false);
+		// Wake the playout writer and make sure no write outlives this epoch.
+		// The handle stays open until the last shared_ptr (receiver or playout)
+		// releases it, so it is never closed with I/O still pending.
+		conn->cancel();
 		{
 			std::lock_guard<std::mutex> lock(d->conn_mu);
 			if (d->conn == conn)
 				d->conn.reset();
 		}
-		conn->close();
+		conn.reset();
 		reset_ring(d);
 		// Reconnect after 1 s; destroy wakes us via stop_event.
 		if (WaitForSingleObject(d->stop_event, 1000) == WAIT_OBJECT_0)
@@ -610,92 +475,132 @@ static void receiver_thread(SourceData *d)
 	}
 }
 
+// Waits until target_ns or stop_event. Uses a high-resolution waitable timer on
+// Windows 10 1803+ (same stop latency as a stop-event wait, sub-ms tick jitter,
+// no busy-wait). A coarse sleep fallback is kept only for systems where the
+// waitable timer cannot be created.
+static bool wait_until_tick(HANDLE stop_event, HANDLE timer, uint64_t target_ns)
+{
+	for (;;) {
+		if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0)
+			return false;
+		const uint64_t now = os_gettime_ns();
+		if (now >= target_ns)
+			return true;
+		const uint64_t remaining = target_ns - now;
+		if (timer) {
+			LARGE_INTEGER due;
+			// Relative due time in 100 ns units (negative), rounded up so the
+			// timer does not fire before the target tick.
+			const uint64_t units = (remaining + 99) / 100;
+			due.QuadPart = -static_cast<LONGLONG>(std::max<uint64_t>(units, 1));
+			if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+				return false;
+			HANDLE waits[2] = {stop_event, timer};
+			const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+			if (wr == WAIT_OBJECT_0 + 1)
+				continue;
+			return false;
+		}
+		const uint64_t wait_ms = remaining / 1'000'000ULL;
+		if (wait_ms > 0) {
+			const DWORD ms = static_cast<DWORD>(
+				std::min<uint64_t>(wait_ms, 0x7fffffffULL));
+			if (WaitForSingleObject(stop_event, ms) == WAIT_OBJECT_0)
+				return false;
+		} else {
+			// Coarse-timer fallback only: sleep the remaining sub-ms slice.
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
+		}
+	}
+}
+
 static void playout_thread(SourceData *d)
 {
 	const uint64_t base_ns = os_gettime_ns();
+	omm::PlayoutClock clock(base_ns);
 	uint64_t tick_count = 0;
-	uint64_t next_tick = base_ns;
 	uint64_t last_status_ns = base_ns;
 
 	uint64_t hello_sent_epoch = 0;
 	uint64_t credit_sent_epoch = 0;
-	std::vector<uint8_t> hello_payload =
-		build_hello(1, PLUGIN_VERSION, obs_get_version_string() ? obs_get_version_string() : "");
+	const std::vector<uint8_t> hello_payload =
+		omm::build_hello(omm::ROLE_PLUGIN, PLUGIN_VERSION,
+				 obs_get_version_string() ? obs_get_version_string() : "");
+
+	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+					      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+					      TIMER_ALL_ACCESS);
+	if (!timer)
+		timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
 
 	while (WaitForSingleObject(d->stop_event, 0) != WAIT_OBJECT_0) {
-		uint64_t now = os_gettime_ns();
-		if (now < next_tick) {
-			DWORD wait_ms = static_cast<DWORD>((next_tick - now) / 1'000'000ULL);
-			if (wait_ms > 0) {
-				if (WaitForSingleObject(d->stop_event, wait_ms) == WAIT_OBJECT_0)
-					break;
-			}
-			// Fine-sleep the remaining sub-millisecond/next few microseconds.
-			while (os_gettime_ns() < next_tick) {
-				if (WaitForSingleObject(d->stop_event, 0) == WAIT_OBJECT_0)
-					return;
-				std::this_thread::sleep_for(std::chrono::microseconds(200));
-			}
-		}
-		if (now > next_tick + 20'000'000ULL)
-			next_tick = now; // resync after a stall; never burst catch-up
+		if (!wait_until_tick(d->stop_event, timer, clock.target()))
+			break;
+
+		// Fresh clock read after the wait: timestamps follow a resynchronizable
+		// 100 Hz grid and recover alignment after a stall instead of lagging.
+		const uint64_t fresh_now = os_gettime_ns();
+		const uint64_t timestamp = clock.aim(fresh_now);
 
 		uint64_t epoch = 0;
 		auto conn = current_conn(d, &epoch);
-		bool handshake = d->app_hello.load();
+		const bool handshake = d->app_hello.load();
 
 		// HELLO: playout thread is the sole writer.
 		if (conn && handshake && hello_sent_epoch != epoch) {
-			const bool ok = conn->write(KIND_HELLO, hello_payload, d->stop_event);
-			plugin_log(ok ? LOG_INFO : LOG_WARNING, "plugin HELLO %s app (protocol %u, version %s)",
-				   ok ? "sent to" : "failed to send to", PROTOCOL_VERSION, PLUGIN_VERSION);
-			if (!ok)
-				conn->close();
+			const bool ok = conn->write(omm::KIND_HELLO, hello_payload,
+						    d->stop_event);
+			plugin_log(ok ? LOG_INFO : LOG_WARNING,
+				   "plugin HELLO %s app (protocol %u, version %s)",
+				   ok ? "sent to" : "failed to send to", PROTOCOL_VERSION,
+				   PLUGIN_VERSION);
 			hello_sent_epoch = epoch;
+			if (!ok) {
+				conn->cancel();
+				conn.reset();
+			}
 		}
 		// Initial CREDIT(8) once the app HELLO validates.
 		if (conn && handshake && credit_sent_epoch != epoch) {
-			std::vector<uint8_t> credit;
-			put_u16(credit, RING_PACKETS);
-			if (conn->write(KIND_CREDIT, credit, d->stop_event)) {
+			const std::vector<uint8_t> credit =
+				omm::build_credit(RING_PACKETS);
+			if (conn->write(omm::KIND_CREDIT, credit, d->stop_event)) {
 				credit_sent_epoch = epoch;
 			} else {
-				conn->close();
+				conn->cancel();
+				conn.reset();
 			}
 		}
 		// PONG
 		if (conn && d->ping_pending.exchange(false)) {
-			std::vector<uint8_t> pong;
-			put_u64(pong, d->ping_nonce.load());
-			if (!conn->write(KIND_PONG, pong, d->stop_event))
-				conn->close();
+			const std::vector<uint8_t> pong =
+				omm::build_nonce_frame(d->ping_nonce.load());
+			if (!conn->write(omm::KIND_PONG, pong, d->stop_event)) {
+				conn->cancel();
+				conn.reset();
+			}
 		}
 
 		// Pull one packet or produce silence.
 		bool have_packet = false;
 		float samples[PACKET_FRAMES * CHANNELS] = {};
 		const bool streaming = conn && handshake && d->streaming.load();
-		if (streaming) {
+		{
 			std::lock_guard<std::mutex> lock(d->ring_mu);
-			if (!d->prefill) {
-				if (d->ring_count >= 2)
-					d->prefill = true;
-			}
-			if (d->prefill && d->ring_count > 0) {
-				std::memcpy(samples, d->ring[d->ring_head], sizeof(samples));
-				d->ring_head = (d->ring_head + 1) % RING_PACKETS;
-				--d->ring_count;
+			const omm::PacketRing::Tick tick = d->ring.tick(streaming, samples);
+			if (tick == omm::PacketRing::Tick::Packet) {
 				have_packet = true;
-			} else if (d->prefill && d->ring_count == 0) {
-				d->prefill = false;
+			} else if (tick == omm::PacketRing::Tick::Underrun) {
 				d->underruns.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
 		if (have_packet && conn) {
-			std::vector<uint8_t> credit;
-			put_u16(credit, 1);
-			if (!conn->write(KIND_CREDIT, credit, d->stop_event))
-				conn->close();
+			const std::vector<uint8_t> credit = omm::build_credit(1);
+			if (!conn->write(omm::KIND_CREDIT, credit, d->stop_event)) {
+				conn->cancel();
+				conn.reset();
+			}
 		}
 
 		if (have_packet) {
@@ -722,32 +627,34 @@ static void playout_thread(SourceData *d)
 		audio.speakers = SPEAKERS_STEREO;
 		audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
 		audio.samples_per_sec = SAMPLE_RATE;
-		audio.timestamp = base_ns + tick_count * TICK_NS;
+		audio.timestamp = timestamp;
 		obs_source_output_audio(d->source, &audio);
 		d->frames_emitted.fetch_add(PACKET_FRAMES, std::memory_order_relaxed);
 
 		++tick_count;
-		next_tick += TICK_NS;
 
 		// STATUS ~1 Hz and on connection changes.
-		now = os_gettime_ns();
-		if (conn && now - last_status_ns >= 1'000'000'000ULL) {
-			last_status_ns = now;
-			uint16_t buffered = 0;
+		const uint64_t after_ns = os_gettime_ns();
+		if (conn && after_ns - last_status_ns >= 1'000'000'000ULL) {
+			last_status_ns = after_ns;
+			omm::StatusInfo status;
 			{
 				std::lock_guard<std::mutex> lock(d->ring_mu);
-				buffered = static_cast<uint16_t>(d->ring_count);
+				status.buffered = static_cast<uint16_t>(d->ring.buffered());
 			}
-			std::vector<uint8_t> status;
-			put_u16(status, buffered);
-			put_u16(status, RING_PACKETS);
-			put_u32(status, d->underruns.load());
-			put_u32(status, d->overflows.load());
-			put_u32(status, 0);
-			if (!conn->write(KIND_STATUS, status, d->stop_event))
-				conn->close();
+			status.capacity = RING_PACKETS;
+			status.underruns = d->underruns.load();
+			status.overflows = d->overflows.load();
+			status.reserved = 0;
+			const std::vector<uint8_t> bytes = omm::build_status(status);
+			if (!conn->write(omm::KIND_STATUS, bytes, d->stop_event)) {
+				conn->cancel();
+				conn.reset();
+			}
 		}
 	}
+	if (timer)
+		CloseHandle(timer);
 }
 
 // ---------------------------------------------------------------------------
@@ -784,14 +691,20 @@ static void source_destroy(void *data)
 	if (d->stop_event)
 		SetEvent(d->stop_event);
 	{
+		// Wake pending pipe I/O without closing the handle; the handle closes
+		// when the joined threads drop their shared_ptr references.
 		auto conn = current_conn(d);
 		if (conn)
-			conn->close();
+			conn->cancel();
 	}
 	if (d->receiver.joinable())
 		d->receiver.join();
 	if (d->playout.joinable())
 		d->playout.join();
+	{
+		std::lock_guard<std::mutex> lock(d->conn_mu);
+		d->conn.reset();
+	}
 	if (d->stop_event)
 		CloseHandle(d->stop_event);
 	delete d;
@@ -839,7 +752,7 @@ static obs_properties_t *source_get_properties(void *data)
 		int buffered = 0;
 		{
 			std::lock_guard<std::mutex> lock(d->ring_mu);
-			buffered = d->ring_count;
+			buffered = d->ring.buffered();
 		}
 		info += "Streaming: " + std::string(d->streaming.load() ? "yes" : "no") +
 			std::string("  |  Buffered: ") + std::to_string(buffered) + "/" +

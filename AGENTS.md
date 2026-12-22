@@ -32,16 +32,20 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `cargo test core::`, `cargo test storage::`.
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
-  (1 ignored = YouTube through the core) + doc tests. Latest verified count (after the UI
-  fix round + F-01 Phase 0): **477 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1
-  passed (1 ignored)** + doc tests 0; verify again and read the latest count in `plan.md`
-  when it changes.
+  (1 ignored = YouTube through the core) + doc tests. Latest verified count (after the
+  Critic-fix round + F-01 Phase 0 hardening): **494 lib passed (5 ignored live)** +
+  **`tests/mvp_flow.rs` 1 passed (1 ignored)** + doc tests 0; verify again and read the
+  latest count in `plan.md` when it changes.
   `mvp_flow` needs VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
   `cargo test --lib source:: -- --ignored --nocapture`.
-- CI: `.github/workflows/ci.yml` (Windows, push/PR) runs `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, `cargo test --lib`, `cargo test --doc` and
-  compiles `mvp_flow` only (`cargo test --test mvp_flow --no-run`) — never runs live audio.
+- CI: `.github/workflows/ci.yml` (Windows, push/PR) has the Rust job (runs
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --lib`,
+  `cargo test --doc`, compiles `mvp_flow` only via `cargo test --test mvp_flow --no-run` —
+  never runs live audio) plus a separate `plugin` job (windows-latest: sparse-clones OBS
+  33.0.3 headers, `plugin\build.ps1 -StubObsImportLib` generates a stub `obs.lib` from the
+  plugin's imported libobs symbols, builds the full DLL + `plugin-tone` + `plugin-tests`,
+  runs CTest).
   Local headless UI smoke: `powershell -ExecutionPolicy Bypass -File scripts\ui-smoke.ps1`
   (fresh temp config per run; demo scenes at 1280×800 and 960×600; checks PNGs and tree keys;
   currently 22/22 checks).
@@ -109,10 +113,31 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `OBS_SOURCE_AUDIO`/`obs_source_output_audio`, named-pipe client
   `\\.\pipe\obs-music-manager-audio-v1`, protocol v1) plus `plugin/tools/tone_client.cpp`
   (`plugin-tone.exe` test client) — GPL-2.0-or-later, own `plugin/LICENSE`, not linked into
-  the MIT app. Build: `powershell -ExecutionPolicy Bypass -File plugin\build.ps1`
+  the MIT app. `.cpp` is split with pure C++17 helpers `plugin/src/{protocol.h, ring.h,
+  playout.h}` shared by plugin, tone client and `plugin/tests/plugin_tests.cpp`
+  (`plugin-tests.exe`, **1175 checks**, CTest target `plugin_tests`): framing/HELLO/STATE/
+  AUDIO validation incl. NaN/Inf sanitization, CREDIT/STATUS/nonce, ring overflow/prefill/
+  underrun, playout cadence/stall resync. Playout uses a resynchronizable 100 Hz
+  `PlayoutClock` fed by a fresh `os_gettime_ns()` after each wait and a high-resolution
+  waitable timer (coarse-sleep fallback only; no busy loop); a >20 ms stall resyncs the
+  grid. Pipe lifetime is safe: handle closed only in `destroy` after all threads release
+  the connection; `cancel()` sets the cancelled token + separate `cancel_event` +
+  `CancelIoEx` without closing handles; overlapped awaits cancel their specific OVERLAPPED
+  and wait `GetOverlappedResult(..., TRUE)`; writer failures cancel instead of closing;
+  `source_destroy` signals stop, cancels, joins receiver + playout, then releases/closes.
+  `plugin-tone` runs a concurrent reader draining/validating HELLO/CREDIT/STATUS/PONG/ERROR,
+  uses `CREDIT` frames for flow control (2 s timeout), sends PING and validates PONG, and
+  cleans up/joins before closing; default 15 s, up to 300 s (tested against a mock plugin
+  for 5 s and 60 s: 6000 packets/CREDIT + 59 STATUS + 1 PONG).
+  Build: `powershell -ExecutionPolicy Bypass -File plugin\build.ps1`
   (VS2022 C++ workload + CMake + Git + installed OBS 33+; sparse-clones OBS 33.0.3 libobs
   headers, generates `obs.lib` from installed `obs.dll`, builds into `%TEMP%\omm-plugin-build`
-  by default with `-ObsDir`/`BuildDir` overrides). Manual install targets:
+  by default with `-ObsDir`/`BuildDir` overrides; runs CTest). Flags: `-HostTestsOnly`
+  (CMake `OMM_BUILD_OBS_PLUGIN=OFF`, builds only `plugin-tests` + `plugin-tone`, no OBS
+  SDK) and `-StubObsImportLib` (CI path: generates a stub `obs.lib` from the imported
+  libobs symbols and builds the full DLL + tone + tests). Verified locally: host-only
+  build, full OBS 33 build via installed `obs.dll`, stub-OBS build, CTest 1/1, and a full
+  dumpbin symbol check. Manual install targets:
   `C:\ProgramData\obs-studio\plugins\obs-music-manager\` or
   `<portable OBS>\plugins\obs-music-manager\` (restart OBS to load/reload). Verified E2E on a
   portable OBS 33.0.3 copy (6 s recording of the tone, no WASAPI/cable path). **Phases 1–4 are
@@ -137,7 +162,15 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `builtin_palette`). Core must never depend on `ui`. UI startup uses `CoreHandle`'s
   `Condvar`-based `wait_for_first_snapshot` instead of busy-polling; hiding to the tray (or
   starting minimized) calls `EmptyWorkingSet` to trim resident pages while playback and the
-  engine keep running.
+  engine keep running. **Shutdown:** `Command::Shutdown { ack }` runs `Engine::shutdown()`
+  (flush pending debounced saves, cancel/stop main + preview voices, send audio/OBS
+  `Shutdown`), acknowledges on `ack` and exits the loop; `CoreHandle::shutdown(timeout)` is
+  serialized and remembers a completed handshake so repeated calls return promptly. UI
+  `AppState::flush_and_shutdown` saves layout + calls `handle.shutdown(2 s)` on File → Exit,
+  Ctrl+Q/quit shortcut, window close when not hiding to tray, tray Exit and `on_quit`;
+  minimize-to-tray/close-to-tray only saves layout and keeps core/playback running.
+  `ui/mod.rs::save_layout` writes `config/dock_layout.json` synchronously and atomically
+  (sibling temp + rename); `reset_docks` removes it synchronously — no detached threads.
 - **Threads:** Rune UI thread; core engine thread (owns all state; crossbeam `select!` over
   commands, internal events and a 250 ms tick; debounced atomic saves); `obsmm-mixer` +
   `obsmm-render` (WASAPI); one decoder thread per playing track; obs worker thread
@@ -178,8 +211,13 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `Track is no longer in the library`, `Preview failed for "<title>": <message>`,
   `Preview unavailable: <message>`). The UI polls the history, shows each new `seq` once as the
   matching toast kind, and queues toasts instead of overwriting a visible one. Changing
-  `settings.output_device` sends `AudioCommand::SetDevice` and resolves
-  its name on `omm-devices`; a later reply is ignored if the selection changed again.
+  `settings.output_device` sends `AudioCommand::SetDevice`, sets
+  `settings.output_device_selected = true` (changing to Windows default `None` too), and
+  resolves its name on `omm-devices`; unchanged echoes/other edits keep the flag; a later
+  reply is ignored if the selection changed again. `ObsEvent::Disconnected` clears
+  `obs.scenes`/`obs.current_scene` (no stale scene cards/false LIVE badge; UI LIVE also
+  requires `obs.connected`) while retaining `live_scene`/playback/voice; reconnect
+  repopulates. `demo-settings-audio` sets CABLE Input selected with a matching device name.
 - **Test layout:** engine unit tests live in `src/core/engine/tests.rs`; mixer tests in
   `src/audio/mixer/tests.rs`. Covers/source test fixtures use portable `std::env::temp_dir()`
   roots (no machine-specific paths).
@@ -264,11 +302,21 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   webm/opus; an Opus/WebM-only video fails with the clear error
   `No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)`. yt-dlp
   dump-JSON/resolve calls are timeout-bounded (`run_bounded`/`run_dump_json_timeout`; child
-  killed on expiry with `yt-dlp did not respond within <N>s`). yt-dlp is external (not bundled); Settings →
+  killed on expiry with `yt-dlp did not respond within <N>s`); every yt-dlp network command
+  (dump-JSON and stdout pipe) passes `--socket-timeout 20`. yt-dlp is external (not bundled); Settings →
   YouTube auto-installs the official Windows release to `config/tools/yt-dlp.exe` and sets
   `settings.ytdlp_path`.
+  **Source cancellation:** `source::spawn_stream_with_cancel(input, start_ms, events,
+  cancel: Arc<AtomicBool>)` (existing `spawn_stream` delegates with a never-set token) lets
+  the engine store a fresh token per main/preview voice and set it on stop/replace/device
+  change/failure/preview stop/replace. A cancelled stream ends promptly and quietly
+  (`StreamMsg::End`, no `SourceEvent::Failed`, no failure toast); bounded-channel sends use
+  `send_timeout` polling so blocked sends stop promptly on cancel/receiver drop. On Windows
+  `YtdlpPipe::read` polls `PeekNamedPipe` (5 ms) checking the token; broken pipe → EOF;
+  cancellation aborts; `Drop` closes stdout, kills and waits the child, and joins the
+  stderr drain.
 - **Storage** (`src/storage/`): `settings.json`, `library.json`, `playlists.json` in config
-  dir, `{ "version": 5, ... }` (`SCHEMA_VERSION = 5`), atomic tmp → rotate valid main to
+  dir, `{ "version": 6, ... }` (`SCHEMA_VERSION = 6`), atomic tmp → rotate valid main to
   `.bak` → rename; corrupt main moved to `.corrupt` then `.bak` tried; a file with
   `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never
   overwritten or rotated over a good `.bak`); normalize on load. One playlist per scene:
@@ -277,7 +325,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   if the scene is missing. Settings include `library_view`/`playlist_view`
   (`ItemView::List` default), `item_scale` (`ItemScale::Mid` default; Small/Mid/Large
   serialized `small`/`mid`/`large`, factors 0.85/1.0/1.25, one shared preset for both
-  panels), `preview_device` (`Option<String>`, `None` = Windows system default output),
+  panels), `output_device_selected` (`#[serde(default)]` false; fresh settings with
+  `selected=false, output_device=None` auto-select CABLE at startup; changing
+  `output_device` sets true and persists including Windows default `None`; echoes/other
+  edits keep the flag), `preview_device` (`Option<String>`, `None` = Windows system default output),
   `preview_device_name` (friendly name, empty for default), `preview_volume` (0.5 default,
   0..=1), `scene_transition`
   (`SceneTransition::Crossfade` default), `scene_transition_ms` (0..=2000, default 500,
@@ -292,9 +343,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   Global Play/Pause). `Settings::normalize` trims `preview_device`/`preview_device_name`,
   collapses a blank `preview_device` to `None`, resets non-finite `preview_volume` to 0.5
   and clamps it to 0..=1.
-  Schema change = bump `SCHEMA_VERSION` + load old files (v1/v2/v3/v4 load with defaults for
-  new fields and playlist name = scene; v4 added `item_scale = mid`; v5 added
-  `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`).
+  Schema change = bump `SCHEMA_VERSION` + load old files (v1/v2/v3/v4/v5 load with defaults
+  for new fields and playlist name = scene; v4 added `item_scale = mid`; v5 added
+  `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`; v6 added
+  `output_device_selected = false` so legacy `output_device: null` is not explicit).
   **Custom themes** (`config/themes/{id}.json`): core-owned file I/O
   (`storage::{load_custom_themes, import_custom_theme, delete_custom_theme,
   create_custom_theme_template}`); same template as built-ins (`name` optional + `light` +
@@ -366,7 +418,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   the **obs-websocket** version from the Hello frame (not the OBS Studio version): UI shows
   status bar `OBS connected · WebSocket {version}`, Settings → OBS and Log
   `Connected to OBS (WebSocket {version})`; demo log fixture `Connected to OBS (WebSocket
-  5.5.0)`. `SetupSource` is
+  5.5.0)`. `ObsEvent::Disconnected` clears `obs.scenes`/`obs.current_scene` so stale scene
+  cards/false LIVE badge disappear (`scenes.rs` LIVE also requires `obs.connected`) while
+  `live_scene`/playback continue; reconnect repopulates. `SetupSource` is
   idempotent: ensure `wasapi_input_capture` input named `source_name` with the capture
   endpoint (`CABLE Output`) id, monitor type NONE, and make it an **enabled** scene item in
   every scene (OBS only mixes sources present in the active scene); an existing disabled
@@ -466,6 +520,14 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     (unit-tested); light semantic inks (`accent_text`, `purple_text`, `amber_text`,
     `red_text`) also meet AA on light surfaces; Latte `text #3A3D52`, `muted #414459`,
     `faint #484B62`.
+  - **Settings drafts & transport scrub**: draft inputs (`obs_host`/`obs_port`/
+    `obs_password`/`obs_source`/`ytdlp`) sync via `DraftBaseline` + `sync_draft_texts`:
+    first sync populates all; later snapshots update only an unfocused draft whose saved
+    value changed; focused drafts preserved while baseline advances, so multi-field edits
+    survive playback/retry snapshots. Transport seek display uses `ScrubOverride
+    { track_id, target_ms }` + `scrub_should_clear`: cleared when playback stops/fails
+    (not Playing/Paused), track changes/disappears, or position is within 1500 ms of the
+    target. Log dialog body is padded (`body_padded(true)`).
   - **Engine notices**: `poll` reads `Snapshot.notice` plus the bounded
     `Snapshot.recent_notices` history (latest 8, oldest→newest); each new `seq` shows once
     via the matching toast kind
@@ -520,7 +582,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   don't remove it. Tray (Show/Hide, Play/Pause, Exit) + `keep_running` + close-to-tray when
   `minimize_to_tray`, single instance (`dev.obsmm.obsmusicmanager`), start-minimized. Headless
   `--scene demo*` scenes freeze on `Snapshot::demo()`; a normal run follows the live core.
-  `ui/` also reads/writes `config/dock_layout.json` (the one exception to UI-never-touches-files).
+  `ui/` also reads/writes `config/dock_layout.json` (the one exception to UI-never-touches-files;
+  saved synchronously + atomically, Reset docks removes it synchronously).
   The Settings → Audio device list is fetched lazily on opening that tab / Refresh devices
   (`spawn_devices`), not from the first poll; the same list feeds both the OBS output
   device picker and the Library preview device picker.
@@ -544,7 +607,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   deterministic styles from source identity + title, generated on demand, never written to
   `config/covers/`; real art preferred/cached; demo fixtures share the generator); one
   universal item-scale preset (Small 0.85 / Mid 1.0 /
-  Large 1.25, default Mid, current schema v5) via ItemMetrics;
+  Large 1.25, default Mid, current schema v6) via ItemMetrics;
   multi-select + library groups; import files/folders/drag-drop as path-only references
   scanned on `omm-import` with local durations probed by `local_audio_duration_ms` (`lofty`
   tags + Symphonia container probe fallback, e.g. `.mkv`; backfilled on startup);
@@ -574,8 +637,15 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   New group/Delete and playlist keyboard reorder Alt+↑/Alt+↓; lazy audio-device
   enumeration, `CoreHandle::wait_for_first_snapshot` and `EmptyWorkingSet` on hide/start-minimized;
   yt-dlp auto-installs to
-  `config/tools/yt-dlp.exe` and is never bundled; schema v5 with future-version
-  quarantine; release exe GUI subsystem (no console).
+  `config/tools/yt-dlp.exe` and is never bundled; schema v6 with future-version
+  quarantine; explicit persisted output device selection (`output_device_selected`,
+  schema v6: fresh defaults auto-select CABLE, choosing Windows default survives restart);
+  OBS disconnect clears stale scenes/current scene; deterministic exit (`Command::Shutdown`
+  ack handshake flushing saves, stopping voices/preview/workers; UI `flush_and_shutdown` on
+  real quit paths) + synchronous atomic layout saves; source cancellation tokens
+  (`spawn_stream_with_cancel`, cancellable yt-dlp pipe reads, `--socket-timeout 20`);
+  Settings draft baseline preserving multi-field edits; track-scoped `ScrubOverride`;
+  release exe GUI subsystem (no console).
 - One decision, one place: `playback` rules in `core/player.rs`, playlist auto-creation
   and normalization in `core/playlists.rs`, local duration probing in
   `core::library::local_audio_duration_ms` (+ `source::probe_file_duration_ms`), storage

@@ -17,7 +17,7 @@ work and remain fixed. F-14 (themes) is **delivered** in the MVP (review round 3
 five built-in palettes plus custom themes loaded from `config/themes/{id}.json` using the
 same token template (import/template/reload/delete in Settings → Appearance). F-09 was
 expanded into **F-24** (per-track + per-scene volume; spec in §4 below) and is not
-implemented yet — the schema is now **v5**, so F-24's data bump will be **v6**.
+implemented yet — the schema is now **v6**, so F-24's data bump will be **v7**.
 
 Review round 4 delivered **F-25 universal item scaling** (schema v4: one `settings.item_scale`
 preset **Small / Mid / Large**, default Mid, factors 0.85 / 1.0 / 1.25, edited with one
@@ -39,7 +39,12 @@ screen-reader/full-a11y audit work.
 F-01 (native OBS audio source plugin) is **in progress: Phase 0 proof complete (2026-12-22)**.
 The separate GPL-2.0-or-later C++17 plugin in `plugin/` plus its `plugin-tone.exe` test client
 were built and verified end-to-end on a portable OBS 33.0.3 copy (source loaded, protocol v1
-named-pipe handshake, 440 Hz tone recorded by OBS with no WASAPI/cable path). Phases 1–4
+named-pipe handshake, 440 Hz tone recorded by OBS with no WASAPI/cable path). Phase 0 was
+hardened: pure C++17 `protocol.h`/`ring.h`/`playout.h` helpers with host tests
+(`plugin-tests.exe`, 1175 checks via CTest), resynchronizable playout clock on a
+high-resolution waitable timer, safe pipe teardown (`CancelIoEx` + joins before close),
+flow-controlled cancellable `plugin-tone`, and a CI `plugin` job building the full DLL
+against OBS 33.0.3 headers plus a stub `obs.lib` and running CTest. Phases 1–4
 (app `AudioSink`/`PluginSink` + IPC server, OBS setup/route UI, app-managed installer,
 hardening/E2E) are **planned and not implemented**; details in §5 and §5.12. The app still
 routes audio only through VB-Cable, and the plugin is not wired into playback yet.
@@ -53,7 +58,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 
 | ID | Feature | Value | Size | Notes / dependencies |
 | --- | --- | --- | --- | --- |
-| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | **Phase 0 proof complete 2026-12-22** (`plugin/`: C++17 OBS 33 plugin `obs-music-manager.dll` + `plugin-tone.exe`, verified E2E on portable OBS 33.0.3). Phases 1–4 planned, not implemented. Spec in §5 / §5.12. `AudioSink` impl over local named pipe; `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
+| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | **Phase 0 proof complete 2026-12-22** (`plugin/`: C++17 OBS 33 plugin `obs-music-manager.dll` + `plugin-tone.exe`, pure `protocol.h`/`ring.h`/`playout.h` + 1175-check host tests via CTest, verified E2E on portable OBS 33.0.3; CI `plugin` job builds the DLL against a stub `obs.lib` and runs CTest). Phases 1–4 planned, not implemented. Spec in §5 / §5.12. `AudioSink` impl over local named pipe; `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
 | F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22; extended review round 3): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) plus Play/Pause and track-change crossfade switches (both default on, sharing that duration) | — | See `SPEC.md` §3, §5, §8, §10. Remaining unimplemented: gapless/pre-open chaining between tracks; pick it up as a new item if wanted |
 | F-03 | ~~Global hotkeys + media keys~~ | Delivered in MVP review round 3 | — | All app shortcuts configurable in File → Keyboard shortcuts: Play/Pause, global Play/Pause + enabled switch (default `Ctrl+Alt+P`), previous, next, stop, fullscreen, settings, help, open Keyboard shortcuts screen (default `F2`), quit; recording with Esc-cancel and conflict/invalid/unmodified-global validation (round 4: canonical alias/modifier-order parsing via `api::canonical_shortcut_binding`, conflict checks compare canonical forms), Reset to defaults, runtime Rune `register_shortcut`/`unregister_shortcut`; fixed hardware media Play/Pause/Next/Previous keys. See `SPEC.md` §2, §3, §8, §10 |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
@@ -76,7 +81,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 | F-21 | Accessibility pass | Keyboard-only, screen reader labels | M | Round 4 delivered keyboard activation (Enter/Space via `widgets::key_activate`) on Settings tabs, theme cards, Playback radio rows, Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons; arrow-key navigation on Settings tabs and Playback radio rows; Alt+↑ / Alt+↓ reorder of a focused Scene Playlist item (List and Box); WCAG AA muted/faint contrast on bg/panel/panel_deep/card/card_hover for all five built-in palettes incl. Latte (light semantic inks AA on light surfaces); labels on custom controls. Remaining: fuller screen-reader audit and focus-order review |
 | F-22 | Auto-update check | Notify of new versions | S | Optional, off by default; no background network otherwise |
 | F-23 | Licenses & open-source notices | Credit every OSS component with its license | S | In MVP: `THIRD_PARTY_NOTICES.md` generated from `Cargo.lock` (round 4: 222 third-party packages = 161 crates.io + 61 Rune git; direct `sha1 0.10` removed, `sha1 0.11` stays transitive); About tab shows one credits card with grouped sections (User interface, Audio, Networking & data, External tools; review round 2); About copy states license identifiers/notices are listed in the notices file and full license texts live in each package's repository; kept current each release |
-| F-24 | **Per-track + per-scene volume** (layered on master volume) | Balance loudness per track and per scene without touching Windows or OBS faders | M | Expands F-09. Effective gain = master × scene × track (each 0..=1, default 1, clamped); spec in §4 below. Current schema v5 → bump v6 |
+| F-24 | **Per-track + per-scene volume** (layered on master volume) | Balance loudness per track and per scene without touching Windows or OBS faders | M | Expands F-09. Effective gain = master × scene × track (each 0..=1, default 1, clamped); spec in §4 below. Current schema v6 → bump v7 |
 | F-25 | ~~Item scaling~~ | Delivered in MVP review round 4 | — | One universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, schema v4; factors 0.85 / 1.0 / 1.25) shared by both panels; Settings → Appearance has one "Item scale" segmented control (`settings-item-scale`) applying immediately and persisting; scales rows/cards, covers, titles, tags, metadata/durations, pill heights, padding/gaps in Library and Scene Playlist (List & Box) via `theme::ItemMetrics`; shared `ui/track_widgets.rs`; transport/panel chrome unchanged; demos `demo-scaled` / `demo-box-scaled` (Large), `demo-scaled-small` (Small); see `SPEC.md` §4, §8, §10 |
 
 ---
@@ -257,8 +262,8 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 - `library.json`: `Track.volume: f32` (`#[serde(default = "default_one")]`, clamp
   `0.0..=1.0` in `normalize`).
 - `playlists.json`: `Playlist.volume: f32` (same default/clamp).
-- Schema bump for both files whose shape changes (current schema is **v4**, so the bump
-  will be **v5**); v4 files load with `volume = 1.0`. No new runtime state. `Snapshot`
+- Schema bump for both files whose shape changes (current schema is **v6**, so the bump
+  will be **v7**); v6 files load with `volume = 1.0`. No new runtime state. `Snapshot`
   exposes each track's and playlist's volume plus the active effective gain for display.
 
 ### 4.3 Commands / events
@@ -293,7 +298,7 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 
 ### 4.6 Done when
 
-- [ ] schema bump + v4 → v5 load test (missing fields default 1.0, out-of-range clamps)
+- [ ] schema bump + v6 → v7 load test (missing fields default 1.0, out-of-range clamps)
 - [ ] pure core tests for effective gain (master × scene × track, clamping, zero, finite)
 - [ ] mixer test: per-voice gain applies on top of master, ramps without a click, never
       emits `TrackEnded`
@@ -308,9 +313,12 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 **Status:** **Phase 0 proof complete (2026-12-22)** — the tracked `plugin/` directory holds
 the C++17 OBS 33+ source plugin (`plugin/src/plugin.cpp` → `obs-music-manager.dll`) and the
 throwaway test client (`plugin/tools/tone_client.cpp` → `plugin-tone.exe`), verified
-end-to-end on a portable OBS 33.0.3 copy (§5.12 Phase 0). **Phases 1–4 are planned and NOT
-implemented**: no app-side `AudioSink`/`PluginSink`/IPC server, no OBS setup/route UI, no
-app-managed installer, no CI plugin build. Agreed Phase 2 item (settled 2026-12-21: cable
+end-to-end on a portable OBS 33.0.3 copy (§5.12 Phase 0). The pure helpers
+`plugin/src/{protocol.h, ring.h, playout.h}` are covered by `plugin/tests/plugin_tests.cpp`
+(`plugin-tests.exe`, 1175 checks via CTest), and a CI `plugin` job builds the full DLL
+against OBS 33.0.3 headers with a stub `obs.lib` and runs CTest. **Phases 1–4 are planned
+and NOT implemented**: no app-side `AudioSink`/`PluginSink`/IPC server, no OBS setup/route
+UI, no app-managed installer. Agreed Phase 2 item (settled 2026-12-21: cable
 now, native plugin later). VB-Cable stays the default route (`audio_route = cable`) until
 Phases 1–4 land; the plugin is not wired into app playback yet. The plugin is an optional
 companion component: never bundled in the app exe, never required for the app or the cable
@@ -552,9 +560,29 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
 - **Phase 0 implementation note:** the shipped `plugin/src/plugin.cpp` uses **overlapped
   Windows named-pipe I/O** on its pipe handle so the receiver can read while the playout
   thread writes (HELLO/CREDIT/STATUS/PONG) without blocking the audio tick; the receiver
-  thread and the playout thread still run the two-thread discipline below. The Phase 0
-  property dialog shows version/connection/buffer/underrun/overflow status, and the test
-  client is a C++ throwaway (`plugin/tools/tone_client.cpp`) rather than a Rust example.
+  thread and the playout thread still run the two-thread discipline below. Framing/validation,
+  the jitter ring and the playout clock live in pure C++17 headers `plugin/src/{protocol.h,
+  ring.h, playout.h}`, shared by the plugin, `plugin/tools/tone_client.cpp` and
+  `plugin/tests/plugin_tests.cpp` (`plugin-tests.exe`, 1175 checks, CTest target
+  `plugin_tests`: framing + bad magic/protocol/oversize/truncation, HELLO/STATE/AUDIO
+  validation incl. NaN/Inf sanitization, CREDIT/STATUS/nonce, ring overflow/prefill/underrun,
+  playout cadence/stall resync). The Phase 0 property dialog shows version/connection/
+  buffer/underrun/overflow status, and the test client is a C++ throwaway
+  (`plugin/tools/tone_client.cpp`) rather than a Rust example.
+  Playout timestamps derive from the resynchronizable 100 Hz `PlayoutClock` (`next_tick`),
+  fed by a fresh `os_gettime_ns()` read after each wait; a >20 ms stall resyncs the grid so
+  later timestamps stay aligned. Waiting uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+  waited together with the stop event; a coarse fallback is used only if the timer is
+  unavailable (no busy loop). Pipe lifetime is safe: `PipeConn` closes handles only in its
+  destructor after the final `shared_ptr` release; `cancel()` sets cancelled + a separate
+  `cancel_event` + `CancelIoEx` without closing handles; overlapped awaits cancel their
+  specific `OVERLAPPED` and wait `GetOverlappedResult(..., TRUE)` before returning; writer
+  failures cancel instead of closing. `source_destroy` signals stop, cancels, joins the
+  receiver and playout threads, then releases/closes. `plugin-tone.exe` runs a concurrent
+  reader draining/validating plugin `HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR`, uses `CREDIT`
+  frames for flow control (2 s timeout), sends `PING` and validates `PONG`, cancels/joins
+  cleanly before closing, and supports 15 s default through 300 s (verified against a mock
+  plugin for 5 s and 60 s: 6000 packets/6000 CREDIT/59 STATUS/1 PONG).
 - Source data: fixed buffers only (~31 KB ring + planar arrays); no OBS settings; two
   threads started in `create`:
   - **Receiver thread:** loop: `CreateFileW` on the pipe (GENERIC_READ|GENERIC_WRITE,
@@ -565,9 +593,9 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
     `PONG`, handling `STATE`/`ERROR`; on any error/EOF/timeout: log transition once,
     reset ring/credits/streaming state, close handle, retry. Never writes to the pipe
     directly.
-  - **Playout thread:** 100 Hz absolute schedule (`os_sleepto_ns` / high-res waitable
-    timer against an `os_gettime_ns()` grid; after a >20 ms stall resync the schedule,
-    never burst catch up). While the source is alive each tick emits one
+  - **Playout thread:** 100 Hz `PlayoutClock` schedule (high-resolution waitable timer
+    against a fresh `os_gettime_ns()` grid; a >20 ms stall resyncs the grid so later
+    timestamps stay aligned, never burst catches up). While the source is alive each tick emits one
     `obs_source_audio` of 480 frames: `data[0]` / `data[1]` point to fixed planar
     `float left[480]`, `float right[480]` deinterleaved from the popped packet (or
     zeros), `frames = 480`, `speakers = SPEAKERS_STEREO`,
@@ -577,10 +605,10 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
     is also the sole pipe writer: sends plugin `HELLO` on a new connection, `CREDIT(8)`
     once app `HELLO` is validated, `CREDIT(1)` per popped packet, `PONG` for the latest
     `PING`, `STATUS` ~1 Hz; all writes non-blocking/bounded so a full pipe never stalls
-    the audio tick (on failure it closes the connection; receiver reconnects).
-- `destroy`: set stop event, close the pipe handle to unblock the reader, join both
-  threads, free source data. `obs_source_output_audio` runs only on the joined playout
-  thread, so no calls after `destroy` returns.
+    the audio tick (on failure it cancels the connection; receiver reconnects).
+- `destroy`: signal stop, cancel pending overlapped I/O, join the receiver and playout
+  threads, then release/close the pipe handle and free source data. `obs_source_output_audio`
+  runs only on the joined playout thread, so no calls after `destroy` returns.
 - Always 48 kHz stereo f32 planar to OBS; OBS resamples to its own audio rate when it is
   not 48 kHz. No video callbacks, no filters, no custom drawing.
 - Logging via `blog()`: connect/disconnect transitions at `LOG_INFO` (deduplicated),
@@ -878,7 +906,7 @@ snapshot views.
   `cable`/`obs_plugin`; normalize unknown -> cable); `obs_install_path: Option<String>`
   (user-chosen OBS folder/exe path; trimmed, blank -> None; `#[serde(default)]`);
   `plugin_auto_install: bool` (default `true`). Schema: **next schema bump after
-  whatever is current at landing** (current schema is v5 when drafted; another feature
+  whatever is current at landing** (current schema is v6 when drafted; another feature
   may bump it first — do not hard-code the version). Old files load with `audio_route =
   cable`, `obs_install_path = None`, `plugin_auto_install = true`. No installed plugin
   version or manifest is persisted: the handshake reports the running version and
@@ -1139,6 +1167,20 @@ ABI/protocol findings.
       uses overlapped named-pipe I/O; `plugin/LICENSE` is GPL-2.0-or-later.
 - Done when: tone recorded by OBS with no WASAPI render/cable path; build approach,
       portable layout and latency estimate documented. **Met 2026-12-22.**
+- Follow-up hardening (2026-12-22, delivered): pure `plugin/src/{protocol.h, ring.h,
+      playout.h}` shared by plugin, tone client and host tests (`plugin/tests/plugin_tests.cpp`
+      → `plugin-tests.exe`, 1175 checks, CTest target `plugin_tests`); resynchronizable
+      100 Hz `PlayoutClock` on a high-resolution waitable timer (coarse fallback only; >20 ms
+      stall resyncs); safe pipe lifetime (`cancel()` + `CancelIoEx`; overlapped awaits cancel
+      their specific OVERLAPPED and wait `GetOverlappedResult(..., TRUE)`; handle closed only
+      after threads join); `plugin-tone.exe` concurrent reader with CREDIT flow control and
+      PING/PONG, 15 s default up to 300 s (mock-plugin 5 s/60 s runs: 6000 packets/CREDIT,
+      59 STATUS, 1 PONG). `plugin/CMakeLists.txt` option `OMM_BUILD_OBS_PLUGIN` (default ON;
+      host targets build when OFF); `plugin/build.ps1` flags `-HostTestsOnly` and
+      `-StubObsImportLib`, runs CTest; CI `plugin` job (windows-latest, OBS 33.0.3 headers,
+      stub `obs.lib`) builds DLL + tone + tests and runs CTest. Verified locally: host-only
+      build, full OBS 33 build via installed `obs.dll`, stub-OBS build, CTest 1/1, dumpbin
+      symbol check.
 
 **Phase 1 — `AudioSink` + IPC core (~1.5-2.5 days).**
 - [ ] `src/plugin/` protocol + server (ACL, accept, handshake carrying spoken
@@ -1172,10 +1214,10 @@ ABI/protocol findings.
 
 **Phase 3 — bundled payload, app-managed installer, CI, licensing (~2.5-4 days).**
 - [ ] `plugin/` CMake + GPL-2.0-or-later LICENSE + README (**already present from Phase 0**);
-      remaining: version constants kept in
-      sync with the app build; CI Windows plugin build + unit tests; release packaging
-      copies the payload into `<dist>\plugin\` beside the exe; standalone plugin zip
-      artifact.
+      CI `plugin` job builds the DLL against OBS 33.0.3 headers with a stub `obs.lib` and
+      runs host tests via CTest (**already present from Phase 0 hardening**); remaining:
+      version constants kept in sync with the app build; release packaging copies the
+      payload into `<dist>\plugin\` beside the exe; standalone plugin zip artifact.
 - [ ] `src/plugin/install.rs` worker: OBS discovery (registry/default/running exe/user
       path; `obs64.exe` + version validation; regular vs portable target mapping);
       legacy/duplicate owned-copy scan/cleanup; staging + atomic install/upgrade +
@@ -1238,7 +1280,9 @@ ABI/protocol findings.
 ### 5.14 Done when (whole feature)
 
 **Phase 0 proof delivered 2026-12-22** (plugin + tone client in `plugin/`, verified E2E on
-portable OBS 33.0.3, 26 ms plugin-internal handshake→output latency; see §5.12). F-01 is
+portable OBS 33.0.3, 26 ms plugin-internal handshake→output latency; host tests
+`plugin-tests.exe` 1175 checks via CTest and CI `plugin` job with stub `obs.lib`; see
+§5.12). F-01 is
 **not complete**: every remaining check below depends on Phases 1–4 and is still open.
 
 - [ ] `AudioSink` abstraction: `CableSink` unchanged, `PluginSink` (100 Hz, 480-frame

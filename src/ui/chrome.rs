@@ -66,6 +66,7 @@ pub(super) fn top_bar(
         }
         let mut exit_item = MenuItem::new("Exit").on_select_tx(|s: &mut AppState, tx: &mut Tx| {
             s.open_menu = None;
+            s.flush_and_shutdown();
             tx.quit();
         });
         if !sc_quit.is_empty() {

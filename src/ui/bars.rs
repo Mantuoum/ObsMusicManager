@@ -10,7 +10,7 @@ use super::theme::{Heights, Pal, Radius, Space, Widths};
 use super::widgets::{self, *};
 use super::{
     active_playlist_id, playlist_by_id, playlist_for_scene, sync_drafts, AppState, Screen,
-    SettingsTab,
+    ScrubOverride, SettingsTab,
 };
 use crate::api::{Command, LogLine, PlayState, PlaybackMode};
 
@@ -135,10 +135,14 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     } else {
         pb.duration_ms.filter(|d| *d > 0)
     };
+    let scrub_target = s
+        .scrub_override
+        .filter(|sc| sc.track_id == pb.track_id)
+        .map(|sc| sc.target_ms);
     let pos_ms = if nothing {
         0
     } else {
-        s.scrubbing_ms.unwrap_or(pb.position_ms)
+        scrub_target.unwrap_or(pb.position_ms)
     };
     let elapsed_text = match duration {
         Some(d) => format_ms(pos_ms.min(d)),
@@ -161,7 +165,10 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .fill()
                 .on_change(|s: &mut AppState, v, done| {
                     let ms = (v.max(0.0) * 1000.0).round() as u64;
-                    s.scrubbing_ms = Some(ms);
+                    s.scrub_override = Some(ScrubOverride {
+                        track_id: s.snap().playback.track_id,
+                        target_ms: ms,
+                    });
                     if done {
                         s.send(Command::Seek { position_ms: ms });
                     }
@@ -582,6 +589,7 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
         ))
         .width(Widths::DIALOG_LOG_W)
         .height(Heights::DIALOG_LOG_H)
+        .body_padded(true)
         .body_scrollable(true)
         .open(true)
         .on_close(|s: &mut AppState| s.log_open = false)

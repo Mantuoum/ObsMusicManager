@@ -1,69 +1,77 @@
 // Phase 0 test tone server for the Obs Music Manager OBS plugin.
 //
-// Creates the named pipe the plugin connects to, sends protocol v1 HELLO/STATE
-// and streams a 440 Hz stereo sine at 100 packets/s (480 frames, 48 kHz f32).
+// Creates the named pipe the plugin connects to, performs the protocol v1
+// handshake (HELLO/STATE) and streams a 440 Hz stereo sine at 100 packets/s
+// while a concurrent reader drains and validates the plugin's HELLO, CREDIT,
+// STATUS, PONG and ERROR frames. CREDIT frames drive simple flow control so
+// the sender never overruns the plugin's outbound pipe buffer on long runs.
+//
 // Run it while OBS is open with an "Obs Music Manager (Direct)" source in the
 // active scene; record or monitor that source in OBS to verify direct audio.
+//
+// Copyright (C) 2026 Obs Music Manager contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <windows.h>
 #include <timeapi.h>
 
+#include "protocol.h"
+
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace {
 
+constexpr wchar_t PIPE_NAME_W[] = L"\\\\.\\pipe\\obs-music-manager-audio-v1";
 constexpr const char *PIPE_NAME = "\\\\.\\pipe\\obs-music-manager-audio-v1";
-constexpr const wchar_t *PIPE_NAME_W = L"\\\\.\\pipe\\obs-music-manager-audio-v1";
-constexpr uint16_t PROTOCOL_VERSION = 1;
-constexpr uint32_t SAMPLE_RATE = 48000;
-constexpr uint16_t PACKET_FRAMES = 480;
-constexpr uint8_t CHANNELS = 2;
-constexpr uint8_t SAMPLE_FORMAT_F32_INTERLEAVED = 1;
-constexpr uint32_t MAX_PAYLOAD = 16 * 1024;
 
-enum FrameKind : uint16_t {
-	KIND_HELLO = 1,
-	KIND_ERROR = 2,
-	KIND_AUDIO = 3,
-	KIND_CREDIT = 4,
-	KIND_STATE = 5,
-	KIND_STATUS = 6,
-	KIND_PING = 7,
-	KIND_PONG = 8,
+struct ReaderState {
+	std::mutex mu;
+	std::condition_variable cv;
+	bool hello_received = false;
+	bool failed = false;
+	std::string error;
+	std::string plugin_version;
+	std::string plugin_obs_version;
+	uint64_t credits_total = 0;
+	int64_t credits_available = 0;
+	uint64_t credit_frames = 0;
+	uint64_t status_count = 0;
+	omm::StatusInfo last_status = {};
+	uint64_t pong_count = 0;
+	uint64_t last_pong_nonce = 0;
+	uint64_t frames_received = 0;
 };
 
-void put_u8(std::vector<uint8_t> &out, uint8_t v)
+void fail_state(ReaderState *st, const std::string &msg, HANDLE stop_event)
 {
-	out.push_back(v);
-}
-void put_u16(std::vector<uint8_t> &out, uint16_t v)
-{
-	out.push_back(static_cast<uint8_t>(v & 0xff));
-	out.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
-}
-void put_u32(std::vector<uint8_t> &out, uint32_t v)
-{
-	for (int i = 0; i < 4; ++i)
-		out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
-}
-void put_u64(std::vector<uint8_t> &out, uint64_t v)
-{
-	for (int i = 0; i < 8; ++i)
-		out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+	{
+		std::lock_guard<std::mutex> lk(st->mu);
+		if (!st->failed) {
+			st->failed = true;
+			st->error = msg;
+		}
+	}
+	st->cv.notify_all();
+	SetEvent(stop_event);
 }
 
-bool await_ov(HANDLE h, HANDLE ev, OVERLAPPED &ov, DWORD timeout_ms, DWORD &n)
+// Cancels and drains one overlapped operation before returning false.
+bool await_ov(HANDLE h, HANDLE ev, HANDLE stop_event, OVERLAPPED &ov, DWORD timeout_ms,
+	      DWORD &n)
 {
-	const DWORD wr = WaitForSingleObject(ev, timeout_ms);
+	HANDLE waits[2] = {ev, stop_event};
+	const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, timeout_ms);
 	if (wr == WAIT_OBJECT_0)
 		return GetOverlappedResult(h, &ov, &n, FALSE) != FALSE;
 	CancelIoEx(h, &ov);
@@ -72,44 +80,24 @@ bool await_ov(HANDLE h, HANDLE ev, OVERLAPPED &ov, DWORD timeout_ms, DWORD &n)
 	return false;
 }
 
-bool write_exact_ov(HANDLE h, HANDLE ev, OVERLAPPED &ov, const uint8_t *data, size_t len)
-{
-	size_t sent = 0;
-	while (sent < len) {
-		std::memset(&ov, 0, sizeof(ov));
-		ov.hEvent = ev;
-		ResetEvent(ev);
-		DWORD n = 0;
-		const BOOL ok = WriteFile(h, data + sent, static_cast<DWORD>(len - sent), &n, &ov);
-		if (!ok) {
-			const DWORD err = GetLastError();
-			if (err != ERROR_IO_PENDING)
-				return false;
-			if (!await_ov(h, ev, ov, INFINITE, n))
-				return false;
-		}
-		if (n == 0)
-			return false;
-		sent += n;
-	}
-	return true;
-}
-
-bool read_exact_ov(HANDLE h, HANDLE ev, OVERLAPPED &ov, DWORD timeout_ms, uint8_t *data,
-		   size_t len)
+bool read_exact(HANDLE h, HANDLE ev, OVERLAPPED &ov, HANDLE stop_event, uint8_t *data,
+		size_t len)
 {
 	size_t got = 0;
 	while (got < len) {
+		if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0)
+			return false;
 		std::memset(&ov, 0, sizeof(ov));
 		ov.hEvent = ev;
 		ResetEvent(ev);
 		DWORD n = 0;
-		const BOOL ok = ReadFile(h, data + got, static_cast<DWORD>(len - got), &n, &ov);
+		const BOOL ok =
+			ReadFile(h, data + got, static_cast<DWORD>(len - got), &n, &ov);
 		if (!ok) {
 			const DWORD err = GetLastError();
 			if (err != ERROR_IO_PENDING)
 				return false;
-			if (!await_ov(h, ev, ov, timeout_ms, n))
+			if (!await_ov(h, ev, stop_event, ov, INFINITE, n))
 				return false;
 		}
 		if (n == 0)
@@ -119,114 +107,163 @@ bool read_exact_ov(HANDLE h, HANDLE ev, OVERLAPPED &ov, DWORD timeout_ms, uint8_
 	return true;
 }
 
-bool write_frame(HANDLE h, HANDLE ev, OVERLAPPED &ov, uint16_t kind,
+bool write_exact(HANDLE h, HANDLE ev, OVERLAPPED &ov, HANDLE stop_event,
+		 const uint8_t *data, size_t len)
+{
+	size_t sent = 0;
+	while (sent < len) {
+		if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0)
+			return false;
+		std::memset(&ov, 0, sizeof(ov));
+		ov.hEvent = ev;
+		ResetEvent(ev);
+		DWORD n = 0;
+		const BOOL ok =
+			WriteFile(h, data + sent, static_cast<DWORD>(len - sent), &n, &ov);
+		if (!ok) {
+			const DWORD err = GetLastError();
+			if (err != ERROR_IO_PENDING)
+				return false;
+			if (!await_ov(h, ev, stop_event, ov, 2000, n))
+				return false;
+		}
+		if (n == 0)
+			return false;
+		sent += n;
+	}
+	return true;
+}
+
+bool write_frame(HANDLE h, HANDLE ev, OVERLAPPED &ov, HANDLE stop_event, uint16_t kind,
 		 const std::vector<uint8_t> &payload)
 {
-	if (payload.size() > MAX_PAYLOAD)
+	std::vector<uint8_t> bytes;
+	if (!omm::encode_frame(kind, payload, bytes))
 		return false;
-	std::vector<uint8_t> out;
-	out.reserve(12 + payload.size());
-	out.insert(out.end(), {'O', 'M', 'M', 'A'});
-	out.push_back(static_cast<uint8_t>(PROTOCOL_VERSION & 0xff));
-	out.push_back(static_cast<uint8_t>((PROTOCOL_VERSION >> 8) & 0xff));
-	out.push_back(static_cast<uint8_t>(kind & 0xff));
-	out.push_back(static_cast<uint8_t>((kind >> 8) & 0xff));
-	uint32_t len = static_cast<uint32_t>(payload.size());
-	for (int i = 0; i < 4; ++i)
-		out.push_back(static_cast<uint8_t>((len >> (8 * i)) & 0xff));
-	out.insert(out.end(), payload.begin(), payload.end());
-	return write_exact_ov(h, ev, ov, out.data(), out.size());
+	return write_exact(h, ev, ov, stop_event, bytes.data(), bytes.size());
 }
 
-bool read_frame(HANDLE h, HANDLE ev, OVERLAPPED &ov, DWORD timeout_ms, uint16_t &kind,
-		std::vector<uint8_t> &payload)
+bool read_frame(HANDLE h, HANDLE ev, OVERLAPPED &ov, HANDLE stop_event, uint16_t &kind,
+		std::vector<uint8_t> &payload, std::string &why)
 {
-	uint8_t hdr[12];
-	if (!read_exact_ov(h, ev, ov, timeout_ms, hdr, sizeof(hdr)))
+	uint8_t hdr[omm::FRAME_HEADER_BYTES];
+	if (!read_exact(h, ev, ov, stop_event, hdr, sizeof(hdr))) {
+		why = "read failed";
 		return false;
-	if (std::memcmp(hdr, "OMMA", 4) != 0)
+	}
+	omm::FrameHeader fh;
+	omm::DecodeError err = omm::DecodeError::None;
+	if (!omm::decode_header(hdr, sizeof(hdr), fh, &err)) {
+		why = omm::decode_error_text(err);
 		return false;
-	kind = static_cast<uint16_t>(hdr[6]) | (static_cast<uint16_t>(hdr[7]) << 8);
-	uint32_t len = 0;
-	for (int i = 0; i < 4; ++i)
-		len |= static_cast<uint32_t>(hdr[8 + i]) << (8 * i);
-	if (len > MAX_PAYLOAD)
+	}
+	payload.resize(fh.length);
+	if (fh.length != 0 &&
+	    !read_exact(h, ev, ov, stop_event, payload.data(), fh.length)) {
+		why = "read failed";
 		return false;
-	payload.resize(len);
-	return len == 0 || read_exact_ov(h, ev, ov, timeout_ms, payload.data(), len);
-}
-
-bool get_u16(const std::vector<uint8_t> &in, size_t &off, uint16_t &v)
-{
-	if (off + 2 > in.size())
-		return false;
-	v = static_cast<uint16_t>(in[off]) | (static_cast<uint16_t>(in[off + 1]) << 8);
-	off += 2;
-	return true;
-}
-bool get_u32(const std::vector<uint8_t> &in, size_t &off, uint32_t &v)
-{
-	if (off + 4 > in.size())
-		return false;
-	v = 0;
-	for (int i = 0; i < 4; ++i)
-		v |= static_cast<uint32_t>(in[off + i]) << (8 * i);
-	off += 4;
-	return true;
-}
-bool get_u8(const std::vector<uint8_t> &in, size_t &off, uint8_t &v)
-{
-	if (off + 1 > in.size())
-		return false;
-	v = in[off++];
+	}
+	kind = fh.kind;
 	return true;
 }
 
-std::vector<uint8_t> build_hello()
+void reader_thread(HANDLE pipe, HANDLE read_event, HANDLE stop_event, ReaderState *st)
 {
-	std::vector<uint8_t> p;
-	put_u16(p, PROTOCOL_VERSION);
-	put_u8(p, 0); // role app
-	put_u32(p, SAMPLE_RATE);
-	put_u8(p, CHANNELS);
-	put_u8(p, SAMPLE_FORMAT_F32_INTERLEAVED);
-	put_u16(p, PACKET_FRAMES);
-	put_u16(p, 0);
-	const std::string version = "0.1.0-phase0-tone";
-	const std::string obs = "";
-	put_u8(p, static_cast<uint8_t>(version.size()));
-	p.insert(p.end(), version.begin(), version.end());
-	put_u8(p, 0);
-	(void)obs;
-	return p;
-}
-
-void print_plugin_hello(const std::vector<uint8_t> &payload)
-{
-	size_t off = 0;
-	uint16_t protocol = 0, packet_frames = 0, reserved = 0;
-	uint8_t role = 0, channels = 0, format = 0, vlen = 0, olen = 0;
-	uint32_t rate = 0;
-	if (!get_u16(payload, off, protocol) || !get_u8(payload, off, role) ||
-	    !get_u32(payload, off, rate) || !get_u8(payload, off, channels) ||
-	    !get_u8(payload, off, format) || !get_u16(payload, off, packet_frames) ||
-	    !get_u16(payload, off, reserved) || !get_u8(payload, off, vlen) ||
-	    off + vlen > payload.size())
-		return;
-	std::string version(reinterpret_cast<const char *>(payload.data() + off), vlen);
-	off += vlen;
-	std::string obs;
-	if (get_u8(payload, off, olen) && off + olen <= payload.size())
-		obs.assign(reinterpret_cast<const char *>(payload.data() + off), olen);
-	std::printf("Plugin connected: version %s, protocol %u, OBS %s%s\n", version.c_str(),
-		    protocol, obs.empty() ? "(unknown)" : obs.c_str(),
-		    role == 1 ? "" : " (unexpected role)");
-	std::fflush(stdout);
-	(void)rate;
-	(void)channels;
-	(void)format;
-	(void)packet_frames;
-	(void)reserved;
+	OVERLAPPED ov = {};
+	for (;;) {
+		if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0)
+			return;
+		uint16_t kind = 0;
+		std::vector<uint8_t> payload;
+		std::string why;
+		if (!read_frame(pipe, read_event, ov, stop_event, kind, payload, why)) {
+			if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0)
+				return; // intentional shutdown
+			fail_state(st, "plugin read failed: " + why, stop_event);
+			return;
+		}
+		switch (kind) {
+		case omm::KIND_HELLO: {
+			omm::HelloInfo hello;
+			std::string pwhy;
+			if (!omm::parse_hello(payload, omm::ROLE_PLUGIN, hello, pwhy)) {
+				fail_state(st, "invalid plugin HELLO: " + pwhy, stop_event);
+				return;
+			}
+			{
+				std::lock_guard<std::mutex> lk(st->mu);
+				st->hello_received = true;
+				st->plugin_version = hello.version;
+				st->plugin_obs_version = hello.obs_version;
+				++st->frames_received;
+			}
+			st->cv.notify_all();
+			break;
+		}
+		case omm::KIND_CREDIT: {
+			uint16_t credits = 0;
+			if (!omm::parse_credit(payload, credits)) {
+				fail_state(st, "malformed plugin CREDIT frame", stop_event);
+				return;
+			}
+			{
+				std::lock_guard<std::mutex> lk(st->mu);
+				++st->credit_frames;
+				st->credits_total += credits;
+				st->credits_available += static_cast<int64_t>(credits);
+				++st->frames_received;
+			}
+			st->cv.notify_all();
+			break;
+		}
+		case omm::KIND_STATUS: {
+			omm::StatusInfo status;
+			if (!omm::parse_status(payload, status)) {
+				fail_state(st, "malformed plugin STATUS frame", stop_event);
+				return;
+			}
+			if (status.capacity != omm::RING_PACKETS ||
+			    status.buffered > status.capacity) {
+				fail_state(st,
+					   "invalid plugin STATUS (buffered/capacity out of range)",
+					   stop_event);
+				return;
+			}
+			{
+				std::lock_guard<std::mutex> lk(st->mu);
+				++st->status_count;
+				st->last_status = status;
+				++st->frames_received;
+			}
+			break;
+		}
+		case omm::KIND_PONG: {
+			uint64_t nonce = 0;
+			if (!omm::parse_nonce(payload, nonce)) {
+				fail_state(st, "malformed plugin PONG frame", stop_event);
+				return;
+			}
+			{
+				std::lock_guard<std::mutex> lk(st->mu);
+				++st->pong_count;
+				st->last_pong_nonce = nonce;
+				++st->frames_received;
+			}
+			break;
+		}
+		case omm::KIND_ERROR: {
+			std::string msg(reinterpret_cast<const char *>(payload.data()),
+					payload.size());
+			fail_state(st, "plugin ERROR: " + msg, stop_event);
+			return;
+		}
+		default:
+			fail_state(st,
+				   "unexpected plugin frame kind " + std::to_string(kind),
+				   stop_event);
+			return;
+		}
+	}
 }
 
 } // namespace
@@ -235,12 +272,17 @@ int main(int argc, char **argv)
 {
 	double seconds = 15.0;
 	if (argc > 1) {
-		double v = std::atof(argv[1]);
-		if (v > 0.0)
+		char *end = nullptr;
+		const double v = std::strtod(argv[1], &end);
+		if (end != argv[1] && *end == '\0' && v > 0.0) {
 			seconds = std::min(v, 300.0);
+		} else {
+			std::printf("Usage: plugin-tone [seconds] (0 < seconds <= 300, default 15)\n");
+			return 2;
+		}
 	}
 
-	HANDLE pipe = CreateNamedPipeW(
+	const HANDLE pipe = CreateNamedPipeW(
 		PIPE_NAME_W, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, nullptr);
 	if (pipe == INVALID_HANDLE_VALUE) {
@@ -250,10 +292,24 @@ int main(int argc, char **argv)
 	HANDLE read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	HANDLE write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	HANDLE conn_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	OVERLAPPED read_ov = {};
+	HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (!read_event || !write_event || !conn_event || !stop_event) {
+		std::printf("CreateEvent failed (error %lu)\n", GetLastError());
+		if (read_event)
+			CloseHandle(read_event);
+		if (write_event)
+			CloseHandle(write_event);
+		if (conn_event)
+			CloseHandle(conn_event);
+		if (stop_event)
+			CloseHandle(stop_event);
+		CloseHandle(pipe);
+		return 1;
+	}
 	OVERLAPPED write_ov = {};
 	OVERLAPPED conn_ov = {};
 	conn_ov.hEvent = conn_event;
+
 	std::printf("Waiting for Obs Music Manager OBS plugin on %s ...\n", PIPE_NAME);
 	std::fflush(stdout);
 	BOOL connected = ConnectNamedPipe(pipe, &conn_ov);
@@ -270,76 +326,224 @@ int main(int argc, char **argv)
 	if (!connected) {
 		std::printf("ConnectNamedPipe failed (error %lu)\n", GetLastError());
 		CloseHandle(pipe);
+		CloseHandle(read_event);
+		CloseHandle(write_event);
+		CloseHandle(conn_event);
+		CloseHandle(stop_event);
 		return 1;
 	}
-	std::printf("Plugin client connected. Streaming %.1f s of 440 Hz stereo tone (48 kHz f32) at 100 packets/s...\n",
+
+	ReaderState st;
+	std::thread reader(reader_thread, pipe, read_event, stop_event, &st);
+
+	auto stop_and_close = [&]() {
+		SetEvent(stop_event);
+		if (reader.joinable())
+			reader.join();
+		CloseHandle(pipe);
+		CloseHandle(read_event);
+		CloseHandle(write_event);
+		CloseHandle(conn_event);
+		CloseHandle(stop_event);
+	};
+	auto state_error = [&]() -> std::string {
+		std::lock_guard<std::mutex> lk(st.mu);
+		return st.failed ? st.error : std::string();
+	};
+	auto fail_and_close = [&](const std::string &msg) -> int {
+		std::printf("%s\n", msg.c_str());
+		std::fflush(stdout);
+		stop_and_close();
+		return 1;
+	};
+
+	if (!write_frame(pipe, write_event, write_ov, stop_event, omm::KIND_HELLO,
+			 omm::build_hello(omm::ROLE_APP, "0.1.0-phase0-tone", ""))) {
+		std::string err = state_error();
+		return fail_and_close("Failed to send app HELLO" +
+				      (err.empty() ? std::string() : ": " + err));
+	}
+
+	// Wait for the plugin's HELLO before streaming (the reader drains it).
+	bool hello_ok = false;
+	{
+		std::unique_lock<std::mutex> lk(st.mu);
+		st.cv.wait_for(lk, std::chrono::seconds(2),
+			       [&] { return st.hello_received || st.failed; });
+		hello_ok = st.hello_received;
+	}
+	if (!hello_ok) {
+		std::string err = state_error();
+		if (err.empty())
+			err = "timed out waiting for plugin HELLO";
+		return fail_and_close("Handshake failed: " + err);
+	}
+	{
+		std::lock_guard<std::mutex> lk(st.mu);
+		std::printf("Plugin connected: version %s, protocol %u, OBS %s\n",
+			    st.plugin_version.empty() ? "(unknown)" :
+							st.plugin_version.c_str(),
+			    omm::PROTOCOL_VERSION,
+			    st.plugin_obs_version.empty() ? "(unknown)" :
+							   st.plugin_obs_version.c_str());
+		std::fflush(stdout);
+	}
+
+	if (!write_frame(pipe, write_event, write_ov, stop_event, omm::KIND_STATE,
+			 omm::build_state(true, omm::ROUTE_PLUGIN))) {
+		std::string err = state_error();
+		return fail_and_close("Failed to send STATE" +
+				      (err.empty() ? std::string() : ": " + err));
+	}
+	const uint64_t ping_nonce = 0x4F4D4D4150494E47ULL; // "OMMAPING"
+	if (!write_frame(pipe, write_event, write_ov, stop_event, omm::KIND_PING,
+			 omm::build_nonce_frame(ping_nonce))) {
+		std::string err = state_error();
+		return fail_and_close("Failed to send PING" +
+				      (err.empty() ? std::string() : ": " + err));
+	}
+
+	std::printf("Streaming %.1f s of 440 Hz stereo tone (48 kHz f32) at 100 packets/s...\n",
 		    seconds);
 	std::fflush(stdout);
 
-	if (!write_frame(pipe, write_event, write_ov, KIND_HELLO, build_hello())) {
-		std::printf("Failed to send app HELLO\n");
-		CloseHandle(pipe);
-		return 1;
-	}
-	{
-		std::vector<uint8_t> state;
-		put_u8(state, 1); // streaming
-		put_u8(state, 1); // route plugin
-		put_u16(state, 0);
-		if (!write_frame(pipe, write_event, write_ov, KIND_STATE, state)) {
-			std::printf("Failed to send STATE\n");
-			CloseHandle(pipe);
-			return 1;
-		}
-	}
-	// Read the plugin's HELLO once; then run send-only (the real app in Phase 1 is
-	// full-duplex with separate overlapped handles/threads).
-	{
-		uint16_t kind = 0;
-		std::vector<uint8_t> payload;
-		if (read_frame(pipe, read_event, read_ov, 2000, kind, payload) && kind == KIND_HELLO)
-			print_plugin_hello(payload);
-		else
-			std::printf("(no plugin HELLO received before timeout)\n");
-	}
-
 	timeBeginPeriod(1);
-	const double phase_step = 2.0 * 3.14159265358979323846 * 440.0 / SAMPLE_RATE;
+	const double pi = 3.14159265358979323846;
+	const double phase_step = 2.0 * pi * 440.0 / static_cast<double>(omm::SAMPLE_RATE);
 	double phase = 0.0;
 	const float amplitude = 0.25f;
+	float frame_samples[omm::AUDIO_SAMPLES];
 	uint64_t seq = 0, sample_pos = 0;
-	auto start = std::chrono::steady_clock::now();
 	const uint64_t total_packets = static_cast<uint64_t>(seconds * 100.0);
+	const auto start = std::chrono::steady_clock::now();
+	uint64_t packets_sent = 0;
+	bool stream_ok = true;
+	std::string stream_error;
+
 	for (uint64_t p = 0; p < total_packets; ++p) {
-		std::vector<uint8_t> payload;
-		payload.reserve(20 + PACKET_FRAMES * CHANNELS * sizeof(float));
-		put_u64(payload, seq++);
-		put_u64(payload, sample_pos);
-		sample_pos += PACKET_FRAMES;
-		put_u16(payload, PACKET_FRAMES);
-		put_u16(payload, 0);
-		for (uint32_t i = 0; i < PACKET_FRAMES; ++i) {
-			float s = static_cast<float>(std::sin(phase)) * amplitude;
-			phase += phase_step;
-			if (phase > 2.0 * 3.14159265358979323846)
-				phase -= 2.0 * 3.14159265358979323846;
-			for (int c = 0; c < CHANNELS; ++c) {
-				uint8_t b[4];
-				std::memcpy(b, &s, 4);
-				payload.insert(payload.end(), b, b + 4);
-			}
+		if (p > 0) {
+			std::this_thread::sleep_until(
+				start + std::chrono::milliseconds(
+						static_cast<long long>(10 * p)));
 		}
-		if (!write_frame(pipe, write_event, write_ov, KIND_AUDIO, payload)) {
-			std::printf("Write failed at packet %llu (plugin closed the pipe)\n",
-				    static_cast<unsigned long long>(p));
+		if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) {
+			stream_error = state_error();
+			if (stream_error.empty())
+				stream_error = "stream stopped";
+			stream_ok = false;
 			break;
 		}
-		auto target = start + std::chrono::milliseconds(10 * static_cast<long long>(p + 1));
-		std::this_thread::sleep_until(target);
+		// Flow control: wait for a CREDIT granted by the plugin.
+		{
+			std::unique_lock<std::mutex> lk(st.mu);
+			st.cv.wait_for(lk, std::chrono::seconds(2), [&] {
+				return st.failed || st.credits_available > 0;
+			});
+			if (st.failed) {
+				stream_error = st.error;
+				stream_ok = false;
+				break;
+			}
+			if (st.credits_available <= 0) {
+				stream_error =
+					"no flow-control credit from plugin within 2s";
+				stream_ok = false;
+				break;
+			}
+			--st.credits_available;
+		}
+		for (uint32_t i = 0; i < omm::PACKET_FRAMES; ++i) {
+			const float s = static_cast<float>(std::sin(phase)) * amplitude;
+			phase += phase_step;
+			if (phase > 2.0 * pi)
+				phase -= 2.0 * pi;
+			frame_samples[i * omm::CHANNELS] = s;
+			frame_samples[i * omm::CHANNELS + 1] = s;
+		}
+		const std::vector<uint8_t> payload =
+			omm::build_audio_payload(seq, sample_pos, frame_samples);
+		++seq;
+		sample_pos += omm::PACKET_FRAMES;
+		if (!write_frame(pipe, write_event, write_ov, stop_event, omm::KIND_AUDIO,
+				 payload)) {
+			const std::string err = state_error();
+			stream_error = err.empty() ?
+					       "write failed (plugin closed the pipe)" :
+					       err;
+			stream_ok = false;
+			break;
+		}
+		++packets_sent;
 	}
 	timeEndPeriod(1);
-	std::printf("Done. Closing pipe.\n");
+
+	// Stop the reader cleanly: signal -> cancel/drain its pending read -> join ->
+	// only then close the pipe handle.
+	SetEvent(stop_event);
+	if (reader.joinable())
+		reader.join();
+
+	// Snapshot reader state after the reader has exited.
+	bool failed = false;
+	std::string error;
+	std::string plugin_version, plugin_obs_version;
+	uint64_t credits_total = 0, credit_frames = 0, status_count = 0,
+		 pong_count = 0, frames_received = 0, last_pong_nonce = 0;
+	int64_t credits_available = 0;
+	omm::StatusInfo last_status;
+	{
+		std::lock_guard<std::mutex> lk(st.mu);
+		failed = st.failed;
+		error = st.error;
+		plugin_version = st.plugin_version;
+		plugin_obs_version = st.plugin_obs_version;
+		credits_total = st.credits_total;
+		credits_available = st.credits_available;
+		credit_frames = st.credit_frames;
+		status_count = st.status_count;
+		last_status = st.last_status;
+		pong_count = st.pong_count;
+		last_pong_nonce = st.last_pong_nonce;
+		frames_received = st.frames_received;
+	}
+	stop_and_close();
+
+	if (stream_ok && failed) {
+		stream_ok = false;
+		stream_error = error;
+	}
+	if (stream_ok && pong_count > 0 && last_pong_nonce != ping_nonce) {
+		stream_ok = false;
+		stream_error = "PONG nonce mismatch";
+	}
+	if (!stream_ok) {
+		std::printf("Streaming failed after %llu/%llu packets: %s\n",
+			    static_cast<unsigned long long>(packets_sent),
+			    static_cast<unsigned long long>(total_packets),
+			    stream_error.c_str());
+		return 1;
+	}
+
+	std::printf("Done. Streamed %llu audio packets (%.1f s) at 100 packets/s.\n",
+		    static_cast<unsigned long long>(packets_sent), seconds);
+	std::printf("Plugin: version %s, protocol %u, OBS %s\n",
+		    plugin_version.empty() ? "(unknown)" : plugin_version.c_str(),
+		    omm::PROTOCOL_VERSION,
+		    plugin_obs_version.empty() ? "(unknown)" : plugin_obs_version.c_str());
+	std::printf("Flow control: %llu credits in %llu CREDIT frames (%llu used, %lld remaining)\n",
+		    static_cast<unsigned long long>(credits_total),
+		    static_cast<unsigned long long>(credit_frames),
+		    static_cast<unsigned long long>(packets_sent),
+		    static_cast<long long>(credits_available));
+	std::printf("Status: %llu frames (last: buffered %u/%u, underruns %u, overflows %u); PONGs: %llu\n",
+		    static_cast<unsigned long long>(status_count),
+		    static_cast<unsigned>(last_status.buffered),
+		    static_cast<unsigned>(last_status.capacity),
+		    static_cast<unsigned>(last_status.underruns),
+		    static_cast<unsigned>(last_status.overflows),
+		    static_cast<unsigned long long>(pong_count));
+	std::printf("Plugin frames read: %llu\n",
+		    static_cast<unsigned long long>(frames_received));
 	std::fflush(stdout);
-	CloseHandle(pipe);
 	return 0;
 }

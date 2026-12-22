@@ -816,6 +816,11 @@ pub struct Settings {
     /// WASAPI render endpoint id for the output (None = Windows default).
     pub output_device: Option<String>,
     pub output_device_name: String,
+    /// True once the user explicitly chose `output_device` (including `None` =
+    /// Windows default). False while the engine may auto-select the CABLE endpoint
+    /// on startup.
+    #[serde(default)]
+    pub output_device_selected: bool,
     pub volume: f32,
     pub default_on_enter: OnEnter,
     pub theme: String,
@@ -856,6 +861,7 @@ impl Default for Settings {
             obs_source_name: "Scene Music".into(),
             output_device: None,
             output_device_name: String::new(),
+            output_device_selected: false,
             volume: 0.8,
             default_on_enter: OnEnter::Fresh,
             theme: "graphite".into(),
@@ -1251,6 +1257,11 @@ pub enum Command {
     // Settings & OBS
     SetVolume(f32),
     UpdateSettings(Box<Settings>),
+    /// Ask the engine to flush pending saves, stop playback/workers and exit;
+    /// acknowledged on `ack` just before the engine loop leaves.
+    Shutdown {
+        ack: crossbeam_channel::Sender<()>,
+    },
     RefreshObsScenes,
     SetupObsSource,
     ReconnectObs,
@@ -1592,12 +1603,14 @@ mod tests {
         assert_eq!(defaults.preview_device, None);
         assert_eq!(defaults.preview_device_name, "");
         assert_eq!(defaults.preview_volume, 0.5);
+        assert!(!defaults.output_device_selected);
 
         // Old settings JSON without the preview fields uses the defaults above.
         let old: Settings = serde_json::from_str(r#"{ "volume": 0.8 }"#).unwrap();
         assert_eq!(old.preview_device, None);
         assert_eq!(old.preview_device_name, "");
         assert_eq!(old.preview_volume, 0.5);
+        assert!(!old.output_device_selected);
 
         let preview = PreviewView::default();
         assert_eq!(preview.track_id, None);

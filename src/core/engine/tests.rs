@@ -2507,6 +2507,78 @@ fn update_settings_diffs_obs_device_and_volume() {
 }
 
 #[test]
+fn update_settings_output_device_selection_flag() {
+    let dir = TestDir::new("device-selected-flag");
+    let lib = fixture(dir.path(), 1);
+    let initial = Settings {
+        output_device: Some("cable-id".into()),
+        output_device_name: "CABLE Input".into(),
+        ..Settings::default()
+    };
+    assert!(!initial.output_device_selected);
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), initial);
+    let _ = audio_kinds(&w);
+
+    // Explicitly choosing Windows default (None) marks the choice and sends
+    // SetDevice(None).
+    let mut next = e.settings.clone();
+    next.output_device = None;
+    next.output_device_name = String::new();
+    e.handle_command(Command::UpdateSettings(Box::new(next)));
+    assert_eq!(e.settings.output_device, None);
+    assert!(e.settings.output_device_selected);
+    assert!(e.dirty.settings);
+    let cmds = w.audio_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        AudioCommand::SetDevice(dev) => assert_eq!(*dev, None),
+        other => panic!("expected SetDevice(None), got {other:?}"),
+    }
+
+    // Volume-only update keeps the explicit Windows-default selection and flag.
+    e.dirty.settings = false;
+    let mut next = e.settings.clone();
+    next.volume = 0.25;
+    e.handle_command(Command::UpdateSettings(Box::new(next)));
+    assert_eq!(e.settings.volume, 0.25);
+    assert_eq!(e.settings.output_device, None);
+    assert!(e.settings.output_device_selected);
+    assert!(e.dirty.settings);
+    let cmds = w.audio_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(cmds[0], AudioCommand::SetVolume(_)));
+
+    // Unchanged settings echo leaves the flag and audio commands untouched.
+    e.dirty.settings = false;
+    let echo = e.settings.clone();
+    e.handle_command(Command::UpdateSettings(Box::new(echo)));
+    assert!(e.settings.output_device_selected);
+    assert_eq!(e.settings.output_device, None);
+    assert!(!e.dirty.settings);
+    assert!(w.audio_cmds().is_empty());
+
+    // Even a stale echo with `output_device_selected = false` and the same
+    // output_device must not clear the persisted explicit flag.
+    let mut stale_echo = e.settings.clone();
+    stale_echo.output_device_selected = false;
+    e.handle_command(Command::UpdateSettings(Box::new(stale_echo)));
+    assert!(e.settings.output_device_selected);
+    assert_eq!(e.settings.output_device, None);
+    assert!(!e.dirty.settings);
+    assert!(w.audio_cmds().is_empty());
+
+    // Picking a concrete endpoint also sets and keeps the flag.
+    let mut next = e.settings.clone();
+    next.output_device = Some("other".into());
+    next.output_device_name = "Other".into();
+    e.handle_command(Command::UpdateSettings(Box::new(next)));
+    assert_eq!(e.settings.output_device.as_deref(), Some("other"));
+    assert!(e.settings.output_device_selected);
+    assert!(e.dirty.settings);
+    assert_eq!(audio_kinds(&w), vec!["device"]);
+}
+
+#[test]
 fn output_device_resolution_event_updates_name_for_current_device_only() {
     let dir = TestDir::new("device-resolve");
     let lib = fixture(dir.path(), 1);
@@ -2658,6 +2730,94 @@ fn changing_output_device_while_playing_resumes_on_new_endpoint() {
 }
 
 #[test]
+fn voice_replace_stop_end_and_device_change_cancel_sources() {
+    let dir = TestDir::new("cancel-main");
+    let lib = fixture(dir.path(), 3);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102, 103],
+    )];
+    let initial = Settings {
+        output_device: Some("old".into()),
+        output_device_name: "Old".into(),
+        ..Settings::default()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, initial);
+    obs_scene(&mut e, "S");
+    let first = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    assert!(!first.load(Ordering::Acquire), "active voice not cancelled");
+    let _ = audio_kinds(&w);
+
+    // Next: start_track releases the old voice and starts a fresh source.
+    e.handle_command(Command::Next);
+    assert!(
+        first.load(Ordering::Acquire),
+        "replaced voice source is cancelled"
+    );
+    let second = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    assert!(!second.load(Ordering::Acquire), "new voice not cancelled");
+    let _ = audio_kinds(&w);
+
+    // Device change cancels the old voice before restarting the same track.
+    let mut s = e.settings.clone();
+    s.output_device = Some("new".into());
+    s.output_device_name = "New".into();
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert!(
+        second.load(Ordering::Acquire),
+        "device-change voice source is cancelled"
+    );
+    let third = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    assert!(
+        !third.load(Ordering::Acquire),
+        "restarted voice not cancelled"
+    );
+    let _ = audio_kinds(&w);
+
+    // Stop cancels the active voice source.
+    e.handle_command(Command::Stop);
+    assert!(
+        third.load(Ordering::Acquire),
+        "stopped voice source is cancelled"
+    );
+    assert!(e.current.is_none());
+    let _ = audio_kinds(&w);
+
+    // Natural end (handle_track_ended taking `current`) cancels that source.
+    e.start_track(1, 101, 0, false, None);
+    let fourth = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    assert!(!fourth.load(Ordering::Acquire));
+    end_voice(&mut e);
+    assert!(
+        fourth.load(Ordering::Acquire),
+        "ended voice source is cancelled"
+    );
+
+    // DeviceError for the active voice cancels its source and clears playback.
+    assert!(
+        e.current.is_some(),
+        "natural end advanced to the next track"
+    );
+    let active = e.current.as_ref().unwrap();
+    let voice_token = active.voice_token;
+    let fifth = Arc::clone(&active.cancel);
+    assert!(!fifth.load(Ordering::Acquire));
+    e.handle_internal(InternalEvent::Audio(AudioEvent::DeviceError {
+        message: "device lost".into(),
+        voice_token: Some(voice_token),
+    }));
+    assert!(
+        fifth.load(Ordering::Acquire),
+        "device-error voice source is cancelled"
+    );
+    assert!(e.current.is_none());
+}
+
+#[test]
 fn obs_request_commands_forward_to_worker() {
     let dir = TestDir::new("obs-cmds");
     let lib = fixture(dir.path(), 1);
@@ -2785,6 +2945,86 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
         message: "worker says hi".into(),
     }));
     assert!(logs_contain(&e, "worker says hi"));
+}
+
+#[test]
+fn obs_disconnect_clears_stale_scene_view_but_keeps_playback() {
+    let dir = TestDir::new("obs-disconnect-view");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![
+        playlist(
+            1,
+            "One",
+            Some("Scene 1"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101],
+        ),
+        playlist(
+            2,
+            "Two",
+            Some("Scene 2"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[102],
+        ),
+    ];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "Scene 1");
+    assert_eq!(
+        e.obs.scenes,
+        vec!["Scene 1".to_string(), "Other".to_string()]
+    );
+    assert_eq!(e.obs.current_scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    let current_generation = e.current.as_ref().unwrap().generation;
+    let live_scene = e.live_scene.clone();
+    let _ = audio_kinds(&w);
+
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
+        reason: "connection reset".into(),
+    }));
+    assert!(!e.obs.connected);
+    assert_eq!(e.obs.error.as_deref(), Some("connection reset"));
+    assert!(
+        e.obs.scenes.is_empty(),
+        "stale scene cards are cleared on disconnect"
+    );
+    assert_eq!(
+        e.obs.current_scene, None,
+        "no false LIVE scene while disconnected"
+    );
+    // Playback, the active voice and the live scene stay intact.
+    assert_eq!(e.live_scene, live_scene);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.current.as_ref().unwrap().generation, current_generation);
+    assert!(!e.current.as_ref().unwrap().cancel.load(Ordering::Acquire));
+    assert!(audio_kinds(&w).is_empty());
+
+    // Reconnect repopulates the scene view without disturbing playback.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
+        version: "5.5.0".into(),
+    }));
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
+        scenes: vec!["Scene 1".into(), "Scene 2".into()],
+        current: Some("Scene 1".into()),
+    }));
+    assert_eq!(
+        e.obs.scenes,
+        vec!["Scene 1".to_string(), "Scene 2".to_string()]
+    );
+    assert_eq!(e.obs.current_scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.obs.error, None);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.live_scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.current.as_ref().unwrap().generation, current_generation);
+    assert!(
+        audio_kinds(&w).is_empty(),
+        "same scene after reconnect does not restart playback"
+    );
 }
 
 #[test]
@@ -5163,6 +5403,59 @@ fn preview_restart_reuses_channel_and_stop_preview_shuts_down() {
     assert!(w.preview_cmds().is_empty());
     assert_eq!(e.logs.len(), logs_before);
     assert!(w.audio_cmds().is_empty(), "main mixer untouched");
+}
+
+#[test]
+fn preview_stop_replace_and_device_change_cancel_sources() {
+    let dir = TestDir::new("cancel-preview");
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    e.handle_command(Command::PreviewTrack(101));
+    let first = Arc::clone(&e.preview_current.as_ref().unwrap().cancel);
+    assert!(
+        !first.load(Ordering::Acquire),
+        "active preview not cancelled"
+    );
+    let _ = w.preview_cmds();
+
+    // A new preview replaces and cancels the old source.
+    e.handle_command(Command::PreviewTrack(102));
+    assert!(
+        first.load(Ordering::Acquire),
+        "replaced preview source is cancelled"
+    );
+    let second = Arc::clone(&e.preview_current.as_ref().unwrap().cancel);
+    assert!(!second.load(Ordering::Acquire));
+    let _ = w.preview_cmds();
+
+    // StopPreview cancels the active source.
+    e.handle_command(Command::StopPreview);
+    assert!(
+        second.load(Ordering::Acquire),
+        "stopped preview source is cancelled"
+    );
+    assert!(e.preview_current.is_none());
+
+    // Preview device change stops and cancels an active preview source.
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let third = Arc::clone(&e.preview_current.as_ref().unwrap().cancel);
+    assert!(!third.load(Ordering::Acquire));
+    let mut s = e.settings.clone();
+    s.preview_device = Some("prev-new".into());
+    s.preview_device_name = "New".into();
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert!(
+        third.load(Ordering::Acquire),
+        "preview device change cancels the active source"
+    );
+    assert!(e.preview_current.is_none());
 }
 
 #[test]

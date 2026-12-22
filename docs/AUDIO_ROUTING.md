@@ -74,7 +74,11 @@ that streams a 440 Hz tone. Verified end-to-end on a portable OBS 33.0.3 copy: p
 source appeared in the Audio Mixer, handshake reported `plugin 0.1.0, protocol 1, OBS
 33.0.3`, and a 6 s OBS recording captured the tone (mean −15.1 dB / max −11.4 dB) with no
 WASAPI render endpoint or VB-Cable path; plugin-internal handshake→first-output latency was
-26 ms. **Phases 1–4 remain open** — the app does not send playback into the pipe yet, there
+26 ms. The Phase 0 proof was hardened with pure C++17 `protocol.h`/`ring.h`/`playout.h`
+helpers and host tests (`plugin-tests.exe`, 1175 checks via CTest), a resynchronizable
+high-resolution playout clock, safe pipe cancellation/teardown, and a CI `plugin` job
+building the full DLL against OBS 33.0.3 headers with a stub `obs.lib` and running CTest.
+**Phases 1–4 remain open** — the app does not send playback into the pipe yet, there
 is no OBS setup/route UI, no app-managed installer, and no E2E/soak measurement; VB-Cable is
 still the app's default route.
 

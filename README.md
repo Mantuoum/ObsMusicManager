@@ -5,7 +5,7 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 5 plus the UI fix round (schema v5; Library preview and showcase fallback covers included). The behaviour contract is [`SPEC.md`](SPEC.md);
+**Status:** MVP, review round 5 plus the UI fix round and the latest Critic-fix round (schema v6; Library preview, showcase fallback covers, persisted output-device selection and deterministic shutdown included). The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md). The F-01 native OBS plugin
 **Phase 0 proof** lives in [`plugin/`](plugin/README.md) — it is not wired into app
 playback yet and the app still routes audio through VB-Cable.
@@ -34,7 +34,11 @@ debug builds keep the console for logs. The first build compiles Rune from git a
    **Set up OBS source**. The app creates (or reuses) an Audio Input Capture source named
    *Scene Music* on the `CABLE Output` device, turns its monitoring off, and makes sure it is an
    **enabled** scene item in every scene (an existing *Scene Music* item that was disabled in a
-   scene is re-enabled) so music keeps playing across scene switches.
+   scene is re-enabled) so music keeps playing across scene switches. If OBS disconnects,
+   music keeps playing and the Scenes list clears (no stale scene cards or LIVE badge) until
+   it reconnects. In Settings → Audio, fresh settings automatically pick `CABLE Input` when
+   present; changing the output device (including choosing Windows default) is saved as an
+   explicit choice and kept across restarts.
 3. **Library:** *Import* local audio files, *Import folder* for a whole folder (scanned
    recursively on a worker thread), or drag files/folders onto the window. Only the path
    reference is stored in `config/library.json` — files are never copied or moved, and
@@ -82,7 +86,8 @@ The panels are a Rune dock workspace: drag panes to redock or split, click a pan
 **Docks → Fullscreen selected pane** to maximize/restore it. Pane selection and the minimum
 pane width (220 px) are unchanged. **Docks → Reset docks** restores the default. The default
 layout is **V2 — Scenes first**; any saved layout wins, and `OMM_UI_LAYOUT=v1|v2|v3|v4` picks a
-different default/reset preset:
+different default/reset preset. The layout file is written synchronously and atomically on
+changes/exit, and **Reset docks** removes the saved file synchronously:
 
 | Variant | Shape | Snapshot |
 | --- | --- | --- |
@@ -145,7 +150,7 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 - **Item scale:** Settings → Appearance has one **Item scale** control (Small / Mid / Large,
   default Mid) that applies to both the Library and the Scene Playlist together (factor
   0.85 / 1.0 / 1.25). It applies immediately and persists in `settings.json`
-  (`item_scale`; current schema v5). It scales item rows/cards, covers, titles, format tags,
+  (`item_scale`; current schema v6). It scales item rows/cards, covers, titles, format tags,
   metadata/durations, badges, padding and gaps in the List and Box views; transport and
   panel chrome stay the same. Demo scenes: `demo-scaled` and `demo-box-scaled` (Large),
   `demo-scaled-small` (Small).
@@ -168,7 +173,7 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   default unless another endpoint is chosen in Settings → Audio — never the OBS cable, and
   without pausing or stopping OBS/main playback. Preview volume defaults to 50% and is
   adjusted live with the slider in the **Library preview** card of Settings → Audio
-  (persisted in `settings.json` with the preview device; current schema v5). Ctrl/Cmd/Shift
+  (persisted in `settings.json` with the preview device; current schema v6). Ctrl/Cmd/Shift
   clicks build a multi-selection without starting or stopping a preview. Click the
   previewing selected track again, click blank Library space, press Esc, or remove the track
   to stop. Missing/unreadable local files show a warning toast and never start playback;
@@ -286,16 +291,19 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: **477 library tests passed** (5 ignored live YouTube) + doc tests
+Current verified counts: **494 library tests passed** (5 ignored live YouTube) + doc tests
 (0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
 persistence. It expects VB-Audio Virtual Cable to be installed.
 
-Continuous integration (`.github/workflows/ci.yml`) runs formatting, clippy, library tests,
-doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Locally,
-`scripts\ui-smoke.ps1` runs a headless UI smoke pass over the key demo scenes at 1280×800 and
-960×600 and checks the snapshot PNGs and accessibility-tree keys (currently 22/22 checks).
+Continuous integration (`.github/workflows/ci.yml`) has a Rust job that runs formatting,
+clippy, library tests, doc tests and compiles `mvp_flow` (it does not run the live
+audio/OBS flow), plus a separate `plugin` job on Windows that sparse-clones OBS 33.0.3
+headers, generates a stub `obs.lib`, builds the plugin DLL, tone client and host tests, and
+runs CTest. Locally, `scripts\ui-smoke.ps1` runs a headless UI smoke pass over the key demo
+scenes at 1280×800 and 960×600 and checks the snapshot PNGs and accessibility-tree keys
+(currently 22/22 checks).
 
 ### Native OBS plugin (F-01 — Phase 0 proof only)
 
@@ -304,12 +312,22 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
 C++17 OBS Studio 33+ source plugin (`obs-music-manager.dll`, source id
 `obs_music_manager_source`, display name **Obs Music Manager (Direct)**) that connects as a
 named-pipe client to `\\.\pipe\obs-music-manager-audio-v1` (protocol v1) and outputs
-48 kHz stereo f32 planar audio to OBS. `plugin/tools/tone_client.cpp` builds a throwaway
-`plugin-tone.exe` test server that streams a 440 Hz stereo tone.
+48 kHz stereo f32 planar audio to OBS. The protocol, ring and playout logic are pure C++17
+headers (`plugin/src/{protocol.h, ring.h, playout.h}`) covered by host unit tests
+(`plugin-tests.exe`, 1175 checks via CTest): framing/validation, handshake/state/audio
+sanitization, ring overflow/prefill/underrun and playout cadence/stall resync. The playout
+thread uses a resynchronizable 100 Hz clock on a high-resolution waitable timer (coarse
+fallback only), and pipe teardown cancels pending overlapped I/O and joins threads before
+closing the handle. `plugin/tools/tone_client.cpp` builds a throwaway `plugin-tone.exe`
+test server that streams a 440 Hz stereo tone with a concurrent reader validating plugin
+HELLO/CREDIT/STATUS/PONG/ERROR and CREDIT-based flow control (default 15 s, up to 300 s).
 
 Build it with `powershell -ExecutionPolicy Bypass -File plugin\build.ps1` (requires VS2022
 C++ desktop workload, CMake, Git, and an installed OBS 33+; see
-[`plugin/README.md`](plugin/README.md) for build/install/test details). Phase 0 was verified
+[`plugin/README.md`](plugin/README.md) for build/install/test details). `-HostTestsOnly`
+builds only the host tests and tone client (no OBS SDK), and `-StubObsImportLib` is the CI
+path that generates a stub `obs.lib` and builds the full plugin DLL + tone client + tests.
+Phase 0 was verified
 end-to-end on a portable OBS 33.0.3 copy: the plugin loaded, the source appeared in the
 Audio Mixer, the handshake reported `plugin 0.1.0, protocol 1, OBS 33.0.3`, and a 6 s OBS
 recording captured the 440 Hz tone (mean −15.1 dB / max −11.4 dB) with no WASAPI or
@@ -348,9 +366,16 @@ manual install target is `C:\ProgramData\obs-studio\plugins\obs-music-manager\` 
   decoder/source path.
 - **Audio routes to OBS by one cable.** Scene/playlist playback goes to exactly one OBS source
   through the VB-Audio Virtual Cable, never to speakers; the only way to hear playlist
-  playback locally is OBS's own audio monitoring for that source. Library preview is separate:
+  playback locally is OBS's own audio monitoring for that source. Fresh settings pick
+  `CABLE Input` automatically when present; changing the output device in Settings → Audio
+  (including choosing Windows default) is saved as an explicit choice and kept across
+  restarts. Library preview is separate:
   it plays directly to the preview output device (Windows system output by default), never
   the OBS cable, and never pauses or changes OBS/main playback.
+- **Clean exit.** Quitting from File → Exit, `Ctrl+Q`, the tray menu, or closing the window
+  (when not hiding to tray) flushes pending saves and shuts the audio and OBS workers down
+  deterministically; minimizing to the tray keeps playback running. Dock layout is saved
+  synchronously and atomically.
 - **Library preview.** Plain click or Enter/Space on a Library item selects and previews it
   through the separate preview output path at its own volume (default 50%, live-adjusted in
   Settings → Audio); the endpoint defaults to Windows system output and is independently
@@ -406,7 +431,7 @@ application icon (`assets/icon.png`, `assets/app.ico`) is original artwork gener
 | [`plugin/README.md`](plugin/README.md) | F-01 Phase 0 OBS plugin proof: build, install, test, limitations (GPL-2.0-or-later, own `plugin/LICENSE`) |
 | [`docs/layouts/compare.html`](docs/layouts/compare.html) | Side-by-side preview of the four dock layout variants (`docs/layouts/v1..v4.png`) |
 | [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over key demo scenes at 1280×800 and 960×600 (PNG + tree key checks) |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: fmt, clippy, library/doc tests, compile `mvp_flow` |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: Rust job (fmt, clippy, lib/doc tests, compile `mvp_flow`) + plugin job (stub-link full DLL, tone client, host tests via CTest) |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (all `Cargo.lock` Rust packages, build-time tools, separate GPL-2.0-or-later `plugin/` OBS plugin, yt-dlp, VB-Audio, OBS; icon is original artwork) |
 

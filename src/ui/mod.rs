@@ -47,7 +47,8 @@ use rune_kit::Kit;
 
 use crate::api::{
     normalized_path, Command, CustomTheme, GroupId, Library, Notice, NoticeLevel, PlayState,
-    Playlist, PlaylistId, Settings, ShortcutAction, Snapshot, Track, TrackId, TrackSource,
+    PlaybackView, Playlist, PlaylistId, Settings, ShortcutAction, Snapshot, Track, TrackId,
+    TrackSource,
 };
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
@@ -299,6 +300,68 @@ pub(super) fn dismiss_toast(s: &mut AppState, tx: &mut Tx) {
     advance_toast(&mut s.toast, &mut s.toast_queue, tx.clock());
 }
 
+/// Seek-slider drag/goal override: `target_ms` is shown instead of the reported position
+/// until playback reaches it (or stops/fails/switches away from `track_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubOverride {
+    pub track_id: Option<TrackId>,
+    pub target_ms: u64,
+}
+
+/// True when a seek-slider override should be dropped for the current playback view: the
+/// track changed or disappeared, playback is neither playing nor paused (stopped/failed),
+/// or the reported position is already close to the requested target. Prevents a stuck
+/// override after a stop, failure or track replacement.
+pub fn scrub_should_clear(scrub: &ScrubOverride, pb: &PlaybackView) -> bool {
+    if pb.track_id != scrub.track_id {
+        return true;
+    }
+    if !matches!(pb.state, PlayState::Playing | PlayState::Paused) {
+        return true;
+    }
+    pb.position_ms.abs_diff(scrub.target_ms) < 1500
+}
+
+/// Saved settings values the four OBS draft inputs and the yt-dlp draft were last synced
+/// against (`None` before the first sync).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftBaseline {
+    obs_host: String,
+    obs_port: u16,
+    obs_password: String,
+    obs_source: String,
+    ytdlp: String,
+}
+
+impl DraftBaseline {
+    fn from_settings(st: &Settings) -> Self {
+        Self {
+            obs_host: st.obs_host.clone(),
+            obs_port: st.obs_port,
+            obs_password: st.obs_password.clone(),
+            obs_source: st.obs_source_name.clone(),
+            ytdlp: st.ytdlp_path.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DraftFocus {
+    obs_host: bool,
+    obs_port: bool,
+    obs_password: bool,
+    obs_source: bool,
+    ytdlp: bool,
+}
+
+struct SettingsDrafts<'a> {
+    obs_host: &'a mut TextEdit,
+    obs_port: &'a mut TextEdit,
+    obs_password: &'a mut TextEdit,
+    obs_source: &'a mut TextEdit,
+    ytdlp: &'a mut TextEdit,
+}
+
 pub struct AppState {
     pub handle: CoreHandle,
     pub app: AppHandle<AppState>,
@@ -344,8 +407,11 @@ pub struct AppState {
     pub obs_password: TextEdit,
     pub obs_source: TextEdit,
     pub ytdlp: TextEdit,
-    /// Seek slider position in milliseconds while the user is dragging it.
-    pub scrubbing_ms: Option<u64>,
+    /// Saved settings values the drafts were last synced against (`None` before first sync);
+    /// a later snapshot only overwrites a draft when that field's saved value changed.
+    draft_baseline: Option<DraftBaseline>,
+    /// Seek slider target while dragging / after a seek, tied to the track it was made on.
+    pub scrub_override: Option<ScrubOverride>,
     /// Volume slider position while the user is dragging it.
     pub volume_drag: Option<f32>,
     /// Preview volume slider position while the user is dragging it in Settings → Audio.
@@ -432,7 +498,8 @@ impl AppState {
             obs_password: TextEdit::new(""),
             obs_source: TextEdit::new(""),
             ytdlp: TextEdit::new(""),
-            scrubbing_ms: None,
+            draft_baseline: None,
+            scrub_override: None,
             volume_drag: None,
             preview_volume_drag: None,
             transition_ms_drag: None,
@@ -472,22 +539,28 @@ impl AppState {
         self.send(Command::UpdateSettings(Box::new(st)));
     }
 
-    /// Inline library selection in display order (used for Add-to-playlist and CreateGroup).
+    /// Current library selection ids in stable ascending id order (used for Add-to-playlist
+    /// and CreateGroup).
     pub fn selected_ids(&self) -> Vec<TrackId> {
         self.library_selection.iter().copied().collect()
     }
 
+    /// Synchronously persists the dock layout atomically (temp file + rename) to
+    /// `config/dock_layout.json`. Called only on dock changes/exit; the JSON is tiny.
     pub fn save_layout(&self) {
         let Ok(json) = serde_json::to_string_pretty(&self.dock) else {
             return;
         };
-        let path = layout_path();
-        std::thread::spawn(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, json);
-        });
+        if let Err(err) = write_layout_file(&layout_path(), &json) {
+            eprintln!("[omm] failed to save dock layout: {err}");
+        }
+    }
+
+    /// Flushes the dock layout and asks the core to flush pending saves and stop its workers
+    /// and engine thread (bounded 2 s) before the process exits. Safe to call repeatedly.
+    pub fn flush_and_shutdown(&mut self) {
+        self.save_layout();
+        let _ = self.handle.shutdown(Duration::from_secs(2));
     }
 
     pub fn is_menu_open(&self, key: &str) -> bool {
@@ -506,6 +579,39 @@ impl AppState {
 
 pub fn layout_path() -> std::path::PathBuf {
     crate::storage::config_dir().join("dock_layout.json")
+}
+
+/// Writes `json` to `path` atomically: creates the parent directory, writes a sibling temp
+/// file and renames it over the destination (replacing an existing file on Windows). Leaves
+/// no temp file behind on failure.
+fn write_layout_file(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    let Some(dir) = path.parent() else {
+        return std::fs::write(path, json);
+    };
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dock_layout.json");
+    let tmp = dir.join(format!("{name}.tmp"));
+    if let Err(err) = std::fs::write(&tmp, json) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Removes the saved layout file; a missing file is fine.
+fn remove_layout_file(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Environment variable selecting the default dock layout preset (`v1`..`v4`, default `v2`).
@@ -646,11 +752,10 @@ fn load_dock() -> DockLayout<PanelId> {
 pub fn reset_docks(s: &mut AppState) {
     s.dock = default_dock();
     s.open_menu = None;
-    // Remove the saved layout so the next launch starts from the default again.
-    let path = layout_path();
-    std::thread::spawn(move || {
-        let _ = std::fs::remove_file(path);
-    });
+    // Remove the saved layout synchronously so the next launch starts from the default again.
+    if let Err(err) = remove_layout_file(&layout_path()) {
+        eprintln!("[omm] failed to remove dock layout: {err}");
+    }
 }
 
 fn toggle_pane_maximize(s: &mut AppState, id: PanelId) {
@@ -837,24 +942,94 @@ fn fix_selected_scene(s: &mut AppState) {
     }
 }
 
+/// Decides whether a draft input should be replaced from `saved`. The first sync (`prev_saved`
+/// `None`) populates every field; later syncs only replace a draft whose field's saved value
+/// actually changed since the last sync (and that is not focused). Repeated snapshots that
+/// carry unchanged settings therefore never wipe edits in progress.
+fn draft_should_replace(draft: &str, focused: bool, prev_saved: Option<&str>, saved: &str) -> bool {
+    if focused || draft == saved {
+        return false;
+    }
+    match prev_saved {
+        None => true,
+        Some(prev) => prev != saved,
+    }
+}
+
+fn sync_draft_field(
+    draft: &mut TextEdit,
+    focused: bool,
+    prev_saved: Option<&str>,
+    saved: &str,
+) -> bool {
+    if !draft_should_replace(&draft.text, focused, prev_saved, saved) {
+        return false;
+    }
+    *draft = TextEdit::new(saved);
+    true
+}
+
+/// Applies the draft sync against the saved settings `saved`, using `baseline` as the last
+/// synced saved values and updating it to `saved` afterwards.
+fn sync_draft_texts(
+    drafts: &mut SettingsDrafts<'_>,
+    focus: DraftFocus,
+    baseline: &mut Option<DraftBaseline>,
+    saved: &Settings,
+) {
+    let current = DraftBaseline::from_settings(saved);
+    let prev = baseline.as_ref();
+    let prev_port = prev.map(|b| b.obs_port.to_string());
+    sync_draft_field(
+        drafts.obs_host,
+        focus.obs_host,
+        prev.map(|b| b.obs_host.as_str()),
+        &current.obs_host,
+    );
+    sync_draft_field(
+        drafts.obs_port,
+        focus.obs_port,
+        prev_port.as_deref(),
+        &current.obs_port.to_string(),
+    );
+    sync_draft_field(
+        drafts.obs_password,
+        focus.obs_password,
+        prev.map(|b| b.obs_password.as_str()),
+        &current.obs_password,
+    );
+    sync_draft_field(
+        drafts.obs_source,
+        focus.obs_source,
+        prev.map(|b| b.obs_source.as_str()),
+        &current.obs_source,
+    );
+    sync_draft_field(
+        drafts.ytdlp,
+        focus.ytdlp,
+        prev.map(|b| b.ytdlp.as_str()),
+        &current.ytdlp,
+    );
+    *baseline = Some(current);
+}
+
 fn sync_drafts(s: &mut AppState) {
-    let st = s.last_snapshot.settings.clone();
-    if !s.obs_host.focused && s.obs_host.text != st.obs_host {
-        s.obs_host = TextEdit::new(st.obs_host.clone());
-    }
-    let port = st.obs_port.to_string();
-    if !s.obs_port.focused && s.obs_port.text != port {
-        s.obs_port = TextEdit::new(port);
-    }
-    if !s.obs_password.focused && s.obs_password.text != st.obs_password {
-        s.obs_password = TextEdit::new(st.obs_password.clone());
-    }
-    if !s.obs_source.focused && s.obs_source.text != st.obs_source_name {
-        s.obs_source = TextEdit::new(st.obs_source_name.clone());
-    }
-    if !s.ytdlp.focused && s.ytdlp.text != st.ytdlp_path {
-        s.ytdlp = TextEdit::new(st.ytdlp_path.clone());
-    }
+    let saved = s.last_snapshot.settings.clone();
+    let focus = DraftFocus {
+        obs_host: s.obs_host.focused,
+        obs_port: s.obs_port.focused,
+        obs_password: s.obs_password.focused,
+        obs_source: s.obs_source.focused,
+        ytdlp: s.ytdlp.focused,
+    };
+    let mut drafts = SettingsDrafts {
+        obs_host: &mut s.obs_host,
+        obs_port: &mut s.obs_port,
+        obs_password: &mut s.obs_password,
+        obs_source: &mut s.obs_source,
+        ytdlp: &mut s.ytdlp,
+    };
+    sync_draft_texts(&mut drafts, focus, &mut s.draft_baseline, &saved);
 }
 
 fn push_toast(s: &mut AppState, tx: &mut Tx, kind: ToastKind, secs: f64, msg: impl Into<String>) {
@@ -1040,7 +1215,10 @@ fn install_tray(shared: &Arc<TrayShared>) {
                 }
             }
             "play_pause" => cb.send(Command::TogglePause),
-            "exit" => cb.app.quit(),
+            "exit" => {
+                cb.core.shutdown(Duration::from_secs(2));
+                cb.app.quit();
+            }
             _ => {}
         },
         _ => {}
@@ -1056,15 +1234,16 @@ fn install_tray(shared: &Arc<TrayShared>) {
 /// with "Minimize to tray when closing" on (and a tray icon present), the window hides to the
 /// tray and the app keeps running; otherwise the app quits.
 fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
-    s.save_layout();
-    if s.snap().settings.minimize_to_tray {
+    let hide =
+        s.snap().settings.minimize_to_tray && s.tray.as_ref().is_some_and(|tray| tray.tray_ready());
+    if hide {
+        s.save_layout();
         if let Some(tray) = &s.tray {
-            if tray.tray_ready() {
-                tray.hide();
-                return CloseResponse::Defer;
-            }
+            tray.hide();
         }
+        return CloseResponse::Defer;
     }
+    s.flush_and_shutdown();
     s.app.quit();
     CloseResponse::Defer
 }
@@ -1167,7 +1346,7 @@ pub fn run(handle: CoreHandle) {
         .keep_running()
         .on_close_request(on_close_request)
         .on_close(|s, _| s.save_layout())
-        .on_quit(|s: &mut AppState, _: &mut Tx| s.save_layout())
+        .on_quit(|s: &mut AppState, _: &mut Tx| s.flush_and_shutdown())
         .on_reopen(|s: &mut AppState, _has_visible: bool, _tx: &mut Tx| {
             // A second launch (single-instance hand-off) reopens the window: keep the tray label
             // in sync; return false so Rune's default shows/activates the main window.
@@ -1329,12 +1508,14 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 s.selected_playlist_item = None;
             }
         }
-        // Finish a scrubbing gesture once the core reports the seeked position close by.
-        if let Some(target) = s.scrubbing_ms {
-            let pos = s.last_snapshot.playback.position_ms;
-            if pos.abs_diff(target) < 1500 {
-                s.scrubbing_ms = None;
-            }
+        // Finish a scrubbing gesture once the core reports the seeked position close by, or
+        // drop it immediately when playback stopped/failed or moved to another track.
+        let clear_scrub = s
+            .scrub_override
+            .as_ref()
+            .is_some_and(|scrub| scrub_should_clear(scrub, &s.last_snapshot.playback));
+        if clear_scrub {
+            s.scrub_override = None;
         }
         if let Some(v) = s.volume_drag {
             if (s.last_snapshot.settings.volume - v).abs() < 0.01 {
@@ -1736,7 +1917,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && binding_matches(ev, &shortcuts.quit)
         && !(editing && !binding_has_command_mod(&shortcuts.quit))
     {
-        s.save_layout();
+        s.flush_and_shutdown();
         tx.quit();
         return true;
     }
@@ -2853,5 +3034,302 @@ mod tests {
         );
         assert!(inv.is_empty());
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn scrub_override_clears_when_reached_stopped_failed_or_track_changes() {
+        let pb = |state: PlayState, track: Option<TrackId>, position_ms: u64| PlaybackView {
+            state,
+            track_id: track,
+            position_ms,
+            ..Default::default()
+        };
+        let scrub = ScrubOverride {
+            track_id: Some(7),
+            target_ms: 30_000,
+        };
+        // Normal seek: stays while far from the target, clears once near it.
+        assert!(!scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Playing, Some(7), 5_000)
+        ));
+        assert!(!scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Playing, Some(7), 28_499)
+        ));
+        assert!(scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Playing, Some(7), 28_600)
+        ));
+        assert!(scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Playing, Some(7), 31_499)
+        ));
+        // Paused near the target clears; paused far away keeps the target displayed.
+        assert!(scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Paused, Some(7), 30_000)
+        ));
+        assert!(!scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Paused, Some(7), 10_000)
+        ));
+        // Stop or failure clears immediately even if the position never reached the target.
+        assert!(scrub_should_clear(&scrub, &pb(PlayState::Stopped, None, 0)));
+        assert!(scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Stopped, Some(7), 5_000)
+        ));
+        // Track replacement clears even while playing at a far-away position.
+        assert!(scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Playing, Some(8), 5_000)
+        ));
+        assert!(scrub_should_clear(
+            &scrub,
+            &pb(PlayState::Playing, None, 5_000)
+        ));
+    }
+
+    fn test_layout_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "omm-ui-layout-{}-{tag}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn layout_file_writes_atomically_replaces_and_removes() {
+        let dir = test_layout_dir("atomic");
+        let path = dir.join("nested").join("dock_layout.json");
+        let first_layout = default_dock_for("v2");
+        let first_json = serde_json::to_string_pretty(&first_layout).unwrap();
+        write_layout_file(&path, &first_json).expect("first layout write");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first_json);
+        let parsed: DockLayout<PanelId> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed, first_layout);
+
+        // A second save replaces the existing file atomically and leaves no temp file behind.
+        let second_layout = default_dock_for("v3");
+        let second_json = serde_json::to_string_pretty(&second_layout).unwrap();
+        write_layout_file(&path, &second_json).expect("second layout write");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), second_json);
+        let mut entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["dock_layout.json".to_string()]);
+
+        // Removal is synchronous and idempotent.
+        remove_layout_file(&path).expect("remove layout");
+        assert!(!path.exists());
+        remove_layout_file(&path).expect("removing a missing layout is fine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TestDrafts {
+        obs_host: TextEdit,
+        obs_port: TextEdit,
+        obs_password: TextEdit,
+        obs_source: TextEdit,
+        ytdlp: TextEdit,
+    }
+
+    impl TestDrafts {
+        fn empty() -> Self {
+            Self {
+                obs_host: TextEdit::new(""),
+                obs_port: TextEdit::new(""),
+                obs_password: TextEdit::new(""),
+                obs_source: TextEdit::new(""),
+                ytdlp: TextEdit::new(""),
+            }
+        }
+
+        fn sync(
+            &mut self,
+            baseline: &mut Option<DraftBaseline>,
+            saved: &Settings,
+            focus: DraftFocus,
+        ) {
+            let mut drafts = SettingsDrafts {
+                obs_host: &mut self.obs_host,
+                obs_port: &mut self.obs_port,
+                obs_password: &mut self.obs_password,
+                obs_source: &mut self.obs_source,
+                ytdlp: &mut self.ytdlp,
+            };
+            sync_draft_texts(&mut drafts, focus, baseline, saved);
+        }
+
+        fn texts(&self) -> (String, String, String, String, String) {
+            (
+                self.obs_host.text.clone(),
+                self.obs_port.text.clone(),
+                self.obs_password.text.clone(),
+                self.obs_source.text.clone(),
+                self.ytdlp.text.clone(),
+            )
+        }
+    }
+
+    #[test]
+    fn sync_drafts_first_sync_populates_all_fields() {
+        let saved = Settings {
+            obs_host: "10.0.0.5".into(),
+            obs_port: 4460,
+            obs_password: "s3cret".into(),
+            obs_source_name: "Game Music".into(),
+            ytdlp_path: "C:/tools/yt-dlp.exe".into(),
+            ..Settings::default()
+        };
+        let mut drafts = TestDrafts::empty();
+        let mut baseline = None;
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        assert_eq!(
+            drafts.texts(),
+            (
+                "10.0.0.5".into(),
+                "4460".into(),
+                "s3cret".into(),
+                "Game Music".into(),
+                "C:/tools/yt-dlp.exe".into()
+            )
+        );
+        assert_eq!(baseline, Some(DraftBaseline::from_settings(&saved)));
+    }
+
+    #[test]
+    fn sync_drafts_preserves_unfocused_edits_across_unchanged_snapshots() {
+        let saved = Settings {
+            obs_host: "127.0.0.1".into(),
+            obs_port: 4455,
+            obs_password: "pw".into(),
+            obs_source_name: "Scene Music".into(),
+            ytdlp_path: "yt-dlp".into(),
+            ..Settings::default()
+        };
+        let mut drafts = TestDrafts::empty();
+        let mut baseline = None;
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        // The user edits host, then moves on to other fields (host is no longer focused).
+        drafts.obs_host = TextEdit::new("192.168.1.20");
+        drafts.obs_password = TextEdit::new("typed password");
+        // Repeated snapshots with the same saved values (every 250 ms during playback).
+        for _ in 0..5 {
+            drafts.sync(&mut baseline, &saved, DraftFocus::default());
+            assert_eq!(
+                drafts.texts(),
+                (
+                    "192.168.1.20".into(),
+                    "4455".into(),
+                    "typed password".into(),
+                    "Scene Music".into(),
+                    "yt-dlp".into()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn sync_drafts_updates_only_the_field_whose_saved_value_changed() {
+        let mut saved = Settings {
+            obs_host: "127.0.0.1".into(),
+            obs_port: 4455,
+            obs_password: "pw".into(),
+            obs_source_name: "Scene Music".into(),
+            ytdlp_path: "yt-dlp".into(),
+            ..Settings::default()
+        };
+        let mut drafts = TestDrafts::empty();
+        let mut baseline = None;
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        // Unrelated edit in progress must survive another field's saved change.
+        drafts.obs_host = TextEdit::new("edited host");
+        saved.obs_port = 4460;
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        assert_eq!(drafts.obs_host.text, "edited host");
+        assert_eq!(drafts.obs_port.text, "4460");
+        assert_eq!(drafts.obs_password.text, "pw");
+        // A focused field keeps what the user is typing even when its saved value changes.
+        drafts.obs_password = TextEdit::new("typing now");
+        saved.obs_password = "engine value".into();
+        drafts.sync(
+            &mut baseline,
+            &saved,
+            DraftFocus {
+                obs_password: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(drafts.obs_password.text, "typing now");
+        // An unfocused field whose saved value changed is refreshed from the snapshot.
+        drafts.obs_source = TextEdit::new("stale source");
+        saved.obs_source_name = "Scene Music".into();
+        // (saved value equals baseline here, so the stale edit stays until the saved changes)
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        assert_eq!(drafts.obs_source.text, "stale source");
+        saved.obs_source_name = "Stream Music".into();
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        assert_eq!(drafts.obs_source.text, "Stream Music");
+    }
+
+    #[test]
+    fn sync_drafts_multi_field_edit_save_snapshot_keeps_fields_consistent() {
+        let mut saved = Settings::default();
+        let mut drafts = TestDrafts::empty();
+        let mut baseline = None;
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+
+        // Edit every field before pressing Save; intervening unchanged snapshots keep edits.
+        drafts.obs_host = TextEdit::new("  localhost  ");
+        drafts.obs_port = TextEdit::new(" 4460 ");
+        drafts.obs_password = TextEdit::new("new password");
+        drafts.obs_source = TextEdit::new(" Stream Music ");
+        drafts.ytdlp = TextEdit::new(" C:/bin/yt-dlp.exe ");
+        for _ in 0..3 {
+            drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        }
+        assert_eq!(
+            drafts.texts(),
+            (
+                "  localhost  ".into(),
+                " 4460 ".into(),
+                "new password".into(),
+                " Stream Music ".into(),
+                " C:/bin/yt-dlp.exe ".into()
+            )
+        );
+
+        // Save sends UpdateSettings; the normalized values come back in the next snapshot.
+        let mut next = saved.clone();
+        next.obs_host = drafts.obs_host.text.trim().to_string();
+        next.obs_port = drafts.obs_port.text.trim().parse().unwrap();
+        next.obs_password = drafts.obs_password.text.clone();
+        next.obs_source_name = drafts.obs_source.text.trim().to_string();
+        next.ytdlp_path = drafts.ytdlp.text.trim().to_string();
+        next.normalize();
+        saved = next;
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        let expected = (
+            "localhost".to_string(),
+            "4460".to_string(),
+            "new password".to_string(),
+            "Stream Music".to_string(),
+            "C:/bin/yt-dlp.exe".to_string(),
+        );
+        assert_eq!(drafts.texts(), expected);
+        // A following unchanged snapshot keeps the synced values.
+        drafts.sync(&mut baseline, &saved, DraftFocus::default());
+        assert_eq!(drafts.texts(), expected);
     }
 }

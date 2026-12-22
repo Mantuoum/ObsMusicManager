@@ -16,6 +16,7 @@ pub mod library;
 pub mod player;
 pub mod playlists;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,11 +30,49 @@ pub struct CoreHandle {
     snapshot: Arc<Mutex<Arc<Snapshot>>>,
     /// Set to `true` once the engine thread has published its first real snapshot.
     first_snapshot: Arc<(Mutex<bool>, Condvar)>,
+    /// Serializes [`Self::shutdown`] calls and remembers a completed handshake so
+    /// repeated calls return immediately even if the engine thread is still
+    /// finishing its exit.
+    shutdown_lock: Arc<Mutex<()>>,
+    shutdown_acked: Arc<AtomicBool>,
 }
 
 impl CoreHandle {
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
+    }
+
+    /// Ask the engine thread to flush pending debounced saves, stop
+    /// playback/preview/workers and exit; blocks until the engine acknowledges or
+    /// `timeout` elapses. Idempotent-safe; returns true when acknowledged or the
+    /// engine has already stopped, false on timeout.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        let _guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutdown_acked.load(Ordering::Acquire) {
+            return true;
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if self.tx.send(Command::Shutdown { ack: ack_tx }).is_err() {
+            // The engine thread already stopped and dropped its receiver.
+            self.shutdown_acked.store(true, Ordering::Release);
+            return true;
+        }
+        match ack_rx.recv_timeout(timeout) {
+            Ok(()) => {
+                self.shutdown_acked.store(true, Ordering::Release);
+                true
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => false,
+            // Engine dropped the ack without acknowledging (thread stopped) —
+            // treat like an already-stopped engine.
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                self.shutdown_acked.store(true, Ordering::Release);
+                true
+            }
+        }
     }
 
     /// Latest published snapshot (cheap Arc clone).
@@ -105,6 +144,8 @@ pub fn spawn_core_in(config_dir: std::path::PathBuf) -> CoreHandle {
         tx,
         snapshot,
         first_snapshot,
+        shutdown_lock: Arc::new(Mutex::new(())),
+        shutdown_acked: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -147,6 +188,56 @@ mod tests {
         );
         assert!(snap.recent_notices.is_empty());
         drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_flushes_pending_settings_and_is_repeatable() {
+        let dir = std::env::temp_dir().join(format!(
+            "omm-core-tests-shutdown-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Point OBS at a closed local port so no real OBS instance is contacted.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let settings = Settings {
+            obs_port: closed_port,
+            volume: 0.3,
+            ..Settings::default()
+        };
+        crate::storage::save_settings(&dir, &settings).expect("write test settings");
+
+        let handle = spawn_core_in(dir.clone());
+        let snap = handle.wait_for_first_snapshot(Duration::from_secs(2));
+        assert!((snap.settings.volume - 0.3).abs() < f32::EPSILON);
+
+        // Change volume and immediately request shutdown (inside the 500 ms save
+        // debounce window): the handshake must flush the pending save before acking.
+        let mut updated = snap.settings.clone();
+        updated.volume = 0.55;
+        handle.send(Command::UpdateSettings(Box::new(updated)));
+        assert!(handle.shutdown(Duration::from_secs(2)));
+        let saved = crate::storage::load_settings(&dir);
+        assert!((saved.volume - 0.55).abs() < f32::EPSILON);
+
+        // A second call after the engine exited returns true promptly.
+        let started = Instant::now();
+        assert!(
+            handle.shutdown(Duration::from_secs(2)),
+            "repeated shutdown on a stopped engine reports success"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "repeated shutdown must not wait for the timeout"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

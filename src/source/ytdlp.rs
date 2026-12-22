@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -49,6 +50,15 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 /// long so a hung yt-dlp cannot pin a worker or playback thread forever.
 const DUMP_JSON_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+/// yt-dlp's own per-socket network timeout (seconds), passed to every network call
+/// (metadata dumps and the stdout download pipe) so a stalled API/CDN connection fails
+/// cleanly instead of hanging, even while the stream is playing.
+const SOCKET_TIMEOUT_SECS: &str = "20";
+/// How often blocked pipe reads wake up to check the cancellation token.
+#[cfg(windows)]
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Error message of a pipe read aborted by its cancellation token.
+const CANCELLED_MESSAGE: &str = "yt-dlp stream cancelled";
 
 /// A directly streamable audio URL plus the request headers yt-dlp recommends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,6 +466,40 @@ fn run_dump_json(ytdlp: &Path, extra: &[&str], url: &str) -> Result<Value, Strin
     run_dump_json_timeout(ytdlp, extra, url, DUMP_JSON_TIMEOUT)
 }
 
+/// Builds the metadata/stream-info dump command (`--dump-single-json`).
+fn dump_json_command(ytdlp: &Path, extra: &[&str], url: &str) -> Command {
+    let mut cmd = base_command(ytdlp);
+    cmd.args([
+        "--no-warnings",
+        "--skip-download",
+        "--dump-single-json",
+        "--socket-timeout",
+        SOCKET_TIMEOUT_SECS,
+    ]);
+    cmd.args(extra);
+    cmd.arg("--").arg(url);
+    cmd
+}
+
+/// Builds the stdout download pipe command (`-o -`).
+fn pipe_command(ytdlp: &Path, url: &str) -> Command {
+    let mut cmd = base_command(ytdlp);
+    cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "--no-progress",
+        "--socket-timeout",
+        SOCKET_TIMEOUT_SECS,
+        "-f",
+        AUDIO_FORMAT,
+        "-o",
+        "-",
+        "--",
+        url,
+    ]);
+    cmd
+}
+
 /// `run_dump_json` with an injectable timeout (tests use a short deadline).
 fn run_dump_json_timeout(
     ytdlp: &Path,
@@ -463,10 +507,7 @@ fn run_dump_json_timeout(
     url: &str,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let mut cmd = base_command(ytdlp);
-    cmd.args(["--no-warnings", "--skip-download", "--dump-single-json"]);
-    cmd.args(extra);
-    cmd.arg("--").arg(url);
+    let cmd = dump_json_command(ytdlp, extra, url);
     let output = run_bounded(cmd, ytdlp, timeout)?;
     interpret_dump_json(output)
 }
@@ -718,33 +759,81 @@ pub fn resolve_stream(url: &str, ytdlp: &Path) -> Result<Option<ResolvedStream>,
 }
 
 /// A running `yt-dlp -f <AUDIO_FORMAT> -o - <url>` download, read from stdout.
+///
+/// Reads are cancellable: setting the token aborts a blocked read promptly with a
+/// clear `io::Error` so the decoder thread can drop the pipe (which kills and reaps
+/// the child) instead of lingering until yt-dlp exits or stalls forever.
 pub struct YtdlpPipe {
     child: Child,
-    stdout: ChildStdout,
+    stdout: Option<ChildStdout>,
     tail: Arc<Mutex<String>>,
     drain: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::other(CANCELLED_MESSAGE)
+}
+
+/// Waits until `stdout` has bytes available, EOF/broken pipe, or cancellation.
+///
+/// Returns the number of bytes currently available, `0` on EOF/broken pipe, or a
+/// cancellation error once `cancel` is set. Polls `PeekNamedPipe` so a stalled child
+/// can never pin the decoder thread in a blocking `ReadFile`.
+#[cfg(windows)]
+fn wait_for_stdout(stdout: &ChildStdout, cancel: &AtomicBool) -> io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+
+    let handle = HANDLE(stdout.as_raw_handle());
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_error());
+        }
+        let mut available: u32 = 0;
+        // SAFETY: `handle` is the live stdout pipe handle borrowed from `stdout`;
+        // PeekNamedPipe only queries the number of buffered bytes.
+        match unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) } {
+            Ok(()) => {
+                if available > 0 {
+                    return Ok(available as usize);
+                }
+            }
+            Err(_) => {
+                // Broken/closed pipe: report EOF unless cancellation raced in.
+                if cancel.load(Ordering::Acquire) {
+                    return Err(cancelled_error());
+                }
+                return Ok(0);
+            }
+        }
+        std::thread::sleep(PIPE_POLL_INTERVAL);
+    }
 }
 
 impl YtdlpPipe {
-    pub fn spawn(url: &str, ytdlp: &Path) -> Result<Self, String> {
-        let mut cmd = base_command(ytdlp);
-        cmd.args([
-            "--no-warnings",
-            "--no-playlist",
-            "--no-progress",
-            "-f",
-            AUDIO_FORMAT,
-            "-o",
-            "-",
-            "--",
-            url,
-        ]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|err| spawn_failure(ytdlp, &err))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "yt-dlp stdout was not captured".to_string())?;
+    /// Spawns `yt-dlp` downloading `url` to stdout; `cancel` aborts blocked reads.
+    pub fn spawn(url: &str, ytdlp: &Path, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        Self::spawn_command(pipe_command(ytdlp, url), ytdlp, cancel)
+    }
+
+    /// Spawns an arbitrary command with piped stdout/stderr as a cancellable pipe.
+    /// Tests use this to run a local stalling child without touching the network.
+    fn spawn_command(
+        mut cmd: Command,
+        program: &Path,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|err| spawn_failure(program, &err))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("yt-dlp stdout was not captured".to_string());
+        };
         let tail = Arc::new(Mutex::new(String::new()));
         let drain = child.stderr.take().map(|stderr| {
             let tail = Arc::clone(&tail);
@@ -762,9 +851,10 @@ impl YtdlpPipe {
         });
         Ok(Self {
             child,
-            stdout,
+            stdout: Some(stdout),
             tail,
             drain,
+            cancel,
         })
     }
 
@@ -776,7 +866,33 @@ impl YtdlpPipe {
 
 impl Read for YtdlpPipe {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stdout.read(buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(cancelled_error());
+        }
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Ok(0);
+        };
+        #[cfg(windows)]
+        {
+            let available = wait_for_stdout(stdout, &self.cancel)?;
+            if available == 0 {
+                return Ok(0);
+            }
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(cancelled_error());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // No portable peek API: rely on the pre-read cancellation check.
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(cancelled_error());
+            }
+        }
+        stdout.read(buf)
     }
 }
 
@@ -785,7 +901,9 @@ impl Drop for YtdlpPipe {
         // Stop the download when the decoder stops early (skip, stop, next track).
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // The stderr pipe closes with the process, so the drain thread ends here.
+        // Close the read end, then join the drain thread: the child is reaped and both
+        // pipe write ends are closed, so the stderr reader reaches EOF promptly.
+        self.stdout.take();
         if let Some(drain) = self.drain.take() {
             let _ = drain.join();
         }
@@ -1458,6 +1576,131 @@ mod tests {
         } else {
             assert_eq!(ytdlp_exe_name(), "yt-dlp");
         }
+    }
+
+    #[test]
+    fn network_commands_carry_a_socket_timeout() {
+        let mut commands = vec![
+            dump_json_command(
+                Path::new("yt-dlp"),
+                &["--no-playlist"],
+                "https://example.invalid/v",
+            ),
+            pipe_command(Path::new("yt-dlp"), "https://example.invalid/v"),
+        ];
+        for cmd in &mut commands {
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let pos = args
+                .iter()
+                .position(|arg| arg == "--socket-timeout")
+                .unwrap_or_else(|| panic!("missing --socket-timeout in {args:?}"));
+            assert_eq!(
+                args.get(pos + 1).map(String::as_str),
+                Some(SOCKET_TIMEOUT_SECS),
+                "{args:?}"
+            );
+        }
+        let pipe_args: Vec<String> = commands[1]
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            pipe_args.iter().any(|arg| arg == AUDIO_FORMAT),
+            "{pipe_args:?}"
+        );
+        assert!(
+            pipe_args
+                .windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "-"),
+            "{pipe_args:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn silent_sleep_command() -> Command {
+        // A direct child that keeps stdout open without writing anything: the read
+        // below would otherwise block for 30 seconds.
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn process_is_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        ok && code == STILL_ACTIVE
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn stalled_pipe_read_is_cancelled_and_child_is_reaped() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let mut pipe = YtdlpPipe::spawn_command(
+            silent_sleep_command(),
+            Path::new("stalled-mock-child"),
+            Arc::clone(&cancel),
+        )
+        .expect("spawn stalled mock child");
+        let pid = pipe.child.id();
+        assert!(process_is_alive(pid), "mock child exited before the test");
+
+        let setter = {
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                cancel.store(true, Ordering::SeqCst);
+            })
+        };
+        let mut buf = [0u8; 64];
+        let err = pipe
+            .read(&mut buf)
+            .expect_err("a cancelled stalled read must return promptly");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellation took {:?}",
+            started.elapsed()
+        );
+        setter.join().expect("cancel setter thread");
+
+        // Subsequent reads also fail immediately instead of blocking.
+        assert!(pipe.read(&mut buf).is_err());
+
+        drop(pipe);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !process_is_alive(pid),
+            "mock child {pid} was left running after drop"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "test took too long: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

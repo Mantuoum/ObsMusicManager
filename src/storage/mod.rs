@@ -3,7 +3,7 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 5, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 6, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse — or
 //! carries a schema version newer than this build supports — is moved to
@@ -14,7 +14,7 @@
 //! ids/scene bindings are dropped (first wins) and each playlist's name is set to its
 //! trimmed scene. Older schema versions load with defaults for fields added later
 //! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors;
-//! v5 added Library preview device/name/volume).
+//! v5 added Library preview device/name/volume; v6 added `output_device_selected`).
 //!
 //! Custom themes are one JSON file per theme under `config/themes/{id}.json`
 //! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
@@ -35,7 +35,7 @@ use crate::api::{
 };
 
 /// Schema version written into every document (newer versions are rejected on load).
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
@@ -609,6 +609,7 @@ mod tests {
             obs_source_name: "Music".into(),
             output_device: Some("dev-1".into()),
             output_device_name: "CABLE Input".into(),
+            output_device_selected: true,
             volume: 0.35,
             default_on_enter: OnEnter::Resume,
             theme: "mocha".into(),
@@ -735,7 +736,7 @@ mod tests {
 
     #[test]
     fn docs_are_versioned_and_have_no_bom() {
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
         let d = TempDir::new("versioned");
         save_settings(d.path(), &sample_settings()).unwrap();
         save_library(d.path(), &sample_library()).unwrap();
@@ -1404,6 +1405,7 @@ mod tests {
         assert_eq!(s.preview_device, None);
         assert_eq!(s.preview_device_name, "");
         assert_eq!(s.preview_volume, 0.5);
+        assert!(!s.output_device_selected);
     }
 
     #[test]
@@ -1418,7 +1420,7 @@ mod tests {
 
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
-        assert_eq!(written["version"], 5);
+        assert_eq!(written["version"], SCHEMA_VERSION);
         assert_eq!(written["settings"]["preview_device"], "preview-dev-2");
         assert_eq!(written["settings"]["preview_device_name"], "Headphones");
         assert_eq!(written["settings"]["preview_volume"], 0.25);
@@ -1438,6 +1440,64 @@ mod tests {
         let loaded = load_settings(d.path());
         assert_eq!(loaded.preview_device, None);
         assert_eq!(loaded.preview_volume, 0.75);
+    }
+
+    #[test]
+    fn v5_settings_default_output_device_selected_false() {
+        let d = TempDir::new("v5-output-device");
+        // Explicit `null` output device in a v5 file is not an explicit user choice.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 5, "settings": { "output_device": null, "output_device_name": "" } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.output_device, None);
+        assert!(!s.output_device_selected);
+
+        // A v5 file with no output-device fields at all also defaults to false.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 5, "settings": { "volume": 0.6 } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.volume, 0.6);
+        assert!(!s.output_device_selected);
+    }
+
+    #[test]
+    fn v6_round_trip_preserves_explicit_output_device_selection() {
+        let d = TempDir::new("v6-output-device");
+
+        // Explicit Windows default: output_device None + selected true survives save/load.
+        let default_choice = Settings {
+            output_device: None,
+            output_device_name: String::new(),
+            output_device_selected: true,
+            ..Settings::default()
+        };
+        save_settings(d.path(), &default_choice).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["version"], SCHEMA_VERSION);
+        assert!(written["settings"]["output_device"].is_null());
+        assert_eq!(written["settings"]["output_device_selected"], true);
+        let loaded = load_settings(d.path());
+        assert_eq!(loaded.output_device, None);
+        assert!(loaded.output_device_selected);
+        assert_eq!(loaded, default_choice);
+
+        // Explicit endpoint id + selected true also round-trips.
+        let endpoint_choice = Settings {
+            output_device: Some("dev-42".into()),
+            output_device_name: "Speakers".into(),
+            output_device_selected: true,
+            ..Settings::default()
+        };
+        save_settings(d.path(), &endpoint_choice).unwrap();
+        let loaded = load_settings(d.path());
+        assert_eq!(loaded.output_device.as_deref(), Some("dev-42"));
+        assert!(loaded.output_device_selected);
+        assert_eq!(loaded, endpoint_choice);
     }
 
     #[test]
