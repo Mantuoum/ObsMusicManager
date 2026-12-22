@@ -3,8 +3,6 @@
 A small Windows tray app that follows OBS Studio's active program scene over
 obs-websocket and plays the matching scene playlist into one OBS audio source.
 
-![Obs Music Manager main window](docs/screenshots/main.png)
-
 **Status:** MVP, review round 5 plus the UI fix round and two Critic-fix rounds (schema v6; Library preview, showcase fallback covers, persisted output-device selection, deterministic shutdown, fade-safe source cancellation and optimistic settings included). The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md). The F-01 native OBS plugin
 **Phase 0 proof** lives in [`plugin/`](plugin/README.md) — it is not wired into app
@@ -89,12 +87,12 @@ layout is **V2 — Scenes first**; any saved layout wins, and `OMM_UI_LAYOUT=v1|
 different default/reset preset. The layout file is written synchronously and atomically on
 changes/exit, and **Reset docks** removes the saved file synchronously:
 
-| Variant | Shape | Snapshot |
-| --- | --- | --- |
-| `v1` — Sketch | Library 28% · Scene Playlist 40% · Scenes 32% | [`docs/layouts/v1.png`](docs/layouts/v1.png) |
-| `v2` — Scenes first (**default**) | Scenes 22% · Scene Playlist 46% · Library 32% | [`docs/layouts/v2.png`](docs/layouts/v2.png) |
-| `v3` — Playlist workbench | Library 36% · right 64% stacked: Scene Playlist above Scenes | [`docs/layouts/v3.png`](docs/layouts/v3.png) |
-| `v4` — Playlist focus | Scene Playlist 56% · right 44% stacked: Library above Scenes | [`docs/layouts/v4.png`](docs/layouts/v4.png) |
+| Variant | Shape |
+| --- | --- |
+| `v1` — Sketch | Library 28% · Scene Playlist 40% · Scenes 32% |
+| `v2` — Scenes first (**default**) | Scenes 22% · Scene Playlist 46% · Library 32% |
+| `v3` — Playlist workbench | Library 36% · right 64% stacked: Scene Playlist above Scenes |
+| `v4` — Playlist focus | Scene Playlist 56% · right 44% stacked: Library above Scenes |
 
 ### Keyboard shortcuts
 
@@ -157,9 +155,6 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   metadata/durations, badges, padding and gaps in the List and Box views; transport and
   panel chrome stay the same. Demo scenes: `demo-scaled` and `demo-box-scaled` (Large),
   `demo-scaled-small` (Small).
-
-  ![Item scale set to Large in the Library and Scene Playlist](docs/screenshots/item-scaling.png)
-
 - **Covers:** cover art loads lazily — embedded art or a folder/stem image for local files, the
   YouTube thumbnail for videos — and real covers are cached under `config/covers/` (files are
   `{hash16}-{size}.rgba`, read from cache across restarts). When a track has no real art, the
@@ -213,9 +208,6 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   `red`. The file name (lowercase letters, digits, `-`, `_`) becomes the theme id; built-in
   ids are reserved, invalid files are skipped with a log warning, and a missing selected
   theme falls back to Graphite.
-
-![Settings — Appearance with built-in and custom themes](docs/screenshots/settings-appearance.png)
-
 - **Playlist editing:** drag rows/cards up and down to reorder; List rows also have
   **Move up** / **Move down** buttons, and in either view you can focus an item and press
   `Alt+↑` / `Alt+↓` to move it. Drag a track/card (or the selection) from Library onto Scene
@@ -233,8 +225,6 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   Warning triangle, Error a distinct error glyph) and bursts queue instead of overwriting a
   visible toast; errors use the full message text. A playback error chip shows "Playback
   error" (full text in its tooltip) and opens the Log.
-
-![Settings — Playback with interactive scene-entry choices and crossfade controls](docs/screenshots/settings-playback.png)
 
 ### Accessibility & keyboard
 
@@ -455,7 +445,7 @@ application icon (`assets/icon.png`, `assets/app.ico`) is original artwork gener
 | [`docs/BACKLOG.md`](docs/BACKLOG.md) | Post-MVP backlog (F-01…F-25 incl. native OBS plugin, Streamer.bot integration spec, F-24 per-track + per-scene volume spec) and the feature-add playbook |
 | [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation and F-01 Phase 0 proof status |
 | [`plugin/README.md`](plugin/README.md) | F-01 Phase 0 OBS plugin proof: build, install, test, limitations (GPL-2.0-or-later, own `plugin/LICENSE`) |
-| [`docs/layouts/compare.html`](docs/layouts/compare.html) | Side-by-side preview of the four dock layout variants (`docs/layouts/v1..v4.png`) |
+| [`docs/layouts/compare.html`](docs/layouts/compare.html) | Dock layout variant descriptions (screenshots are generated locally, not committed) |
 | [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over 17 demo scenes at 1280×800 and 960×600 (PNG + tree key checks) |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: Rust job (fmt, clippy, lib/doc tests, compile `mvp_flow`) + plugin job (stub-link full DLL, tone client, host + pipe integration tests via CTest) |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |

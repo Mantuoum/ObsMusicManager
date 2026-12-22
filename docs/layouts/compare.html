@@ -11,7 +11,6 @@
   p.lead { margin: 0 0 24px; color: #9aa3b2; font-size: 14px; max-width: 980px; line-height: 1.5; }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; max-width: 1720px; }
   .card { background: #161a21; border: 1px solid #262c37; border-radius: 12px; overflow: hidden; }
-  .card img { display: block; width: 100%; height: auto; border-bottom: 1px solid #262c37; }
   .meta { padding: 14px 18px 16px; }
   .tag { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .08em;
          text-transform: uppercase; color: #6ea8ff; background: rgba(64,140,255,.14);
@@ -30,26 +29,23 @@
     pane</b> &mdash; to maximize/restore it, and reset via <b>Docks &rarr; Reset docks</b>. Panes keep a 220 px
     minimum width. The titlebar, transport bar and status bar stay fixed in
     every variant (with a 1 px divider under the titlebar). <code>OMM_UI_LAYOUT=v1..v4</code> selects a different preset.
-    All previews use the demo library and the default Mid item scale (Item scale: Small / Mid / Large applies to
-    both the Library and Scene Playlist panels; regenerate with <code>--scene demo</code> at 1280&times;800).</p>
+    Screenshots are not stored in the repository; generate them locally with <code>--scene demo</code> at
+    1280&times;800. The layouts use the demo library and the default Mid item scale (Item scale: Small / Mid / Large
+    applies to both the Library and Scene Playlist panels).</p>
   <div class="grid">
     <div class="card">
-      <img src="v1.png" alt="V1 Sketch layout">
       <div class="meta"><span class="tag">V1</span><h2>Sketch <span class="shape">— the layout from your original drawing</span></h2>
         <p>Library 28% | Scene Playlist 40% | Scenes 32%. Everything visible at once in three columns.</p></div>
     </div>
     <div class="card">
-      <img src="v2.png" alt="V2 Scenes first layout">
       <div class="meta"><span class="tag">V2</span><h2>Scenes first <span class="shape">— live controls left to right · picked as default</span></h2>
         <p>Scenes 22% | Scene Playlist 46% | Library 32%. Pick the scene, see its playlist, add tracks from the library on the right.</p></div>
     </div>
     <div class="card">
-      <img src="v3.png" alt="V3 Playlist workbench layout">
       <div class="meta"><span class="tag">V3</span><h2>Playlist workbench <span class="shape">— library left, playlist + scenes stacked right</span></h2>
         <p>Library 36% | right 64% stacked: Scene Playlist 62% above Scenes 38%.</p></div>
     </div>
     <div class="card">
-      <img src="v4.png" alt="V4 Playlist focus layout">
       <div class="meta"><span class="tag">V4</span><h2>Playlist focus <span class="shape">— big playlist left, library + scenes stacked right</span></h2>
         <p>Scene Playlist 56% | right 44% stacked: Library 58% above Scenes 42%.</p></div>
     </div>

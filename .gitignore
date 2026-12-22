@@ -6,6 +6,39 @@
 /dist/
 *.pdb
 
+# media files are generated locally and never committed; keep only the two
+# bundled application icon files required by build.rs and src/icon.rs
+*.png
+*.ico
+!/assets/icon.png
+!/assets/app.ico
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.bmp
+*.tif
+*.tiff
+*.svg
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.wma
+*.aiff
+*.aif
+*.mp4
+*.m4v
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wmv
+*.flv
+
 # local runtime state: settings, library, playlists, themes and any credentials
 # (OBS password, Streamer.bot password, control-API token) live only here, never in git
 /config/

@@ -358,7 +358,7 @@ fn scene_demo_box_theme(s: &mut AppState) {
 }
 
 // Demo scenes (`demo*`) freeze on Snapshot::demo(); the short aliases below operate on the
-// live snapshot. Both sets stay available because headless docs/screenshots use both forms.
+// live snapshot. Both sets stay available because local headless snapshots use both forms.
 pub(super) const SCENES: &[SceneEntry] = &[
     ("default", |_| {}),
     ("demo", scene_demo),

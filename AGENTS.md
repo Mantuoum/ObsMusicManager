@@ -84,7 +84,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - **Default dock layout is V2 (Scenes first)** — `LayoutPreset::DEFAULT` in `src/ui/mod.rs`;
   `OMM_UI_LAYOUT=v1..v4` overrides, a saved `config/dock_layout.json` wins, Reset docks
   resets to the active preset. Changing the default also touches README layout table,
-  SPEC §8/§10 and `docs/layouts/compare.html` (previews `docs/layouts/v1..v4.png`).
+  SPEC §8/§10 and `docs/layouts/compare.html`.
 - **UI tokens are mandatory** — all spacing, padding, gaps, radii and control heights come
   from `theme::Space` / `theme::Radius` / `theme::Heights` / `theme::Widths` in
   `src/ui/theme.rs`; no raw geometry numbers for those outside `theme.rs`/tokens. Pane
@@ -100,9 +100,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `--tree out.json`, `--list-scenes`, `--scene demo*` (demo scenes freeze on
   `Snapshot::demo()`; snapshots render at 2560×1600 for `--size 1280x800` on this 200% DPI
   PC). Never claim UI works without a snapshot; never leave a GUI window/test instance
-  running. Docs screenshots (`docs/screenshots/*.png`) and layouts (`docs/layouts/v1..v4.png`)
-  are real headless renders; regenerate when UI changes (`item-scaling.png` = `demo-scaled`;
-  `settings-appearance.png` = `demo-custom-theme`; v2 must equal `main.png`).
+  running. UI snapshots are local build artifacts: PNG and media files are gitignored, and
+  only `assets/icon.png` and `assets/app.ico` stay tracked. Regenerate demo snapshots with
+  `--scene demo-scaled` (item scaling), `--scene demo-custom-theme` (settings appearance),
+  or `--scene demo` for the default layout.
 - Config dir: `<exe dir>/config`, overridable with `OMM_CONFIG_DIR` (tests use temp dirs).
   Derived runtime data inside it: `config/tools/yt-dlp.exe` (auto-installed, never bundled
   or committed) and `config/covers/` (regenerated cover cache, safe to delete). User-created
