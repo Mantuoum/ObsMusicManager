@@ -344,7 +344,7 @@ fn playlist_item_card(
         .w(m.card_width)
         .gap(m.inner_gap)
         .padding(m.card_pad)
-        .radius(Radius::LG)
+        .radius(Radius::XL)
         .fill(fill)
         .border(border_w, border)
         .hover(p.hover())

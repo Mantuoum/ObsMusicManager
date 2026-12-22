@@ -65,6 +65,19 @@ localhost pipe) removes the cable entirely. It slots behind the same trait as th
 WASAPI sink (`AudioSink`), so the player, playlists and UI do not change. Not in the
 MVP because it adds a C/C++ component, an install step and an OBS-version coupling.
 
+**Phase 0 proof delivered 2026-12-22 (F-01).** The separate GPL-2.0-or-later C++17 plugin
+lives in `plugin/` (`plugin/README.md`; source id `obs_music_manager_source`, display
+**Obs Music Manager (Direct)**). It connects as a named-pipe client to
+`\\.\pipe\obs-music-manager-audio-v1` (protocol v1) and outputs 48 kHz stereo f32 planar
+audio to OBS via `obs_source_output_audio`; `plugin-tone.exe` is a throwaway test client
+that streams a 440 Hz tone. Verified end-to-end on a portable OBS 33.0.3 copy: plugin loaded,
+source appeared in the Audio Mixer, handshake reported `plugin 0.1.0, protocol 1, OBS
+33.0.3`, and a 6 s OBS recording captured the tone (mean −15.1 dB / max −11.4 dB) with no
+WASAPI render endpoint or VB-Cable path; plugin-internal handshake→first-output latency was
+26 ms. **Phases 1–4 remain open** — the app does not send playback into the pipe yet, there
+is no OBS setup/route UI, no app-managed installer, and no E2E/soak measurement; VB-Cable is
+still the app's default route.
+
 ### What to verify first (M0 spike)
 
 1. A test tone from a throwaway Rust binary rendered to `CABLE Input` shows up in OBS,
@@ -81,4 +94,6 @@ MVP because it adds a C/C++ component, an install step and an OBS-version coupli
 **Cable now, native plugin later.** The MVP uses **A** (VB-Cable → OBS Audio Input
 Capture), with the sink behind an `AudioSink` trait. Once the MVP is done, **B** (the
 native OBS audio source plugin, backlog item F-01) replaces the cable with no changes
-to playlists, player or UI.
+to playlists, player or UI. F-01 Phase 0 proof complete 2026-12-22 (`plugin/`); Phases 1–4
+(app sink, OBS setup/route UI, installer, hardening) still planned — the app keeps using
+the cable route until then.

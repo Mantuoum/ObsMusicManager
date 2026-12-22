@@ -5,8 +5,10 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 5 (schema v5; Library preview and showcase fallback covers included). The behaviour contract is [`SPEC.md`](SPEC.md);
-post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
+**Status:** MVP, review round 5 plus the UI fix round (schema v5; Library preview and showcase fallback covers included). The behaviour contract is [`SPEC.md`](SPEC.md);
+post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md). The F-01 native OBS plugin
+**Phase 0 proof** lives in [`plugin/`](plugin/README.md) — it is not wired into app
+playback yet and the app still routes audio through VB-Cable.
 
 ## Build & run
 
@@ -113,11 +115,20 @@ screen and as an error toast. Hardware media keys are fixed and not rebindable.
 | `F1` | Help |
 | `F2` | Open this Keyboard shortcuts screen |
 | `Ctrl+Q` | Quit |
+| `Delete` (fixed) | Remove selected Library tracks (after confirmation) or the selected Scene Playlist item |
 | `Esc` (fixed) | Close overlay/dialog/log, leave screen, or clear selection |
 
 `Esc` closes an open menu/dialog/log first, then leaves Settings/Help/Shortcuts back to the
 main screen, then clears the Scene Playlist item selection and the Library selection.
 Clicking blank space in the Scene Playlist or Library panel also clears the selection.
+
+`Delete` works on the main screen only (ignored while an overlay, menu, confirmation or Log
+is open, while typing, or on other screens; configurable shortcuts keep precedence). With
+selected Library tracks it opens the same `Confirm::RemoveTracks` confirmation dialog as the
+footer **Delete** button. With a selected Scene Playlist item it removes that item from the
+playlist immediately (same as the row/card ×; the library track and its file are untouched).
+When both selections exist, the selected pane decides.
+
 The tray icon has Show/Hide, Play/Pause and Exit.
 
 ### Views, covers, crossfades & themes
@@ -125,7 +136,10 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 - **List vs Box:** Library and Scene Playlist each switch between **List** (rows with a small
   cover thumbnail) and **Box** (a cover-card grid) in Settings → Appearance. The choice is saved.
   Box cards center their cover, reserve a fixed two-line title area (titles wrap to two lines,
-  max 2), keep equal heights across a row and place the remove button consistently. Playing
+  max 2), keep equal heights across a row and place the remove button consistently. The cover
+  fills the card's content box exactly with equal padding on all four sides (`Space::SM` = 6 px
+  at 100%; cover 112 px, card 124 px wide; Mid card 124×188, Large 155×235); outer cards use
+  `Radius::XL` (10 px) and inner covers `Radius::MD` (6 px) in both panels. Playing
   items get the accent wash and soft border; the selected item gets the accent border
   (selection wins) — no tiny indicator column or glyphs.
 - **Item scale:** Settings → Appearance has one **Item scale** control (Small / Mid / Large,
@@ -195,7 +209,8 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   **Move up** / **Move down** buttons, and in either view you can focus an item and press
   `Alt+↑` / `Alt+↓` to move it. Drag a track/card (or the selection) from Library onto Scene
   Playlist to add it. Clicking an item highlights it; clicking blank space or pressing `Esc`
-  clears the selection.
+  clears the selection. Select an item and press `Delete` to remove it from that scene's
+  playlist only (same as the row/card ×; the library track stays).
 - **Custom titlebar & status:** the titlebar has a full-width 1 px bottom divider; the OBS
   connection status lives in the status bar only (not duplicated in the Scenes panel), and
   the Scenes cards show just the track count (`♪ Empty` / `♪ N tracks`). While connected the
@@ -217,7 +232,11 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   Library/Playlist rows and cards, scene cards, group toggles, the playback error chip, toast
   close and titlebar caption buttons. In Settings, arrow keys move between tabs; on the
   Playback scene-entry radio rows, arrow keys move between Fresh / Resume / Restart. A
-  focused Scene Playlist item (List or Box) moves with `Alt+↑` / `Alt+↓`.
+  focused Scene Playlist item (List or Box) moves with `Alt+↑` / `Alt+↓`. On the main screen,
+  `Delete` opens the confirmed library removal dialog for selected Library tracks, or
+  removes the selected Scene Playlist item from that playlist (the selected pane takes
+  precedence when both selections exist; ignored with nothing selected, on other screens,
+  while typing, or with an overlay open).
 - **Readable contrast:** all five built-in palettes (including the light Latte palette) keep
   `muted` and `faint` text at WCAG AA (≥ 4.5:1) on `bg`, `panel`, `panel_deep`, `card` and
   `card_hover` while preserving the text → muted → faint hierarchy; the light semantic inks
@@ -267,7 +286,7 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: **473 library tests passed** (5 ignored live YouTube) + doc tests
+Current verified counts: **477 library tests passed** (5 ignored live YouTube) + doc tests
 (0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
@@ -277,6 +296,30 @@ Continuous integration (`.github/workflows/ci.yml`) runs formatting, clippy, lib
 doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Locally,
 `scripts\ui-smoke.ps1` runs a headless UI smoke pass over the key demo scenes at 1280×800 and
 960×600 and checks the snapshot PNGs and accessibility-tree keys (currently 22/22 checks).
+
+### Native OBS plugin (F-01 — Phase 0 proof only)
+
+`plugin/` holds the **Phase 0 proof** for the native OBS audio source plugin specified in
+[`docs/BACKLOG.md`](docs/BACKLOG.md) §5 (GPL-2.0-or-later; own `plugin/LICENSE`). It is a
+C++17 OBS Studio 33+ source plugin (`obs-music-manager.dll`, source id
+`obs_music_manager_source`, display name **Obs Music Manager (Direct)**) that connects as a
+named-pipe client to `\\.\pipe\obs-music-manager-audio-v1` (protocol v1) and outputs
+48 kHz stereo f32 planar audio to OBS. `plugin/tools/tone_client.cpp` builds a throwaway
+`plugin-tone.exe` test server that streams a 440 Hz stereo tone.
+
+Build it with `powershell -ExecutionPolicy Bypass -File plugin\build.ps1` (requires VS2022
+C++ desktop workload, CMake, Git, and an installed OBS 33+; see
+[`plugin/README.md`](plugin/README.md) for build/install/test details). Phase 0 was verified
+end-to-end on a portable OBS 33.0.3 copy: the plugin loaded, the source appeared in the
+Audio Mixer, the handshake reported `plugin 0.1.0, protocol 1, OBS 33.0.3`, and a 6 s OBS
+recording captured the 440 Hz tone (mean −15.1 dB / max −11.4 dB) with no WASAPI or
+VB-Cable path involved. Handshake-to-first-audio-output latency inside the plugin was 26 ms.
+
+**Not done yet:** the app does not send its playback into the pipe (Phase 1), there is no
+app-managed OBS setup/route UI (Phase 2), no installer/upgrade/uninstaller (Phase 3), and no
+hardening/E2E measurement (Phase 4). The default audio route remains VB-Cable, and a
+manual install target is `C:\ProgramData\obs-studio\plugins\obs-music-manager\` (or
+`<portable OBS>\plugins\obs-music-manager\`); OBS must be restarted to load or reload it.
 
 ## Hard requirements
 
@@ -329,7 +372,8 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
   shortcuts, including the global Play/Pause (default `Ctrl+Alt+P`, works while hidden to
   tray; can be disabled) and the pane fullscreen (default unshifted backquote, shown as `~`).
   Hardware media Play/Pause, Next and Previous keys are fixed. `Esc` closes overlays/screens
-  and clears selection.
+  and clears selection. `Delete` removes selected Library tracks (confirmed) or the selected
+  Scene Playlist item (removed from that playlist only, library untouched).
 - **YouTube without manual setup.** Settings → YouTube downloads the official Windows `yt-dlp.exe`
   into `config/tools/` and verifies it; yt-dlp is never bundled in the repo. YouTube playback
   requests AAC/MP4 audio only (Symphonia has no Opus decoder, and there is no `/best` fallback):
@@ -346,6 +390,8 @@ tools, each entry with a license pill. The notices file is a package/license sum
 from `Cargo.lock`; full license texts live in each package's repository and are not bundled.
 yt-dlp is downloaded
 on demand from its official GitHub release (public domain / Unlicense) and is not bundled. The
+OBS plugin in `plugin/` is a separate GPL-2.0-or-later component with its own `plugin/LICENSE`
+(it is not linked into the MIT app executable). The
 application icon (`assets/icon.png`, `assets/app.ico`) is original artwork generated by
 `assets/make_icon.py`; the Windows executable embeds it together with version metadata via the
 `winres` build tool (MIT, build-time only).
@@ -356,12 +402,13 @@ application icon (`assets/icon.png`, `assets/app.ico`) is original artwork gener
 | --- | --- |
 | [`SPEC.md`](SPEC.md) | Behaviour contract: constraints, resource budgets, architecture, data model, playback rules, YouTube/OBS setup, UI requirements, settled decisions |
 | [`docs/BACKLOG.md`](docs/BACKLOG.md) | Post-MVP backlog (F-01…F-25 incl. native OBS plugin, Streamer.bot integration spec, F-24 per-track + per-scene volume spec) and the feature-add playbook |
-| [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation |
+| [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation and F-01 Phase 0 proof status |
+| [`plugin/README.md`](plugin/README.md) | F-01 Phase 0 OBS plugin proof: build, install, test, limitations (GPL-2.0-or-later, own `plugin/LICENSE`) |
 | [`docs/layouts/compare.html`](docs/layouts/compare.html) | Side-by-side preview of the four dock layout variants (`docs/layouts/v1..v4.png`) |
 | [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over key demo scenes at 1280×800 and 960×600 (PNG + tree key checks) |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: fmt, clippy, library/doc tests, compile `mvp_flow` |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
-| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (all `Cargo.lock` Rust packages, build-time tools, yt-dlp, VB-Audio, OBS; icon is original artwork) |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (all `Cargo.lock` Rust packages, build-time tools, separate GPL-2.0-or-later `plugin/` OBS plugin, yt-dlp, VB-Audio, OBS; icon is original artwork) |
 
 `plan.md` (current work list) and `context.md` (session handoff) are local planning files and are
 gitignored.

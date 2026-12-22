@@ -1120,7 +1120,7 @@ fn track_card(s: &AppState, t: &Track, ctx: &ItemCtx) -> El {
         .w(m.card_width)
         .gap(m.inner_gap)
         .padding(m.card_pad)
-        .radius(Radius::LG)
+        .radius(Radius::XL)
         .fill(fill)
         .border(border_w, border)
         .hover(p.hover())

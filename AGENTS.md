@@ -11,7 +11,7 @@ in `Cargo.toml`).
 §5 playback rules, §6 YouTube, §7 OBS setup, §8 UI, §10 settled decisions). `context.md`
 and `plan.md` are gitignored — never commit them. Post-MVP backlog, the Streamer.bot spec
 and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
-`docs/AUDIO_ROUTING.md`.
+`docs/AUDIO_ROUTING.md`; the F-01 Phase 0 OBS plugin proof in `plugin/README.md`.
 
 ## Orchestration (non-negotiable)
 
@@ -32,10 +32,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `cargo test core::`, `cargo test storage::`.
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
-  (1 ignored = YouTube through the core) + doc tests. Latest verified count (feature update
-  after review round 5): **473 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed
-  (1 ignored)** + doc tests 0; verify again and read the latest count in `plan.md` when it
-  changes.
+  (1 ignored = YouTube through the core) + doc tests. Latest verified count (after the UI
+  fix round + F-01 Phase 0): **477 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1
+  passed (1 ignored)** + doc tests 0; verify again and read the latest count in `plan.md`
+  when it changes.
   `mvp_flow` needs VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
   `cargo test --lib source:: -- --ignored --nocapture`.
@@ -104,6 +104,21 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   with its `native-file-dialog` feature in `Cargo.toml` (no extra crates).
 - Windows: never delete files with shell remove commands; use Python (`os.remove`,
   `shutil.rmtree`). Don't run `cargo fmt` on the whole tree while others are editing.
+- **OBS plugin (`plugin/`, F-01 Phase 0 proof only):** C++17 OBS Studio 33+ source plugin
+  (`obs_music_manager_source`, display **Obs Music Manager (Direct)**,
+  `OBS_SOURCE_AUDIO`/`obs_source_output_audio`, named-pipe client
+  `\\.\pipe\obs-music-manager-audio-v1`, protocol v1) plus `plugin/tools/tone_client.cpp`
+  (`plugin-tone.exe` test client) — GPL-2.0-or-later, own `plugin/LICENSE`, not linked into
+  the MIT app. Build: `powershell -ExecutionPolicy Bypass -File plugin\build.ps1`
+  (VS2022 C++ workload + CMake + Git + installed OBS 33+; sparse-clones OBS 33.0.3 libobs
+  headers, generates `obs.lib` from installed `obs.dll`, builds into `%TEMP%\omm-plugin-build`
+  by default with `-ObsDir`/`BuildDir` overrides). Manual install targets:
+  `C:\ProgramData\obs-studio\plugins\obs-music-manager\` or
+  `<portable OBS>\plugins\obs-music-manager\` (restart OBS to load/reload). Verified E2E on a
+  portable OBS 33.0.3 copy (6 s recording of the tone, no WASAPI/cable path). **Phases 1–4 are
+  not done:** the app does not send playback into the pipe (no `AudioSink`/`PluginSink`/IPC
+  server), no Settings route/installer UI, no app-managed install/upgrade. Do not commit
+  built DLLs/binaries; `review/plugin-tone.exe` is gitignored.
 - Rune reference checkout is at `C:\My files\Open code projects\temp\rune-ref` (re-clone with
   `git clone --depth 1 --branch dev https://github.com/anomalyco/rune` if missing). On this
   PC: OBS 33.0.3, VB-Audio Virtual Cable, yt-dlp on PATH, ffmpeg on PATH.
@@ -335,6 +350,17 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `config/tools/yt-dlp.exe` on a worker thread, verifies `--version`, then sets
   `settings.ytdlp_path`. Progress/result in `Snapshot.ytdlp_install`. Failures leave
   settings unchanged; yt-dlp is never committed.
+- **F-01 OBS plugin (Phase 0 proof, separate component):** `plugin/src/plugin.cpp` is a
+  C++17 libobs audio source (`obs_music_manager_source`, display `Obs Music Manager (Direct)`)
+  that connects as a named-pipe client to `\\.\pipe\obs-music-manager-audio-v1` with
+  overlapped I/O, speaks protocol v1 (`HELLO` reporting `plugin_version 0.1.0` + protocol 1
+  and OBS version, `ERROR`, `AUDIO`, `CREDIT`, `STATE`, `STATUS`, `PING`/`PONG`), buffers
+  10 ms / 480-frame 48 kHz stereo f32 interleaved packets into an 8-packet ring, prefills 2
+  packets and emits 48 kHz stereo f32 planar audio via `obs_source_output_audio` at 100 Hz on
+  a monotonic timestamp grid from a dedicated playout thread (underrun → silence; reconnect
+  500 ms/1 s; status/version in source Properties; `blog` logging). The app side (IPC server,
+  `AudioSink`/`PluginSink`, route UI, installer) does **not** exist yet — Phases 1–4 of
+  `docs/BACKLOG.md` §5.12. `plugin/README.md` has build/install/test steps.
 - **OBS** (`src/obs/`): worker retries with backoff on the last `Connect` config; emits
   `Connected`/`Disconnected`/`Scenes`/`CurrentScene`/`SetupResult`. `Connected.version` is
   the **obs-websocket** version from the Hello frame (not the OBS Studio version): UI shows
@@ -362,10 +388,13 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     from `Space` / `Radius` / `Heights` / `Widths` in `src/ui/theme.rs` (`Space` XXS..XXL =
     2,4,6,8,12,16,24; `Radius` SM..XL = 4,6,8,10, XXL=14, PILL=999; `Heights` TOP_BAR=40,
     PANEL_HEADER=34, ROW=34, BUTTON_SM=26, BUTTON_MD=30, TRANSPORT=78,
-    TRANSPORT_BUTTON=38, STATUS=28, COVER_LIST=28, COVER_GRID=104, COVER_CARD_W=124,
+    TRANSPORT_BUTTON=38, STATUS=28, COVER_LIST=28, COVER_GRID=112, COVER_CARD_W=124,
     MIN_PANE=220, DIVIDER=1, DIALOG_LOG_H=480; `Widths` for settings/fields/sliders/time/
     index/toast max plus THEME_CARD=168, CAPTION_BUTTON=40, DIALOG_SM=440,
-    DIALOG_LOG_W=760, PLAYLIST_ON_ENTER=210).
+    DIALOG_LOG_W=760, PLAYLIST_ON_ENTER=210). Box cards: `COVER_GRID` = `COVER_CARD_W − 2 ×
+    Space::SM` (124 − 12 = 112), so the cover fills the content box with equal 6 px padding
+    on all four sides at every scale (Mid 124×188, Large 155×235); outer card radius
+    `Radius::XL`, inner cover/rows `Radius::MD` in both panels.
     No raw geometry numbers for these outside `theme.rs`/tokens. `ItemMetrics::new(scale)`
     scales rows/cards/covers/titles/tags/metadata/padding from these tokens for the shared
     `item_scale` preset (Small 0.85 / Mid 1.0 / Large 1.25) in both panels. Transport bar: full-width seek
@@ -388,7 +417,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     exists; UI viewport LRU via `on_visible`/`on_unmount` into
     `CoverVisibility { library, playlist }`). Box cards
     center covers, reserve a fixed two-line title area (`ItemMetrics::title_height`, max 2
-    lines), equal heights, consistently aligned remove X. Both panels share
+    lines), equal heights, consistently aligned remove X; cover fills the card content box
+    with equal padding (`COVER_GRID` 112, card 124 wide at 100%, outer radius `Radius::XL`,
+    inner cover radius `Radius::MD`). Both panels share
     `track_widgets::{track_surface, kind_tag, cover_block, meta_row}`: playing = selected
     fill + soft accent border; selected = accent border (selection wins); no tiny indicator
     columns/glyphs (Library List now highlights the playing row). Library has Import files +
@@ -402,6 +433,13 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     library track/card or selection onto Scene Playlist to add it;
     click selects/highlights a playlist item, blank click or Esc clears; selection clears
     on scene change; deleting the Show group resets to All with a fallback empty state.
+    **Delete key** (`ui/mod.rs::delete_action`, main screen only, ignored with overlays/
+    confirm/log open, text editing, shortcut recording, other screens or empty selection;
+    configurable shortcuts keep precedence): Library selection → opens the existing
+    `Confirm::RemoveTracks` dialog (same as footer Delete); selected Scene Playlist item →
+    removes it from that scene's playlist via `Command::RemoveFromPlaylist` (same as ×;
+    library/file untouched). When both selections exist the selected pane decides (Scenes
+    pane deletes nothing); Help/Guide and the shortcuts screen list Delete.
     The Scene Playlist panel edits on-enter and items only — the name is read-only and
     equals the scene (no rename/pencil/inline edit, no duplicate binding row);
     Shuffle/Ordered and Play/Pause live in the transport bar; no create/delete/assign/unbind
@@ -421,7 +459,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     rows and cards (Library plain activation selects and previews/toggles preview like a
     click), scene cards, group toggles, error chip, toast close and caption
     buttons; Settings tabs and Playback radio rows also move with arrow keys (focus moves
-    with `tx.focus`); Alt+↑ / Alt+↓ reorders a focused Scene Playlist item (List and Box).
+    with `tx.focus`); Alt+↑ / Alt+↓ reorders a focused Scene Playlist item (List and Box);
+    the fixed `Delete` key confirms/removes the current selection as above.
     Built-in palette `muted`/`faint` pass WCAG AA contrast on
     `bg`/`panel`/`panel_deep`/`card`/`card_hover` for all five palettes incl. Latte
     (unit-tested); light semantic inks (`accent_text`, `purple_text`, `amber_text`,
@@ -447,7 +486,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     Runtime global registration via `AppHandle::register_shortcut`/`unregister_shortcut`
     (headless skips OS hooks; errors in screen + error toast). Media keys
     Play/Pause/Next/Previous fixed. Changes save via `UpdateSettings`. Esc hierarchy: close
-    overlay/dialog/log → leave screen → on Main clear playlist/library selection.
+    overlay/dialog/log → leave screen → on Main clear playlist/library selection. Fixed
+    `Delete` acts only on Main (see above; not a configurable binding).
   - Toasts (`ToastKind`): top-right below titlebar, responsive up to 560 px, wrap long text,
     click/close dismiss; Success 3.2 s (check/accent), Info 4.5 s (music note/purple),
     Warning 8 s (triangle/amber), Error 9.5 s (distinct error glyph separate from Warning,
@@ -559,7 +599,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   windows, tungstenite, ureq, serde, crossbeam-channel, sha2/base64 (`sha1` 0.11 remains
   transitive via tungstenite), `image` and `lofty` both MIT OR Apache-2.0; external:
   yt-dlp (Unlicense/public domain), VB-Audio Virtual Cable, OBS Studio; build-time only:
-  `winres` (MIT), `toml` (MIT/Apache-2.0)).
+  `winres` (MIT), `toml` (MIT/Apache-2.0); separate component: `plugin/` OBS source plugin
+  is GPL-2.0-or-later with its own `plugin/LICENSE`, not linked into the MIT app exe,
+  called out in `THIRD_PARTY_NOTICES.md` outside the dependency table).
   `THIRD_PARTY_NOTICES.md` is generated from `cargo metadata --format-version 1 --locked`
   (`Cargo.lock`; date + package count in the header — latest: 222 third-party = 161
   crates.io + 61 Rune git) — regenerate it when dependencies change. Its license table
@@ -570,5 +612,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   (the file is a summary table, not bundled texts).
 - Docs split: `SPEC.md` = tracked behaviour contract; `docs/BACKLOG.md` = tracked post-MVP
   backlog (F-01..F-25) + Streamer.bot spec + F-24 volume spec + playbook; `context.md` +
-  `plan.md` = local, gitignored handoff/work list (never commit them). CI:
+  `plan.md` = local, gitignored handoff/work list (never commit them); `plugin/README.md` =
+  F-01 Phase 0 plugin build/install/test notes; `docs/AUDIO_ROUTING.md` = routing options
+  and Phase 0 proof status. CI:
   `.github/workflows/ci.yml`; UI smoke: `scripts/ui-smoke.ps1`.

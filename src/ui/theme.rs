@@ -7,6 +7,14 @@
 //! control height should use them instead of raw numbers, and layout widths should use
 //! [`Widths`] where a token exists.
 //!
+//! # Box card geometry
+//!
+//! Box cards are `COVER_CARD_W` wide with `card_pad` padding on every side, so the content box
+//! is `card_width - 2 * card_pad` wide. `COVER_GRID` equals that content width (at 100%:
+//! 124 - 2 * 6 = 112), so the square cover, title block and meta row share the same left/right
+//! edges and the padding is equal on all four sides at every item scale. Outer cards use
+//! `Radius::XL`, inner covers and rows use `Radius::MD` (media-inside-card standard).
+//!
 //! [`ItemMetrics`] scales the Library and Scene Playlist item layouts (rows, cards, covers,
 //! titles, tags and metadata) by the factor of the user's shared item-scale preset
 //! (`ItemScale::Small` / `Mid` / `Large`, default `Mid`). Its only raw base value is the
@@ -82,7 +90,10 @@ impl Heights {
     pub const TRANSPORT_BUTTON: f32 = 38.0;
     pub const STATUS: f32 = 28.0;
     pub const COVER_LIST: f32 = 28.0;
-    pub const COVER_GRID: f32 = 104.0;
+    /// Box-grid cover edge. Chosen so `COVER_CARD_W - 2 * Space::SM == COVER_GRID` (124 - 12 =
+    /// 112): the cover fills the card's content box exactly, leaving equal `card_pad` padding
+    /// on all four sides (no extra horizontal inset).
+    pub const COVER_GRID: f32 = 112.0;
     pub const COVER_CARD_W: f32 = 124.0;
     pub const MIN_PANE: f32 = 220.0;
     pub const DIALOG_LOG_H: f32 = 480.0;
@@ -774,6 +785,29 @@ mod tests {
             row_width <= Widths::SETTINGS_CONTENT,
             "theme card row width {row_width}"
         );
+    }
+
+    #[test]
+    fn grid_cover_fills_card_content_box_with_equal_padding_at_every_scale() {
+        // Token relationship: the card's content box equals the cover edge (6 pt padding on all
+        // sides at 100% scale, no extra horizontal inset from `cover_block` centering).
+        assert_eq!(Heights::COVER_CARD_W, 124.0);
+        assert_eq!(Space::SM, 6.0);
+        assert_eq!(Heights::COVER_GRID, 112.0);
+        assert_eq!(Heights::COVER_CARD_W - 2.0 * Space::SM, Heights::COVER_GRID);
+        for scale in [
+            ItemScale::Small.factor(),
+            ItemScale::Mid.factor(),
+            ItemScale::Large.factor(),
+        ] {
+            let m = ItemMetrics::new(scale);
+            let content_w = m.card_width - 2.0 * m.card_pad;
+            assert!(
+                (content_w - m.cover_grid).abs() < 1e-4,
+                "scale {scale}: card content width {content_w} != cover grid {}",
+                m.cover_grid
+            );
+        }
     }
 
     #[test]

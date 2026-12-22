@@ -701,6 +701,64 @@ fn overlays_open(s: &AppState) -> bool {
     s.open_menu.is_some() || s.open_select.is_some() || s.confirm.is_some() || s.log_open
 }
 
+/// What a bare Delete key press on the main screen should do, resolved purely from the UI
+/// selection state. Delete never removes anything immediately: library tracks go through the
+/// existing `Confirm::RemoveTracks` dialog, while a Scene Playlist item is only removed from
+/// that playlist (the library track stays).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DeleteAction {
+    /// Open the confirmation dialog that removes these tracks from the library.
+    ConfirmRemoveTracks(Vec<TrackId>),
+    /// Remove the item at `index` from playlist `playlist_id`.
+    RemoveFromPlaylist {
+        playlist_id: PlaylistId,
+        index: usize,
+    },
+}
+
+/// Resolves the Delete-key action for the current UI state, or `None` when Delete should be
+/// ignored (non-main screen, an overlay/dialog open, text editing, nothing selected, or the
+/// selected playlist item is no longer in the selected scene's playlist).
+///
+/// Context precedence when both a Library selection and a selected playlist item exist follows
+/// `selected_pane` (the pane the user last interacted with): Library opens the library delete
+/// confirmation; Playlist removes the playlist item. The Scenes pane deletes nothing when both
+/// selections exist, but falls back to the single existing selection when only one is present.
+pub(super) fn delete_action(
+    screen: Screen,
+    overlays_open: bool,
+    editing: bool,
+    selected_pane: PanelId,
+    library_selection: &BTreeSet<TrackId>,
+    selected_playlist_item: Option<TrackId>,
+    playlist: Option<&Playlist>,
+) -> Option<DeleteAction> {
+    if screen != Screen::Main || overlays_open || editing {
+        return None;
+    }
+    let has_library = !library_selection.is_empty();
+    let has_playlist_item = selected_playlist_item.is_some();
+    // Library tracks are removed through a confirmation dialog when the Library is the active
+    // context, or when there is no selected playlist item to act on instead.
+    if has_library && (selected_pane == PanelId::Library || !has_playlist_item) {
+        return Some(DeleteAction::ConfirmRemoveTracks(
+            library_selection.iter().copied().collect(),
+        ));
+    }
+    // A playlist item is removed from its playlist when the Playlist is the active context, or
+    // when there is no Library selection to act on instead. Removing never touches the library.
+    if has_playlist_item && (selected_pane == PanelId::Playlist || !has_library) {
+        let tid = selected_playlist_item?;
+        let pl = playlist?;
+        let index = pl.items.iter().position(|item| *item == tid)?;
+        return Some(DeleteAction::RemoveFromPlaylist {
+            playlist_id: pl.id,
+            index,
+        });
+    }
+    None
+}
+
 /// Shared pane header: drag handle (redock by dragging), title and count pill. Pressing it
 /// selects the pane; the selected pane shows an accent grip/title and a 2px accent bottom edge.
 pub(super) fn panel_header(
@@ -1743,7 +1801,36 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 4. Escape: close overlays, dialogs, screens, then clear selections.
+    // 4. Delete removes the current selection: Library tracks open the confirmation dialog
+    //    (same path as the footer Delete button), a selected Scene Playlist item is removed
+    //    from that playlist only. Text editing, overlays, other screens and empty selections
+    //    fall through so the key keeps default behavior there.
+    if ev.key == Key::Delete {
+        let action = delete_action(
+            s.screen,
+            overlays_open(s),
+            editing,
+            s.selected_pane,
+            &s.library_selection,
+            s.selected_playlist_item,
+            playlist_for_scene(s.snap(), s.selected_scene.as_deref()),
+        );
+        if let Some(action) = action {
+            match action {
+                DeleteAction::ConfirmRemoveTracks(ids) => {
+                    s.confirm = Some(Confirm::RemoveTracks(ids));
+                }
+                DeleteAction::RemoveFromPlaylist { playlist_id, index } => {
+                    s.selected_pane = PanelId::Playlist;
+                    s.send(Command::RemoveFromPlaylist { playlist_id, index });
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // 5. Escape: close overlays, dialogs, screens, then clear selections.
     if ev.key == Key::Escape {
         if s.open_menu.is_some() || s.open_select.is_some() {
             close_overlays(s);
@@ -2436,6 +2523,266 @@ mod tests {
             duration_ms: None,
             group_id: None,
         }
+    }
+
+    #[test]
+    fn delete_key_confirms_library_selection_and_removes_playlist_item_at_its_index() {
+        let pl = Playlist {
+            id: 4,
+            name: "Scene 1".into(),
+            scene: Some("Scene 1".into()),
+            mode: Default::default(),
+            on_enter: Default::default(),
+            items: vec![7, 9, 11],
+            paused: false,
+        };
+        let lib: BTreeSet<TrackId> = [1, 3].into_iter().collect();
+        // Library context: opens the confirmed removal dialog with the selected ids.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Library,
+                &lib,
+                None,
+                Some(&pl)
+            ),
+            Some(DeleteAction::ConfirmRemoveTracks(vec![1, 3]))
+        );
+        // Playlist context: removes the selected item from the playlist at the right index.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &BTreeSet::new(),
+                Some(9),
+                Some(&pl)
+            ),
+            Some(DeleteAction::RemoveFromPlaylist {
+                playlist_id: 4,
+                index: 1
+            })
+        );
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &BTreeSet::new(),
+                Some(7),
+                Some(&pl)
+            ),
+            Some(DeleteAction::RemoveFromPlaylist {
+                playlist_id: 4,
+                index: 0
+            })
+        );
+        // A selected playlist item missing from the playlist (or no playlist) is ignored.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &BTreeSet::new(),
+                Some(999),
+                Some(&pl)
+            ),
+            None
+        );
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &BTreeSet::new(),
+                Some(9),
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn delete_key_precedence_follows_the_selected_pane() {
+        let pl = Playlist {
+            id: 2,
+            name: "Scene 2".into(),
+            scene: Some("Scene 2".into()),
+            mode: Default::default(),
+            on_enter: Default::default(),
+            items: vec![5, 8],
+            paused: false,
+        };
+        let lib: BTreeSet<TrackId> = [5].into_iter().collect();
+        // Both selections exist: the selected pane decides (never delete a library track while
+        // the user's context is the playlist item, and vice versa).
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Library,
+                &lib,
+                Some(8),
+                Some(&pl)
+            ),
+            Some(DeleteAction::ConfirmRemoveTracks(vec![5]))
+        );
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &lib,
+                Some(8),
+                Some(&pl)
+            ),
+            Some(DeleteAction::RemoveFromPlaylist {
+                playlist_id: 2,
+                index: 1
+            })
+        );
+        // The Scenes pane has nothing deletable: with both selections it does nothing.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Scenes,
+                &lib,
+                Some(8),
+                Some(&pl)
+            ),
+            None
+        );
+        // With only one selection, the pane-mismatch fallbacks still act on it.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Library,
+                &BTreeSet::new(),
+                Some(8),
+                Some(&pl)
+            ),
+            Some(DeleteAction::RemoveFromPlaylist {
+                playlist_id: 2,
+                index: 1
+            })
+        );
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &lib,
+                None,
+                Some(&pl)
+            ),
+            Some(DeleteAction::ConfirmRemoveTracks(vec![5]))
+        );
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Scenes,
+                &lib,
+                None,
+                Some(&pl)
+            ),
+            Some(DeleteAction::ConfirmRemoveTracks(vec![5]))
+        );
+    }
+
+    #[test]
+    fn delete_key_is_ignored_while_editing_in_overlays_or_off_the_main_screen() {
+        let pl = Playlist {
+            id: 1,
+            name: "Scene 1".into(),
+            scene: Some("Scene 1".into()),
+            mode: Default::default(),
+            on_enter: Default::default(),
+            items: vec![4],
+            paused: false,
+        };
+        let lib: BTreeSet<TrackId> = [4].into_iter().collect();
+        // Typing in a text input.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                true,
+                PanelId::Library,
+                &lib,
+                Some(4),
+                Some(&pl)
+            ),
+            None
+        );
+        // Menu, dropdown, confirm dialog or log open.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                true,
+                false,
+                PanelId::Library,
+                &lib,
+                Some(4),
+                Some(&pl)
+            ),
+            None
+        );
+        // Settings, Help, Shortcuts screens.
+        for screen in [Screen::Settings, Screen::Help, Screen::Shortcuts] {
+            assert_eq!(
+                delete_action(
+                    screen,
+                    false,
+                    false,
+                    PanelId::Library,
+                    &lib,
+                    Some(4),
+                    Some(&pl)
+                ),
+                None,
+                "{screen:?}"
+            );
+        }
+        // Nothing selected.
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Library,
+                &BTreeSet::new(),
+                None,
+                Some(&pl)
+            ),
+            None
+        );
+        assert_eq!(
+            delete_action(
+                Screen::Main,
+                false,
+                false,
+                PanelId::Playlist,
+                &BTreeSet::new(),
+                None,
+                Some(&pl)
+            ),
+            None
+        );
     }
 
     #[test]

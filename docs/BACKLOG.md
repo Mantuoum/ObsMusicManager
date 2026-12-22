@@ -36,8 +36,13 @@ Box cards with shared playing/selected highlights, honest offline states, and a 
 GUI-subsystem release executable (no console window). F-21 still has remaining
 screen-reader/full-a11y audit work.
 
-F-01 (native OBS audio source plugin) is **planned, not implemented**; it is fully
-specified in §5 below. The VB-Cable route stays the default route until F-01 lands.
+F-01 (native OBS audio source plugin) is **in progress: Phase 0 proof complete (2026-12-22)**.
+The separate GPL-2.0-or-later C++17 plugin in `plugin/` plus its `plugin-tone.exe` test client
+were built and verified end-to-end on a portable OBS 33.0.3 copy (source loaded, protocol v1
+named-pipe handshake, 440 Hz tone recorded by OBS with no WASAPI/cable path). Phases 1–4
+(app `AudioSink`/`PluginSink` + IPC server, OBS setup/route UI, app-managed installer,
+hardening/E2E) are **planned and not implemented**; details in §5 and §5.12. The app still
+routes audio only through VB-Cable, and the plugin is not wired into playback yet.
 
 ---
 
@@ -48,7 +53,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 
 | ID | Feature | Value | Size | Notes / dependencies |
 | --- | --- | --- | --- | --- |
-| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | Spec in §5 (planned, not implemented). `AudioSink` impl over local named pipe; C/C++ `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
+| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | **Phase 0 proof complete 2026-12-22** (`plugin/`: C++17 OBS 33 plugin `obs-music-manager.dll` + `plugin-tone.exe`, verified E2E on portable OBS 33.0.3). Phases 1–4 planned, not implemented. Spec in §5 / §5.12. `AudioSink` impl over local named pipe; `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
 | F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22; extended review round 3): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) plus Play/Pause and track-change crossfade switches (both default on, sharing that duration) | — | See `SPEC.md` §3, §5, §8, §10. Remaining unimplemented: gapless/pre-open chaining between tracks; pick it up as a new item if wanted |
 | F-03 | ~~Global hotkeys + media keys~~ | Delivered in MVP review round 3 | — | All app shortcuts configurable in File → Keyboard shortcuts: Play/Pause, global Play/Pause + enabled switch (default `Ctrl+Alt+P`), previous, next, stop, fullscreen, settings, help, open Keyboard shortcuts screen (default `F2`), quit; recording with Esc-cancel and conflict/invalid/unmodified-global validation (round 4: canonical alias/modifier-order parsing via `api::canonical_shortcut_binding`, conflict checks compare canonical forms), Reset to defaults, runtime Rune `register_shortcut`/`unregister_shortcut`; fixed hardware media Play/Pause/Next/Previous keys. See `SPEC.md` §2, §3, §8, §10 |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
@@ -300,10 +305,16 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 
 ## 5. Feature spec — native OBS audio source plugin (F-01)
 
-**Status:** planned, **NOT implemented**. Agreed Phase 2 item (settled 2026-12-21: cable
+**Status:** **Phase 0 proof complete (2026-12-22)** — the tracked `plugin/` directory holds
+the C++17 OBS 33+ source plugin (`plugin/src/plugin.cpp` → `obs-music-manager.dll`) and the
+throwaway test client (`plugin/tools/tone_client.cpp` → `plugin-tone.exe`), verified
+end-to-end on a portable OBS 33.0.3 copy (§5.12 Phase 0). **Phases 1–4 are planned and NOT
+implemented**: no app-side `AudioSink`/`PluginSink`/IPC server, no OBS setup/route UI, no
+app-managed installer, no CI plugin build. Agreed Phase 2 item (settled 2026-12-21: cable
 now, native plugin later). VB-Cable stays the default route (`audio_route = cable`) until
-this lands. The plugin is an optional companion component: never bundled in the app exe,
-never required for the app or the cable route to work.
+Phases 1–4 land; the plugin is not wired into app playback yet. The plugin is an optional
+companion component: never bundled in the app exe, never required for the app or the cable
+route to work.
 
 **Goal.** Let the app deliver its mixed 48 kHz stereo f32 audio directly into OBS through
 a small native OBS source plugin over a local Windows named pipe, so OBS mixes it like
@@ -538,6 +549,12 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
   plugin version, pipe name, connection state, app version/protocol and
   `STATE.route`/`streaming` when connected, buffered packets/capacity, underruns and
   overflows since create.
+- **Phase 0 implementation note:** the shipped `plugin/src/plugin.cpp` uses **overlapped
+  Windows named-pipe I/O** on its pipe handle so the receiver can read while the playout
+  thread writes (HELLO/CREDIT/STATUS/PONG) without blocking the audio tick; the receiver
+  thread and the playout thread still run the two-thread discipline below. The Phase 0
+  property dialog shows version/connection/buffer/underrun/overflow status, and the test
+  client is a C++ throwaway (`plugin/tools/tone_client.cpp`) rather than a Rust example.
 - Source data: fixed buffers only (~31 KB ring + planar arrays); no OBS settings; two
   threads started in `create`:
   - **Receiver thread:** loop: `CreateFileW` on the pipe (GENERIC_READ|GENERIC_WRITE,
@@ -984,7 +1001,10 @@ fallback and the app states when the plugin route has no signal.
   OBS-controlled) = **~50-80 ms typical, hard target <= 150 ms p95** from app mix to
   OBS. Measure in Phase 0 and Phase 4 (plugin receive->output timestamps plus
   end-to-end tone onset in an OBS recording vs app logged start, noting OBS
-  recording-clock limits).
+  recording-clock limits). **Phase 0 spike measurement (2026-12-22):** 26 ms from
+  handshake to first audio output inside the plugin (plugin tick/prefill; OBS adds its own
+  buffering) on portable OBS 33.0.3; the app-side pump phase and OBS-internal latency remain
+  to be measured in Phase 4.
 
 ### 5.11 Test plan
 
@@ -1037,7 +1057,9 @@ fallback and the app states when the plugin route has no signal.
   returns, silence fill, timestamp grid, `STATE.streaming` gating, PING/PONG; optional
   mock pipe server test for connect/handshake/reconnect/mismatch. CI builds plugin
   debug/release against OBS 33 headers and runs these.
-- **Live E2E (OBS 33.0.3 on this PC; Phase 0 spike and Phase 4):**
+- **Live E2E (OBS 33.0.3 on this PC; Phase 0 spike and Phase 4):** Phase 0 spike done
+  2026-12-22 (tone recorded by portable OBS 33.0.3 over the pipe with no WASAPI/cable path;
+  see §5.12). The matrix below starts at Phase 1/3 features and stays open.
   1. Clean state: app detects installed OBS 33.0.3 at the default path, auto-installs
      the bundled plugin (UAC prompt if needed) into
      `C:\ProgramData\obs-studio\plugins\obs-music-manager\`; after OBS restart the kind
@@ -1084,19 +1106,39 @@ Rough size: **L, ~7-11 dev-days** (installer adds ~1.5-2.5 days over the audio/I
 core); nothing else depends on it. Phase 0 is independent; Phase 1 depends on Phase 0's
 ABI/protocol findings.
 
-**Phase 0 — proof spike (~0.5-1 day).**
-- [ ] Minimal C++ plugin (kind `obs_music_manager_source`, one source with minimal pipe
+**Phase 0 — proof spike (~0.5-1 day) — DONE 2026-12-22.**
+- [x] Minimal C++ plugin (kind `obs_music_manager_source`, one source with minimal pipe
       client or hardcoded test ring, `HELLO` reporting a `plugin_version` + `protocol`)
       built against OBS 33 SDK, loaded from
       `C:\ProgramData\obs-studio\plugins\obs-music-manager\` on OBS 33.0.3; listed in
-      Add Source, shows in Audio Mixer, Monitor Off stays silent.
-- [ ] Throwaway Rust client sends 440 Hz PCM over the pipe; record ~10 s in OBS; ffmpeg
-      confirms tone in recording and silence on default/cable.
-- [ ] Note build/SDK fetch commands, exact portable OBS plugin folder (simulate a copied
+      Add Source, shows in Audio Mixer, Monitor Off stays silent. **Delivered:**
+      `plugin/src/plugin.cpp` (C++17) built with VS2022 CMake (`plugin/CMakeLists.txt`,
+      `plugin/build.ps1`; sparse-cloned OBS 33.0.3 `libobs` headers, `obs.lib` generated
+      from the installed `obs.dll`). Loaded on portable OBS 33.0.3 (DLL in
+      `<portable OBS>\plugins\obs-music-manager\obs-music-manager.dll`, in OBS Loaded
+      Modules), source `Obs Music Manager (Direct)` created via obs-websocket and listed in
+      the Audio Mixer. Also copied manually to
+      `C:\ProgramData\obs-studio\plugins\obs-music-manager\obs-music-manager.dll` for user
+      testing (OBS restart required to load it).
+- [x] Throwaway client (spec said Rust; delivered as C++ `plugin-tone.exe`) sends 440 Hz
+      PCM over the pipe; record ~10 s in OBS; ffmpeg
+      confirms tone in recording and silence on default/cable. **Delivered:** a C++
+      throwaway client instead of Rust (`plugin/tools/tone_client.cpp` → `plugin-tone.exe`;
+      opens the pipe server, does the app-side handshake, prints the plugin handshake
+      `plugin 0.1.0, protocol 1, OBS 33.0.3`, streams a 440 Hz stereo tone at 100 packets/s).
+      Recorded 6 s in OBS on portable OBS 33.0.3: ffmpeg measured the 440 Hz tone at mean
+      −15.1 dB / max −11.4 dB; neither the plugin nor the tone client opens a WASAPI render
+      endpoint or cable path.
+- [x] Note build/SDK fetch commands, exact portable OBS plugin folder (simulate a copied
       portable OBS folder to confirm `<folder>\plugins\` loads), approximate latency;
-      decide nothing else.
+      decide nothing else. **Delivered:** `plugin/README.md` + `plugin/build.ps1` document
+      the sparse OBS 33.0.3 `libobs` header fetch and `obs.lib` generation from installed
+      `obs.dll`; portable layout `<folder>\plugins\obs-music-manager\obs-music-manager.dll`
+      confirmed on a portable OBS 33.0.3 copy; plugin-internal handshake→first-audio-output
+      latency **26 ms** (plugin tick/prefill; OBS internal buffering adds its own). Plugin
+      uses overlapped named-pipe I/O; `plugin/LICENSE` is GPL-2.0-or-later.
 - Done when: tone recorded by OBS with no WASAPI render/cable path; build approach,
-      portable layout and latency estimate documented.
+      portable layout and latency estimate documented. **Met 2026-12-22.**
 
 **Phase 1 — `AudioSink` + IPC core (~1.5-2.5 days).**
 - [ ] `src/plugin/` protocol + server (ACL, accept, handshake carrying spoken
@@ -1129,7 +1171,8 @@ ABI/protocol findings.
       match behavior (no false claims before landing).
 
 **Phase 3 — bundled payload, app-managed installer, CI, licensing (~2.5-4 days).**
-- [ ] `plugin/` CMake + GPL-2.0-or-later LICENSE + README; version constants kept in
+- [ ] `plugin/` CMake + GPL-2.0-or-later LICENSE + README (**already present from Phase 0**);
+      remaining: version constants kept in
       sync with the app build; CI Windows plugin build + unit tests; release packaging
       copies the payload into `<dist>\plugin\` beside the exe; standalone plugin zip
       artifact.
@@ -1193,6 +1236,10 @@ ABI/protocol findings.
 10. **Per-track metadata over IPC:** not in v1 (F-10 now-playing file stays separate).
 
 ### 5.14 Done when (whole feature)
+
+**Phase 0 proof delivered 2026-12-22** (plugin + tone client in `plugin/`, verified E2E on
+portable OBS 33.0.3, 26 ms plugin-internal handshake→output latency; see §5.12). F-01 is
+**not complete**: every remaining check below depends on Phases 1–4 and is still open.
 
 - [ ] `AudioSink` abstraction: `CableSink` unchanged, `PluginSink` (100 Hz, 480-frame
       packets, non-blocking, idle-silent, zero-pad, drop policy); `SetRoute` drops voice

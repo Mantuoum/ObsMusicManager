@@ -61,6 +61,15 @@ images.
 
 - **SoundDeck** (https://github.com/Mantuoum/SoundDeck, MIT) — portions of the WASAPI/decoding/streaming structure were adapted from SoundDeck for this app.
 
+## Separate OBS plugin component (not linked into the application)
+
+- **Obs Music Manager OBS plugin** (`plugin/` directory) — a separate C++17 OBS Studio 33+
+  audio source plugin and its Phase 0 test client (`plugin/src/plugin.cpp`,
+  `plugin/tools/tone_client.cpp`). Licensed **GPL-2.0-or-later** with its own
+  `plugin/LICENSE`; it is built against OBS Studio's libobs headers and is not linked into
+  the MIT-licensed `obs-music-manager.exe`. Phase 0 is a proof only: the app does not use
+  the plugin yet.
+
 ## External tools (NOT bundled; installed separately by the user)
 
 | Tool | Purpose | License |
