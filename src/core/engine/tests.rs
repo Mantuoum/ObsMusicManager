@@ -114,24 +114,42 @@ fn stale_end(engine: &mut Engine) {
     }));
 }
 
-/// Extract the kinds of the queued audio commands for compact assertions.
+fn audio_cmd_kind(c: &AudioCommand) -> &'static str {
+    match c {
+        AudioCommand::Play { .. } => "play",
+        AudioCommand::Stop => "stop",
+        AudioCommand::SetPaused(true) => "pause",
+        AudioCommand::SetPaused(false) => "resume",
+        AudioCommand::FadePause { .. } => "fade_pause",
+        AudioCommand::FadeResume { .. } => "fade_resume",
+        AudioCommand::SetVolume(_) => "volume",
+        AudioCommand::SetDevice(_) => "device",
+        AudioCommand::FadeOut { .. } => "fade_out",
+        AudioCommand::Transition { .. } => "transition",
+        AudioCommand::Shutdown => "shutdown",
+    }
+}
+
+/// Extract the kinds of the queued main-audio commands for compact assertions.
 fn audio_kinds(w: &TestWiring) -> Vec<&'static str> {
-    w.audio_cmds()
-        .into_iter()
-        .map(|c| match c {
-            AudioCommand::Play { .. } => "play",
-            AudioCommand::Stop => "stop",
-            AudioCommand::SetPaused(true) => "pause",
-            AudioCommand::SetPaused(false) => "resume",
-            AudioCommand::FadePause { .. } => "fade_pause",
-            AudioCommand::FadeResume { .. } => "fade_resume",
-            AudioCommand::SetVolume(_) => "volume",
-            AudioCommand::SetDevice(_) => "device",
-            AudioCommand::FadeOut { .. } => "fade_out",
-            AudioCommand::Transition { .. } => "transition",
-            AudioCommand::Shutdown => "shutdown",
-        })
-        .collect()
+    w.audio_cmds().iter().map(audio_cmd_kind).collect()
+}
+
+/// Extract the kinds of the queued preview-audio commands.
+fn preview_kinds(w: &TestWiring) -> Vec<&'static str> {
+    w.preview_cmds().iter().map(audio_cmd_kind).collect()
+}
+
+/// Emits `TrackEnded` matching the engine's current preview voice.
+fn end_preview_voice(engine: &mut Engine) {
+    let voice_token = engine
+        .preview_current
+        .as_ref()
+        .expect("no current preview voice to end")
+        .voice_token;
+    engine.handle_internal(InternalEvent::PreviewAudio(AudioEvent::TrackEnded {
+        voice_token,
+    }));
 }
 
 /// Simulate OBS reporting its current scene (Connected + Scenes).
@@ -1089,13 +1107,30 @@ fn shuffle_skips_missing_files_and_removed_tracks() {
     }
     assert_eq!(seen.len(), 2, "both playable items are played");
 
-    // With nothing playable → silent, not stuck.
+    // Partial skip logs a clear warning without a toast.
+    assert!(logs_contain(
+        &e,
+        "Skipped 1 unavailable file in playlist \"P\""
+    ));
+    assert!(e.notice.is_none(), "partial skip does not toast on advance");
+
+    // With nothing playable → silent, not stuck, and a warning notice names the
+    // missing local files (101, 102 and 103; unknown 104 is ignored).
     std::fs::remove_file(dir.path().join("track1.mp3")).unwrap();
     std::fs::remove_file(dir.path().join("track3.mp3")).unwrap();
     e.handle_command(Command::Next);
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert_eq!(e.playback.playlist_id, Some(1));
     assert!(logs_contain(&e, "nothing playable"));
+    let notice = e.notice.as_ref().expect("unavailable-files notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert!(
+        notice
+            .message
+            .contains("Playlist \"P\" has nothing playable: 3 local files not found on disk"),
+        "{}",
+        notice.message
+    );
 }
 
 #[test]
@@ -1312,9 +1347,15 @@ fn failure_skips_to_next_then_stops_after_all_failed() {
         &e,
         "Playback failed: \"Track 101\": yt-dlp exploded"
     ));
+    let notice = e.notice.as_ref().expect("per-track failure notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(
+        notice.message,
+        "Playback failed: \"Track 101\": yt-dlp exploded"
+    );
     assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
 
-    // Track 102 fails as well → limit (2 playable) reached → stop + log.
+    // Track 102 fails as well → limit (2 playable) reached → stop + Error notice.
     let gen2 = e.current.as_ref().unwrap().generation;
     e.handle_internal(InternalEvent::Source {
         generation: gen2,
@@ -1329,6 +1370,12 @@ fn failure_skips_to_next_then_stops_after_all_failed() {
     assert_eq!(e.playback.playlist_id, Some(1));
     assert_eq!(e.playback.last_error.as_deref(), Some("decode error"));
     assert!(logs_contain(&e, "All tracks failed"));
+    let notice = e.notice.as_ref().expect("all-failed notice");
+    assert_eq!(notice.level, NoticeLevel::Error);
+    assert_eq!(
+        notice.message,
+        "All tracks failed in playlist \"P\" (2 consecutive failures)"
+    );
     assert!(
         !audio_kinds(&w).contains(&"play"),
         "no further voice started"
@@ -1427,6 +1474,15 @@ fn failure_on_last_remaining_track_stops_when_nothing_playable() {
     // playable_count is now 0 → limit 1 → failure 1 stops with All tracks failed.
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert!(logs_contain(&e, "All tracks failed"));
+    let notice = e.notice.as_ref().expect("all-failed notice");
+    assert_eq!(notice.level, NoticeLevel::Error);
+    assert!(
+        notice
+            .message
+            .contains("All tracks failed in playlist \"P\""),
+        "{}",
+        notice.message
+    );
 }
 
 // ------------------------------------------------------------------ audio device events
@@ -3264,6 +3320,7 @@ fn snapshot_reflects_full_state() {
     assert!(snap.covers.is_empty());
     assert_eq!(snap.ytdlp_install, None);
     assert!(snap.custom_themes.is_empty());
+    assert_eq!(snap.preview, PreviewView::default());
     assert_eq!(snap.notice, None);
     assert!(snap.recent_notices.is_empty());
     assert!(!snap.logs.is_empty());
@@ -3963,7 +4020,7 @@ fn rgba_cover(r: u8) -> Arc<CoverImage> {
 }
 
 #[test]
-fn cover_loaded_is_cached_published_and_missing_blocks_retry() {
+fn cover_loaded_is_cached_published_and_unknown_dropped() {
     let dir = TestDir::new("covers");
     let lib = fixture(dir.path(), 2);
     let (mut e, _w) = Engine::for_test(
@@ -4021,27 +4078,64 @@ fn cover_loaded_is_cached_published_and_missing_blocks_retry() {
     assert_eq!(e.cover_inflight.len(), 1, "duplicate request ignored");
     e.cover_inflight.remove(&102);
 
-    // A missing cover is remembered; later requests never retry it.
-    e.handle_internal(InternalEvent::CoverLoaded {
-        track_id: 102,
-        cover: None,
-    });
-    assert!(e.cover_missing.contains(&102));
-    assert!(!e.covers.contains_key(&102));
-    e.handle_command(Command::RequestCover(102));
-    assert!(
-        e.cover_inflight.is_empty(),
-        "missing covers are never retried"
-    );
-    assert!(!e.covers.contains_key(&102));
-
     // A cover arriving for a track no longer in the library is dropped.
     e.handle_internal(InternalEvent::CoverLoaded {
         track_id: 999,
         cover: Some(rgba_cover(1)),
     });
     assert!(!e.covers.contains_key(&999));
-    assert!(e.cover_missing.is_empty() || !e.cover_missing.contains(&999));
+    assert!(!e.cover_missing.contains(&999));
+}
+
+#[test]
+fn request_cover_falls_back_to_showcase_when_real_cover_is_missing() {
+    let dir = TestDir::new("covers-fallback");
+    let lib = fixture(dir.path(), 1); // 101 points at an empty local file
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    e.handle_command(Command::RequestCover(101));
+    assert!(e.cover_inflight.contains(&101));
+    let ev = next_internal(&mut e);
+    match ev {
+        InternalEvent::CoverLoaded { track_id, cover } => {
+            assert_eq!(track_id, 101);
+            let cover = cover.expect("missing art falls back to showcase cover");
+            e.handle_internal(InternalEvent::CoverLoaded {
+                track_id,
+                cover: Some(cover),
+            });
+        }
+        other => panic!("expected CoverLoaded, got {other:?}"),
+    }
+    let cover = e.covers.get(&101).expect("fallback cover cached in memory");
+    assert_eq!(cover.width, 96);
+    assert_eq!(cover.height, 96);
+    assert_eq!(cover.rgba.len(), 96 * 96 * 4);
+    assert!(
+        cover
+            .rgba
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .all(|&alpha| alpha == 255),
+        "fallback cover is opaque"
+    );
+    assert!(e.cover_inflight.is_empty());
+    assert!(!e.cover_missing.contains(&101));
+    // The generated fallback is never written to the disk cache.
+    let covers_dir = dir.path().join("covers");
+    let cached = std::fs::read_dir(&covers_dir)
+        .map(|entries| entries.flatten().collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(
+        cached.is_empty(),
+        "fallback cover not written to disk cache"
+    );
 }
 
 #[test]
@@ -4084,11 +4178,8 @@ fn remove_track_clears_cover_caches() {
         track_id: 101,
         cover: Some(rgba_cover(5)),
     });
-    e.handle_internal(InternalEvent::CoverLoaded {
-        track_id: 102,
-        cover: None,
-    });
     e.cover_inflight.insert(101);
+    e.cover_missing.insert(102); // loader spawn-failure safety state
     assert!(e.covers.contains_key(&101));
     assert!(e.cover_missing.contains(&102));
 
@@ -4965,4 +5056,466 @@ fn theme_reload_missing_selection_and_update_settings_validation() {
     s.theme = "mocha".into();
     e.handle_command(Command::UpdateSettings(Box::new(s)));
     assert_eq!(e.settings.theme, "mocha");
+}
+
+// ------------------------------------------------------------------ Library preview
+
+#[test]
+fn preview_track_starts_on_injected_channel_independently_of_main_playback() {
+    let dir = TestDir::new("preview-start");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    let _ = w.audio_cmds(); // drain main playback start commands
+    let main_playback = e.playback.clone();
+    let main_current = e.current.clone();
+    let main_generation = main_current.as_ref().unwrap().generation;
+
+    assert!(w.preview_cmds().is_empty(), "no preview audio at bootstrap");
+    assert_eq!(e.snapshot().preview, PreviewView::default());
+
+    e.handle_command(Command::PreviewTrack(101));
+    let cmds = w.preview_cmds();
+    match cmds.as_slice() {
+        [AudioCommand::SetDevice(dev), AudioCommand::SetVolume(v), AudioCommand::SetPaused(false), AudioCommand::Play { .. }] =>
+        {
+            assert_eq!(*dev, None, "default preview device is the Windows default");
+            assert!(
+                (*v - 0.5).abs() < f32::EPSILON,
+                "default preview volume 0.5"
+            );
+        }
+        other => panic!("unexpected preview commands: {other:?}"),
+    }
+    assert!(
+        w.audio_cmds().is_empty(),
+        "preview never touches the main mixer"
+    );
+    assert_eq!(e.playback, main_playback);
+    assert_eq!(e.current.as_ref().unwrap().generation, main_generation);
+    assert_eq!(e.current.as_ref().unwrap().track_id, 101);
+    assert_eq!(e.settings.volume, 0.8, "main volume untouched");
+
+    let snap = e.snapshot();
+    assert_eq!(snap.preview.state, PlayState::Playing);
+    assert_eq!(snap.preview.track_id, Some(101));
+    assert_eq!(snap.preview.title, "Track 101");
+    assert!(logs_contain(&e, "Previewing: \"Track 101\""));
+    let cur = e.preview_current.as_ref().expect("preview current");
+    assert_eq!(cur.track_id, 101);
+    assert_eq!(cur.voice_token, 1);
+}
+
+#[test]
+fn preview_restart_reuses_channel_and_stop_preview_shuts_down() {
+    let dir = TestDir::new("preview-restart");
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let first_gen = e.preview_current.as_ref().unwrap().generation;
+    let first_token = e.preview_current.as_ref().unwrap().voice_token;
+    assert_eq!(first_token, 1);
+
+    // A second PreviewTrack while active reuses the preview mixer (no Shutdown)
+    // and replaces the old voice via a fresh Play/token.
+    e.handle_command(Command::PreviewTrack(102));
+    assert_eq!(
+        preview_kinds(&w),
+        vec!["device", "volume", "resume", "play"],
+        "restart sends updated device/volume/Play on the existing sender"
+    );
+    let cur = e.preview_current.as_ref().unwrap();
+    assert_eq!(cur.track_id, 102);
+    assert_eq!(cur.voice_token, 2);
+    assert!(cur.generation > first_gen);
+    assert_eq!(e.preview.track_id, Some(102));
+    assert_eq!(e.preview.title, "Track 102");
+    assert_eq!(e.preview.state, PlayState::Playing);
+
+    // StopPreview shuts the preview mixer down and clears the view.
+    e.handle_command(Command::StopPreview);
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert!(e.preview_current.is_none());
+    assert_eq!(e.preview, PreviewView::default());
+    assert_eq!(e.snapshot().preview, PreviewView::default());
+    assert!(logs_contain(&e, "Preview stopped"));
+
+    // Repeated StopPreview is a no-op (no second Shutdown/log).
+    let logs_before = e.logs.len();
+    e.handle_command(Command::StopPreview);
+    assert!(w.preview_cmds().is_empty());
+    assert_eq!(e.logs.len(), logs_before);
+    assert!(w.audio_cmds().is_empty(), "main mixer untouched");
+}
+
+#[test]
+fn preview_missing_local_file_warns_without_spawning_audio() {
+    let dir = TestDir::new("preview-missing");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    let missing = dir.path().join("track1.mp3");
+    // Start preview while the file exists, then remove it and preview again.
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    assert_eq!(e.preview.state, PlayState::Playing);
+    std::fs::remove_file(&missing).unwrap();
+    e.handle_command(Command::PreviewTrack(101));
+    assert_eq!(
+        preview_kinds(&w),
+        vec!["shutdown"],
+        "active preview stopped and no Play spawned"
+    );
+    assert_eq!(e.preview, PreviewView::default());
+    assert!(e.preview_current.is_none());
+    let notice = e.notice.as_ref().expect("missing-file notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    let expected = format!(
+        "\"Track 101\" is unavailable: file not found on disk ({})",
+        missing.display()
+    );
+    assert_eq!(notice.message, expected);
+    assert!(w.audio_cmds().is_empty());
+
+    // Already-idle preview with a missing file spawns no audio at all.
+    e.notice = None;
+    e.handle_command(Command::PreviewTrack(101));
+    assert!(w.preview_cmds().is_empty());
+    assert_eq!(e.preview, PreviewView::default());
+    assert_eq!(e.notice.as_ref().unwrap().level, NoticeLevel::Warning);
+
+    // Unknown track id.
+    e.notice = None;
+    e.handle_command(Command::PreviewTrack(999));
+    assert!(w.preview_cmds().is_empty());
+    assert_eq!(e.preview, PreviewView::default());
+    let notice = e.notice.as_ref().unwrap();
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, "Track is no longer in the library");
+}
+
+#[test]
+fn remove_track_while_previewing_stops_preview() {
+    let dir = TestDir::new("preview-remove");
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    e.handle_command(Command::RemoveTrack(101));
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert!(e.preview_current.is_none());
+    assert_eq!(e.preview, PreviewView::default());
+
+    // Removing an unrelated track leaves an active preview alone.
+    e.handle_command(Command::PreviewTrack(102));
+    let _ = w.preview_cmds();
+    e.handle_command(Command::RemoveTrack(101)); // already gone, harmless
+    assert_eq!(e.preview.track_id, Some(102));
+    assert_eq!(e.preview.state, PlayState::Playing);
+    assert!(w.preview_cmds().is_empty());
+}
+
+#[test]
+fn set_preview_volume_clamps_persists_and_updates_active_preview() {
+    let dir = TestDir::new("preview-volume");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    assert_eq!(e.settings.preview_volume, 0.5);
+
+    e.handle_command(Command::SetPreviewVolume(1.7));
+    assert_eq!(e.settings.preview_volume, 1.0);
+    assert!(e.dirty.settings);
+    assert!(
+        w.preview_cmds().is_empty(),
+        "no preview audio yet → no mixer command"
+    );
+    e.dirty.settings = false;
+    e.handle_command(Command::SetPreviewVolume(1.0));
+    assert!(!e.dirty.settings, "unchanged value not dirty");
+
+    e.handle_command(Command::SetPreviewVolume(f32::NAN));
+    assert_eq!(e.settings.preview_volume, 1.0, "non-finite ignored");
+
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let logs_before = e.logs.len();
+    e.handle_command(Command::SetPreviewVolume(0.25));
+    assert_eq!(e.settings.preview_volume, 0.25);
+    assert!(e.dirty.settings);
+    let cmds = w.preview_cmds();
+    match cmds.as_slice() {
+        [AudioCommand::SetVolume(v)] => assert!((*v - 0.25).abs() < f32::EPSILON),
+        other => panic!("expected one preview SetVolume, got {other:?}"),
+    }
+    assert_eq!(e.logs.len(), logs_before, "no log spam on volume change");
+    assert_eq!(e.preview.state, PlayState::Playing);
+    assert!(w.audio_cmds().is_empty());
+}
+
+#[test]
+fn update_settings_preview_device_and_volume() {
+    let dir = TestDir::new("preview-settings");
+    let lib = fixture(dir.path(), 2);
+    let initial = Settings {
+        preview_device: Some("prev-old".into()),
+        preview_device_name: "Old Speakers".into(),
+        preview_volume: 0.5,
+        ..Settings::default()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), initial.clone());
+    e.handle_command(Command::PreviewTrack(101));
+    let cmds = w.preview_cmds();
+    match cmds.as_slice() {
+        [AudioCommand::SetDevice(dev), AudioCommand::SetVolume(v), AudioCommand::SetPaused(false), AudioCommand::Play { .. }] =>
+        {
+            assert_eq!(dev.as_deref(), Some("prev-old"));
+            assert!((*v - 0.5).abs() < f32::EPSILON);
+        }
+        other => panic!("unexpected preview commands: {other:?}"),
+    }
+
+    // Volume change through UpdateSettings updates an active preview; the
+    // preview device name is engine-owned and preserved when the device is unchanged.
+    e.dirty.settings = false;
+    let mut s = e.settings.clone();
+    s.preview_volume = 0.2;
+    s.preview_device_name = "stale".into();
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert_eq!(e.settings.preview_volume, 0.2);
+    assert_eq!(e.settings.preview_device_name, "Old Speakers");
+    assert!(e.dirty.settings);
+    let cmds = w.preview_cmds();
+    match cmds.as_slice() {
+        [AudioCommand::SetVolume(v)] => assert!((*v - 0.2).abs() < f32::EPSILON),
+        other => panic!("expected preview SetVolume, got {other:?}"),
+    }
+    assert_eq!(e.preview.state, PlayState::Playing);
+
+    // Device change stops the active preview and logs the new display name.
+    let mut s = e.settings.clone();
+    s.preview_device = Some("prev-new".into());
+    s.preview_device_name = "New Headphones".into();
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert_eq!(e.settings.preview_device.as_deref(), Some("prev-new"));
+    assert_eq!(e.settings.preview_device_name, "New Headphones");
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert!(e.preview_current.is_none());
+    assert_eq!(e.preview, PreviewView::default());
+    assert!(logs_contain(&e, "Preview output device: New Headphones"));
+    assert!(
+        w.audio_cmds().is_empty(),
+        "main output device handling untouched"
+    );
+
+    // Selecting the system default logs "system default".
+    let mut s = e.settings.clone();
+    s.preview_device = None;
+    s.preview_device_name = String::new();
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert_eq!(e.settings.preview_device, None);
+    assert!(logs_contain(&e, "Preview output device: system default"));
+    assert!(
+        w.preview_cmds().is_empty(),
+        "no active preview → nothing to shut down"
+    );
+
+    // An unrelated field change keeps the engine's stored preview device name.
+    let mut s = e.settings.clone();
+    s.preview_device_name = "stale-name".into();
+    s.default_on_enter = OnEnter::Restart;
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert_eq!(e.settings.preview_device_name, "");
+    assert_eq!(e.settings.default_on_enter, OnEnter::Restart);
+}
+
+#[test]
+fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
+    let dir = TestDir::new("preview-audio-ev");
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let token = e.preview_current.as_ref().unwrap().voice_token;
+
+    // Initial default-device chatter and stale tokens are ignored.
+    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceStarted {
+        name: "Speakers".into(),
+    }));
+    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceError {
+        message: "old".into(),
+        voice_token: None,
+    }));
+    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceError {
+        message: "old".into(),
+        voice_token: Some(token + 50),
+    }));
+    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::TrackEnded {
+        voice_token: token + 50,
+    }));
+    assert_eq!(e.preview.state, PlayState::Playing);
+    assert_eq!(e.preview.track_id, Some(101));
+    assert!(w.preview_cmds().is_empty());
+    assert_eq!(
+        e.audio,
+        AudioView::default(),
+        "preview never changes the main audio view"
+    );
+
+    // Restart: the old voice's TrackEnded is stale and ignored.
+    e.handle_command(Command::PreviewTrack(102));
+    let _ = w.preview_cmds();
+    let new_token = e.preview_current.as_ref().unwrap().voice_token;
+    assert_eq!(new_token, token + 1);
+    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::TrackEnded {
+        voice_token: token,
+    }));
+    assert_eq!(e.preview.track_id, Some(102));
+    assert_eq!(e.preview.state, PlayState::Playing);
+
+    // Matching TrackEnded logs "Preview finished" and stops/clears.
+    end_preview_voice(&mut e);
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert_eq!(e.preview, PreviewView::default());
+    assert!(e.preview_current.is_none());
+    assert!(logs_contain(&e, "Preview finished: \"Track 102\""));
+    assert_eq!(e.audio, AudioView::default());
+
+    // Matching DeviceError warns with "Preview unavailable" and clears.
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let token = e.preview_current.as_ref().unwrap().voice_token;
+    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceError {
+        message: "device lost".into(),
+        voice_token: Some(token),
+    }));
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert_eq!(e.preview, PreviewView::default());
+    assert!(e.preview_current.is_none());
+    let notice = e.notice.as_ref().expect("device failure notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, "Preview unavailable: device lost");
+    assert_eq!(e.audio, AudioView::default());
+}
+
+#[test]
+fn preview_source_failure_warns_only_for_matching_generation() {
+    let dir = TestDir::new("preview-source-fail");
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let gen = e.preview_current.as_ref().unwrap().generation;
+
+    // Stale generation ignored.
+    e.handle_internal(InternalEvent::PreviewSource {
+        generation: gen + 1,
+        event: SourceEvent::Failed {
+            message: "stale".into(),
+        },
+    });
+    assert_eq!(e.preview.state, PlayState::Playing);
+    assert_eq!(e.preview.track_id, Some(101));
+    assert!(w.preview_cmds().is_empty());
+    assert!(e.notice.is_none());
+
+    // Matching generation stops the preview and warns with the title.
+    e.handle_internal(InternalEvent::PreviewSource {
+        generation: gen,
+        event: SourceEvent::Failed {
+            message: "decoder exploded".into(),
+        },
+    });
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert_eq!(e.preview, PreviewView::default());
+    assert!(e.preview_current.is_none());
+    let notice = e.notice.as_ref().expect("preview source failure notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(
+        notice.message,
+        "Preview failed for \"Track 101\": decoder exploded"
+    );
+
+    // A late failure for the stopped preview is ignored.
+    e.handle_internal(InternalEvent::PreviewSource {
+        generation: gen,
+        event: SourceEvent::Failed {
+            message: "late".into(),
+        },
+    });
+    assert!(w.preview_cmds().is_empty());
+    assert_eq!(
+        e.notice.as_ref().unwrap().message,
+        "Preview failed for \"Track 101\": decoder exploded"
+    );
+}
+
+#[test]
+fn playlist_all_missing_local_files_warns_on_scene_start() {
+    let dir = TestDir::new("missing-all-start");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    std::fs::remove_file(dir.path().join("track1.mp3")).unwrap();
+    std::fs::remove_file(dir.path().join("track2.mp3")).unwrap();
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.playback.playlist_id, Some(1));
+    let notice = e.notice.as_ref().expect("nothing playable notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(
+        notice.message,
+        "Playlist \"P\" has nothing playable: 2 local files not found on disk"
+    );
+    assert!(logs_contain(
+        &e,
+        "Playlist \"P\" has nothing playable: 2 local files not found on disk"
+    ));
 }

@@ -99,10 +99,6 @@ pub(super) fn top_bar(
                     reset_docks(s);
                 }),
                 fullscreen_item,
-                MenuItem::new("Guide").on_select(|s: &mut AppState| {
-                    s.open_menu = None;
-                    s.screen = Screen::Help;
-                }),
             ],
             layer,
         );

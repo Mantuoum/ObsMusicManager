@@ -3,8 +3,13 @@
 //! [`load_cover`] is the entry point: it checks the on-disk cache, then extracts
 //! or downloads cover bytes and normalises them to a square RGBA image. Every
 //! failure returns `None`; nothing here panics on bad files or network errors.
+//!
+//! When a track has no cover art, callers can draw a deterministic gradient
+//! showcase placeholder with [`showcase_cover_for_track`] (see the re-exported
+//! fallback helpers below).
 
 mod cache;
+mod fallback;
 mod image_ops;
 mod local;
 mod youtube;
@@ -16,6 +21,9 @@ use std::path::Path;
 
 use crate::api::{CoverImage, Track, TrackSource};
 
+pub use fallback::{
+    showcase_cover, showcase_cover_for_track, showcase_index_for_track, SHOWCASE_COUNT,
+};
 pub use image_ops::{MAX_COVER_SIZE, MIN_COVER_SIZE};
 
 /// Stable 16-hex hash prefix shared by every cached cover of `track`.

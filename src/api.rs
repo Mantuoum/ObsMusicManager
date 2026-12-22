@@ -838,6 +838,13 @@ pub struct Settings {
     pub shortcuts: ShortcutSettings,
     /// Universal item-size preset for both the Library and Scene Playlist panels.
     pub item_scale: ItemScale,
+    /// WASAPI render endpoint id for Library preview playback. `None` means the
+    /// Windows system default output (not the cable used for OBS playback).
+    pub preview_device: Option<String>,
+    /// Friendly display name for [`Self::preview_device`] (empty for the default).
+    pub preview_device_name: String,
+    /// Library preview volume (0.0..=1.0).
+    pub preview_volume: f32,
 }
 
 impl Default for Settings {
@@ -863,6 +870,9 @@ impl Default for Settings {
             track_crossfade: true,
             shortcuts: ShortcutSettings::default(),
             item_scale: ItemScale::Mid,
+            preview_device: None,
+            preview_device_name: String::new(),
+            preview_volume: 0.5,
         }
     }
 }
@@ -891,6 +901,16 @@ impl Settings {
         self.ytdlp_path = self.ytdlp_path.trim().to_string();
         self.scene_transition_ms = self.scene_transition_ms.min(SCENE_TRANSITION_MAX_MS);
         self.shortcuts.normalize();
+        self.preview_device_name = self.preview_device_name.trim().to_string();
+        self.preview_device = self
+            .preview_device
+            .take()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        if !self.preview_volume.is_finite() {
+            self.preview_volume = 0.5;
+        }
+        self.preview_volume = self.preview_volume.clamp(0.0, 1.0);
     }
 }
 
@@ -912,6 +932,15 @@ pub enum PlayState {
     Stopped,
     Playing,
     Paused,
+}
+
+/// Library preview playback state (auditioning a track through the preview output
+/// device). Independent of the OBS/main playback in [`PlaybackView`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviewView {
+    pub track_id: Option<TrackId>,
+    pub title: String,
+    pub state: PlayState,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -989,6 +1018,8 @@ pub struct Snapshot {
     pub obs: ObsState,
     pub playback: PlaybackView,
     pub audio: AudioView,
+    /// Library preview playback (independent of OBS/main playback).
+    pub preview: PreviewView,
     pub jobs: Vec<JobView>,
     pub logs: Vec<LogLine>,
     pub covers: std::collections::BTreeMap<TrackId, std::sync::Arc<CoverImage>>,
@@ -1123,6 +1154,7 @@ impl Snapshot {
                 device_ok: true,
                 message: None,
             },
+            preview: PreviewView::default(),
             jobs: Vec::new(),
             logs: vec![
                 LogLine {
@@ -1171,6 +1203,14 @@ pub enum Command {
         id: GroupId,
         collapsed: bool,
     },
+
+    // Library preview (auditioning through the preview output device)
+    /// Start or restart previewing `track` at `settings.preview_volume`.
+    PreviewTrack(TrackId),
+    /// Stop and clear the Library preview.
+    StopPreview,
+    /// Live-update the preview volume and persist the setting.
+    SetPreviewVolume(f32),
 
     // Playlists (one per OBS scene; created automatically from the scene list)
     SetPlaylistMode {
@@ -1544,5 +1584,65 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.item_scale, ItemScale::Large);
+    }
+
+    #[test]
+    fn preview_settings_defaults_and_serde_missing_fields() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.preview_device, None);
+        assert_eq!(defaults.preview_device_name, "");
+        assert_eq!(defaults.preview_volume, 0.5);
+
+        // Old settings JSON without the preview fields uses the defaults above.
+        let old: Settings = serde_json::from_str(r#"{ "volume": 0.8 }"#).unwrap();
+        assert_eq!(old.preview_device, None);
+        assert_eq!(old.preview_device_name, "");
+        assert_eq!(old.preview_volume, 0.5);
+
+        let preview = PreviewView::default();
+        assert_eq!(preview.track_id, None);
+        assert_eq!(preview.title, "");
+        assert_eq!(preview.state, PlayState::Stopped);
+    }
+
+    #[test]
+    fn preview_settings_normalize_clamps_and_trims() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = Settings {
+                preview_volume: bad,
+                ..Settings::default()
+            };
+            s.normalize();
+            assert_eq!(s.preview_volume, 0.5, "{bad:?}");
+        }
+        for (input, expected) in [(-0.5, 0.0), (1.5, 1.0), (0.0, 0.0), (1.0, 1.0)] {
+            let mut s = Settings {
+                preview_volume: input,
+                ..Settings::default()
+            };
+            s.normalize();
+            assert_eq!(s.preview_volume, expected, "{input}");
+        }
+        // Normal values are preserved and the device fields are trimmed.
+        let mut s = Settings {
+            preview_device: Some("  {device-id}  ".into()),
+            preview_device_name: "  Speakers  ".into(),
+            preview_volume: 0.25,
+            ..Settings::default()
+        };
+        s.normalize();
+        assert_eq!(s.preview_device.as_deref(), Some("{device-id}"));
+        assert_eq!(s.preview_device_name, "Speakers");
+        assert_eq!(s.preview_volume, 0.25);
+
+        // Blank device ids collapse to None (system default).
+        for blank in ["", "   "] {
+            let mut s = Settings {
+                preview_device: Some(blank.into()),
+                ..Settings::default()
+            };
+            s.normalize();
+            assert_eq!(s.preview_device, None, "{blank:?}");
+        }
     }
 }

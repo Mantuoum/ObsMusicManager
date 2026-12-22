@@ -16,7 +16,8 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::api::{
     is_builtin_theme_id, AudioView, Command, CoverImage, CustomTheme, JobView, Library, LogLine,
     Notice, NoticeLevel, ObsState, PlayState, PlaybackMode, PlaybackView, Playlist, PlaylistId,
-    SceneTransition, Settings, Snapshot, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
+    PreviewView, SceneTransition, Settings, Snapshot, TrackId, TrackSource, YtdlpInstallState,
+    YtdlpInstallView,
 };
 use crate::audio::{self, AudioCommand, AudioEvent, AudioHandle};
 use crate::obs::{self, ObsCommand, ObsConfig, ObsEvent, ObsHandle};
@@ -49,6 +50,14 @@ pub(crate) type SnapSlot = Arc<Mutex<Arc<Snapshot>>>;
 pub(crate) enum InternalEvent {
     Audio(AudioEvent),
     Source {
+        generation: u64,
+        event: SourceEvent,
+    },
+    /// An event from the independent Library-preview mixer.
+    PreviewAudio(AudioEvent),
+    /// A source failure from the Library-preview decoder, tagged by its
+    /// preview source generation.
+    PreviewSource {
         generation: u64,
         event: SourceEvent,
     },
@@ -91,6 +100,16 @@ struct Current {
     voice_token: u64,
 }
 
+/// The voice currently loaded in the independent preview mixer (if any).
+#[derive(Clone, Debug)]
+struct PreviewCurrent {
+    track_id: TrackId,
+    /// Monotonic id of the preview source; stale preview failures are ignored.
+    generation: u64,
+    /// Voice token mirrored from the preview mixer's `Play` counter.
+    voice_token: u64,
+}
+
 /// Which persisted documents need writing.
 #[derive(Clone, Copy, Debug, Default)]
 struct Dirty {
@@ -116,6 +135,8 @@ pub(crate) struct Engine {
     obs: ObsState,
     playback: PlaybackView,
     audio: AudioView,
+    /// Library preview playback view (independent of OBS/main playback).
+    preview: PreviewView,
     jobs: Vec<JobView>,
     logs: Vec<LogLine>,
     covers: BTreeMap<TrackId, Arc<CoverImage>>,
@@ -130,7 +151,8 @@ pub(crate) struct Engine {
     notice_seq: u64,
     /// Tracks with a cover load in flight (worker thread running).
     cover_inflight: HashSet<TrackId>,
-    /// Tracks whose cover load found nothing; never retried.
+    /// Tracks whose cover loader could not be started; never retried. (A missing
+    /// real cover now falls back to the generated showcase cover instead.)
     cover_missing: HashSet<TrackId>,
     /// Insertion order of `covers` for oldest-first eviction.
     cover_order: VecDeque<TrackId>,
@@ -143,6 +165,13 @@ pub(crate) struct Engine {
     current: Option<Current>,
     /// Next voice token for `Play`/`Transition`; mirrors the mixer's counter.
     next_voice_token: u64,
+    /// Voice currently loaded in the independent preview mixer (lazy: only after
+    /// the first `PreviewTrack`).
+    preview_current: Option<PreviewCurrent>,
+    /// Next preview source generation (monotonic; stale failures are ignored).
+    next_preview_generation: u64,
+    /// Next preview voice token; mirrors the preview mixer's `Play` counter.
+    next_preview_voice_token: u64,
     /// Source failure recorded for the current voice (generation, message).
     pending_source_error: Option<(u64, String)>,
     /// Consecutive track failures since the last natural end / user play / scene change.
@@ -167,6 +196,12 @@ pub(crate) struct Engine {
     cmd_rx: Receiver<Command>,
     audio_cmd: Sender<AudioCommand>,
     frames_played: Arc<AtomicU64>,
+    /// Sender to the lazily-spawned preview mixer (None while no preview audio
+    /// engine is running). Dropped after a best-effort `Shutdown`.
+    preview_audio: Option<Sender<AudioCommand>>,
+    /// Test injection point: when `Some`, preview playback sends commands to this
+    /// channel instead of spawning a real audio worker. Always `None` in production.
+    preview_audio_inject: Option<Sender<AudioCommand>>,
     obs_cmd: Sender<ObsCommand>,
     snap_slot: SnapSlot,
 }
@@ -302,6 +337,7 @@ impl Engine {
             obs: ObsState::default(),
             playback: PlaybackView::default(),
             audio: audio_view,
+            preview: PreviewView::default(),
             jobs: Vec::new(),
             logs: Vec::new(),
             covers: BTreeMap::new(),
@@ -318,6 +354,9 @@ impl Engine {
             live_scene: None,
             current: None,
             next_voice_token: 0,
+            preview_current: None,
+            next_preview_generation: 1,
+            next_preview_voice_token: 0,
             pending_source_error: None,
             consecutive_failures: 0,
             manual_stopped: false,
@@ -333,6 +372,8 @@ impl Engine {
             cmd_rx,
             audio_cmd,
             frames_played,
+            preview_audio: None,
+            preview_audio_inject: None,
             obs_cmd,
             snap_slot,
         };
@@ -427,6 +468,7 @@ impl Engine {
     fn shutdown(&mut self) {
         self.flush_saves();
         self.stop_voice();
+        self.stop_preview_internal();
         let _ = self.audio_cmd.send(AudioCommand::Shutdown);
         let _ = self.obs_cmd.send(ObsCommand::Shutdown);
     }
@@ -454,6 +496,7 @@ impl Engine {
             obs: self.obs.clone(),
             playback: self.playback.clone(),
             audio: self.audio.clone(),
+            preview: self.preview.clone(),
             jobs: self.jobs.clone(),
             logs: self.logs.clone(),
             covers: self.covers.clone(),
@@ -757,6 +800,65 @@ impl Engine {
         self.playback.last_error = None;
     }
 
+    // ------------------------------------------------------------------ unavailable local files
+
+    /// Local items of playlist `pid` whose file is missing on disk, as
+    /// `(title, path)`. YouTube items and unknown track ids are ignored.
+    fn unavailable_local_items(&self, pid: PlaylistId) -> Vec<(String, PathBuf)> {
+        let Some(playlist) = self.playlist(pid) else {
+            return Vec::new();
+        };
+        playlist
+            .items
+            .iter()
+            .filter_map(|&id| {
+                let track = self.library.track(id)?;
+                match &track.source {
+                    TrackSource::Local { path } if !path.is_file() => {
+                        Some((track.title.clone(), path.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Report that `pid` yielded no playable track: a warning notice when local
+    /// files are missing on disk, otherwise the existing plain log line.
+    fn report_nothing_playable(&mut self, pid: PlaylistId) {
+        let unavailable = self.unavailable_local_items(pid);
+        let name = self.playlist_name(pid);
+        if unavailable.is_empty() {
+            self.log("warn", format!("Playlist \"{name}\" has nothing playable"));
+        } else {
+            self.set_notice(
+                NoticeLevel::Warning,
+                format!(
+                    "Playlist \"{name}\" has nothing playable: {} not found on disk",
+                    plural(unavailable.len(), "local file")
+                ),
+            );
+        }
+    }
+
+    /// Log a warning when a playable track was picked but `pid` still contains
+    /// unavailable local files (no toast, so advances do not spam notices).
+    fn log_unavailable_in_playlist(&mut self, pid: PlaylistId) {
+        let unavailable = self.unavailable_local_items(pid);
+        if unavailable.is_empty() {
+            return;
+        }
+        let name = self.playlist_name(pid);
+        let count = unavailable.len();
+        self.log(
+            "warn",
+            format!(
+                "Skipped {} in playlist \"{name}\"",
+                plural(count, "unavailable file")
+            ),
+        );
+    }
+
     // ------------------------------------------------------------------ picking tracks
 
     fn pick_next_in(&mut self, pid: PlaylistId) -> Option<TrackId> {
@@ -804,19 +906,14 @@ impl Engine {
                 track_id,
                 position_ms,
             } => {
+                self.log_unavailable_in_playlist(pid);
                 self.start_track(pid, track_id, position_ms, false, crossfade_ms);
             }
             player::StartPlan::Silent => {
                 self.silence_voice(crossfade_ms);
                 self.set_silent(pid);
                 if self.playlist(pid).is_some_and(|p| !p.items.is_empty()) {
-                    self.log(
-                        "warn",
-                        format!(
-                            "Playlist \"{}\" has nothing playable",
-                            self.playlist_name(pid)
-                        ),
-                    );
+                    self.report_nothing_playable(pid);
                 }
             }
         }
@@ -828,19 +925,14 @@ impl Engine {
     fn advance_in(&mut self, pid: PlaylistId) {
         match self.pick_next_in(pid) {
             Some(tid) => {
+                self.log_unavailable_in_playlist(pid);
                 let fade = self.track_fade_ms();
                 self.start_track(pid, tid, 0, false, fade);
             }
             None => {
                 self.stop_voice();
                 self.set_silent(pid);
-                self.log(
-                    "warn",
-                    format!(
-                        "Playlist \"{}\" has nothing playable",
-                        self.playlist_name(pid)
-                    ),
-                );
+                self.report_nothing_playable(pid);
             }
         }
     }
@@ -1090,6 +1182,11 @@ impl Engine {
                 }
             }
 
+            // ----- Library preview -----
+            Command::PreviewTrack(id) => self.cmd_preview_track(id),
+            Command::StopPreview => self.cmd_stop_preview(),
+            Command::SetPreviewVolume(v) => self.cmd_set_preview_volume(v),
+
             // ----- Playlists -----
             Command::SetPlaylistMode { id, mode } => self.cmd_set_playlist_mode(id, mode),
             Command::SetPlaylistOnEnter { id, on_enter } => {
@@ -1222,7 +1319,14 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("omm-cover".into())
             .spawn(move || {
-                let cover = crate::covers::load_cover(&track, &cache_dir, COVER_SIZE).map(Arc::new);
+                // Every track gets a cover: when no real art is available the
+                // deterministic showcase gradient is generated on demand (never
+                // written to the on-disk cover cache).
+                let cover = Some(Arc::new(
+                    crate::covers::load_cover(&track, &cache_dir, COVER_SIZE).unwrap_or_else(
+                        || crate::covers::showcase_cover_for_track(&track, COVER_SIZE),
+                    ),
+                ));
                 let _ = tx.send(InternalEvent::CoverLoaded {
                     track_id: id,
                     cover,
@@ -1569,6 +1673,15 @@ impl Engine {
     }
 
     fn cmd_remove_track(&mut self, id: TrackId) {
+        // A removed track that is currently being previewed stops the preview.
+        let previewing = self
+            .preview_current
+            .as_ref()
+            .is_some_and(|p| p.track_id == id)
+            || self.preview.track_id == Some(id);
+        if previewing {
+            self.stop_preview_internal();
+        }
         let Some(track) = lib_logic::remove_track(&mut self.library, id) else {
             return;
         };
@@ -1851,17 +1964,14 @@ impl Engine {
         self.playback.playlist_id = Some(pid);
         self.playback.scene = self.live_scene.clone();
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false, fade),
+            Some(tid) => {
+                self.log_unavailable_in_playlist(pid);
+                self.start_track(pid, tid, 0, false, fade);
+            }
             None => {
                 self.stop_voice();
                 self.set_silent(pid);
-                self.log(
-                    "warn",
-                    format!(
-                        "Playlist \"{}\" has nothing playable",
-                        self.playlist_name(pid)
-                    ),
-                );
+                self.report_nothing_playable(pid);
             }
         }
     }
@@ -1905,16 +2015,13 @@ impl Engine {
             return;
         }
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false, fade),
+            Some(tid) => {
+                self.log_unavailable_in_playlist(pid);
+                self.start_track(pid, tid, 0, false, fade);
+            }
             None => {
                 self.set_silent(pid);
-                self.log(
-                    "warn",
-                    format!(
-                        "Playlist \"{}\" has nothing playable",
-                        self.playlist_name(pid)
-                    ),
-                );
+                self.report_nothing_playable(pid);
             }
         }
     }
@@ -1996,6 +2103,169 @@ impl Engine {
         self.start_track(pid, cur.track_id, target, paused, None);
     }
 
+    // ----- Library preview commands -----
+
+    /// Tear down the preview mixer (best-effort `Shutdown`), clear the runtime
+    /// preview state and reset the preview view to Stopped/empty. Returns true
+    /// when a preview was active (so callers can decide whether to log).
+    fn stop_preview_internal(&mut self) -> bool {
+        let was_active = self.preview_current.is_some()
+            || self.preview.state != PlayState::Stopped
+            || self.preview.track_id.is_some();
+        if let Some(tx) = self.preview_audio.take() {
+            let _ = tx.send(AudioCommand::Shutdown);
+        }
+        self.preview_current = None;
+        self.preview = PreviewView::default();
+        was_active
+    }
+
+    /// Return the sender to the preview mixer, spawning an independent preview
+    /// audio worker (and its event pump) on first use. Never called at bootstrap.
+    /// Tests inject a channel through `preview_audio_inject` instead.
+    fn ensure_preview_audio(&mut self) -> Option<Sender<AudioCommand>> {
+        if let Some(tx) = &self.preview_audio {
+            return Some(tx.clone());
+        }
+        let tx = if let Some(inject) = &self.preview_audio_inject {
+            inject.clone()
+        } else {
+            let AudioHandle {
+                cmd_tx,
+                frames_played: _,
+                events,
+            } = audio::spawn();
+            let ev_tx = self.ev_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("omm-preview-ev".into())
+                .spawn(move || {
+                    while let Ok(ev) = events.recv() {
+                        if ev_tx.send(InternalEvent::PreviewAudio(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                let _ = cmd_tx.send(AudioCommand::Shutdown);
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "Preview unavailable: could not start the preview audio worker",
+                );
+                return None;
+            }
+            cmd_tx
+        };
+        self.preview_audio = Some(tx.clone());
+        // A fresh preview mixer starts its voice token counter at 0; mirror that.
+        self.next_preview_voice_token = 0;
+        Some(tx)
+    }
+
+    fn cmd_preview_track(&mut self, id: TrackId) {
+        let Some(track) = self.library.track(id).cloned() else {
+            self.stop_preview_internal();
+            self.set_notice(NoticeLevel::Warning, "Track is no longer in the library");
+            return;
+        };
+        // Local files must still exist on disk before spawning any audio/decoder.
+        if let TrackSource::Local { path } = &track.source {
+            if !path.is_file() {
+                self.stop_preview_internal();
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "\"{}\" is unavailable: file not found on disk ({})",
+                        track.title,
+                        path.display()
+                    ),
+                );
+                return;
+            }
+        }
+        let input = match &track.source {
+            TrackSource::Local { path } => StreamInput::File { path: path.clone() },
+            TrackSource::Youtube { url } => StreamInput::Youtube {
+                url: url.clone(),
+                ytdlp: self.settings.ytdlp_path.clone(),
+            },
+        };
+        let Some(audio_tx) = self.ensure_preview_audio() else {
+            self.stop_preview_internal();
+            return;
+        };
+
+        self.next_preview_generation = self.next_preview_generation.wrapping_add(1);
+        let generation = self.next_preview_generation;
+        let (src_tx, src_rx) = crossbeam_channel::unbounded::<SourceEvent>();
+        let ev_tx = self.ev_tx.clone();
+        let pump = std::thread::Builder::new()
+            .name("omm-preview-src-ev".into())
+            .spawn(move || {
+                while let Ok(event) = src_rx.recv() {
+                    if ev_tx
+                        .send(InternalEvent::PreviewSource { generation, event })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = pump {
+            self.stop_preview_internal();
+            self.set_notice(
+                NoticeLevel::Warning,
+                format!(
+                    "Preview failed for \"{}\": could not start the preview worker: {err}",
+                    track.title
+                ),
+            );
+            return;
+        }
+        let rx = source::spawn_stream(input, 0, src_tx);
+
+        // One `Play` per preview start: mirrors the preview mixer's voice counter.
+        self.next_preview_voice_token = self.next_preview_voice_token.wrapping_add(1);
+        let voice_token = self.next_preview_voice_token;
+        let _ = audio_tx.send(AudioCommand::SetDevice(
+            self.settings.preview_device.clone(),
+        ));
+        let _ = audio_tx.send(AudioCommand::SetVolume(self.settings.preview_volume));
+        let _ = audio_tx.send(AudioCommand::SetPaused(false));
+        let _ = audio_tx.send(AudioCommand::Play { rx });
+
+        self.preview_current = Some(PreviewCurrent {
+            track_id: id,
+            generation,
+            voice_token,
+        });
+        self.preview = PreviewView {
+            track_id: Some(id),
+            title: track.title.clone(),
+            state: PlayState::Playing,
+        };
+        self.log("info", format!("Previewing: \"{}\"", track.title));
+    }
+
+    fn cmd_stop_preview(&mut self) {
+        if self.stop_preview_internal() {
+            self.log("info", "Preview stopped");
+        }
+    }
+
+    fn cmd_set_preview_volume(&mut self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        let vol = v.clamp(0.0, 1.0);
+        if let Some(tx) = &self.preview_audio {
+            let _ = tx.send(AudioCommand::SetVolume(vol));
+        }
+        if (self.settings.preview_volume - vol).abs() > f32::EPSILON {
+            self.settings.preview_volume = vol;
+            self.dirty.settings = true;
+        }
+    }
+
     // ----- Settings & OBS commands -----
 
     fn cmd_set_volume(&mut self, v: f32) {
@@ -2026,9 +2296,15 @@ impl Engine {
             || old.obs_source_name != new.obs_source_name;
         let device_changed = old.output_device != new.output_device;
         let volume_changed = (old.volume - new.volume).abs() > f32::EPSILON;
+        let preview_device_changed = old.preview_device != new.preview_device;
+        let preview_volume_changed = (old.preview_volume - new.preview_volume).abs() > f32::EPSILON;
         if !device_changed {
             // The friendly name is engine-derived (device id → name); keep ours.
             new.output_device_name = old.output_device_name.clone();
+        }
+        if !preview_device_changed {
+            // Same for the preview endpoint's friendly name.
+            new.preview_device_name = old.preview_device_name.clone();
         }
         if new != old {
             self.settings = new;
@@ -2038,6 +2314,22 @@ impl Engine {
             let _ = self
                 .audio_cmd
                 .send(AudioCommand::SetVolume(self.settings.volume));
+        }
+        if preview_volume_changed {
+            if let Some(tx) = &self.preview_audio {
+                let _ = tx.send(AudioCommand::SetVolume(self.settings.preview_volume));
+            }
+        }
+        if preview_device_changed {
+            // The preview must restart on the new endpoint: stop/shut it down now
+            // (the next `PreviewTrack` spawns a fresh preview renderer).
+            self.stop_preview_internal();
+            let shown = if self.settings.preview_device_name.is_empty() {
+                "system default".to_string()
+            } else {
+                self.settings.preview_device_name.clone()
+            };
+            self.log("info", format!("Preview output device: {shown}"));
         }
         if device_changed {
             // `SetDevice` drops an active voice silently (no `TrackEnded`) and clears
@@ -2115,6 +2407,10 @@ impl Engine {
             InternalEvent::Audio(e) => self.handle_audio_event(e),
             InternalEvent::Source { generation, event } => {
                 self.handle_source_event(generation, event)
+            }
+            InternalEvent::PreviewAudio(e) => self.handle_preview_audio_event(e),
+            InternalEvent::PreviewSource { generation, event } => {
+                self.handle_preview_source_event(generation, event)
             }
             InternalEvent::Obs(e) => self.handle_obs_event(e),
             InternalEvent::YoutubeResolved { url, result } => {
@@ -2250,6 +2546,73 @@ impl Engine {
         }
     }
 
+    /// Handle an event from the independent preview mixer. Only the current
+    /// preview voice's token is acted on; `DeviceStarted` and initial
+    /// `DeviceError` chatter (`voice_token: None` / stale tokens) are ignored and
+    /// never touch the main audio view or playback.
+    fn handle_preview_audio_event(&mut self, ev: AudioEvent) {
+        match ev {
+            AudioEvent::TrackEnded { voice_token } => {
+                let is_current = self
+                    .preview_current
+                    .as_ref()
+                    .is_some_and(|p| p.voice_token == voice_token);
+                if !is_current {
+                    return;
+                }
+                let title = self.preview.title.clone();
+                self.stop_preview_internal();
+                self.log("info", format!("Preview finished: \"{title}\""));
+            }
+            AudioEvent::DeviceError {
+                message,
+                voice_token,
+            } => {
+                let Some(voice_token) = voice_token else {
+                    return; // initial default-device chatter: ignore
+                };
+                let is_current = self
+                    .preview_current
+                    .as_ref()
+                    .is_some_and(|p| p.voice_token == voice_token);
+                if !is_current {
+                    return;
+                }
+                self.stop_preview_internal();
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    format!("Preview unavailable: {message}"),
+                );
+            }
+            AudioEvent::DeviceStarted { .. } => {
+                // Never changes the main audio view; the preview mixer opening the
+                // default device before commands are sent is normal chatter.
+            }
+        }
+    }
+
+    /// Handle a failure from the preview decoder; only the current preview
+    /// source generation counts.
+    fn handle_preview_source_event(&mut self, generation: u64, event: SourceEvent) {
+        match event {
+            SourceEvent::Failed { message } => {
+                let is_current = self
+                    .preview_current
+                    .as_ref()
+                    .is_some_and(|p| p.generation == generation);
+                if !is_current {
+                    return;
+                }
+                let title = self.preview.title.clone();
+                self.stop_preview_internal();
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    format!("Preview failed for \"{title}\": {message}"),
+                );
+            }
+        }
+    }
+
     fn handle_source_event(&mut self, generation: u64, event: SourceEvent) {
         match event {
             SourceEvent::Failed { message } => {
@@ -2318,15 +2681,14 @@ impl Engine {
             .track(track_id)
             .map(|t| t.title.clone())
             .unwrap_or_else(|| format!("track #{track_id}"));
-        self.log("warn", format!("Playback failed: \"{title}\": {message}"));
-        self.playback.last_error = Some(message);
+        self.playback.last_error = Some(message.clone());
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         // Bounded retries: once every playable item has failed in a row, stop.
         let limit = (self.playable_count(pid).max(1)) as u32;
         if self.consecutive_failures >= limit {
             self.set_silent(pid);
-            self.log(
-                "error",
+            self.set_notice(
+                NoticeLevel::Error,
                 format!(
                     "All tracks failed in playlist \"{}\" ({})",
                     self.playlist_name(pid),
@@ -2338,20 +2700,21 @@ impl Engine {
             );
             return;
         }
+        self.set_notice(
+            NoticeLevel::Warning,
+            format!("Playback failed: \"{title}\": {message}"),
+        );
         // Try the next track (missing local files are skipped at pick time). Failure
         // skips start immediately (`None`: no track fade), so a broken source does
         // not wait behind a fade-in.
         match self.pick_next_in(pid) {
-            Some(tid) => self.start_track(pid, tid, 0, false, None),
+            Some(tid) => {
+                self.log_unavailable_in_playlist(pid);
+                self.start_track(pid, tid, 0, false, None);
+            }
             None => {
                 self.set_silent(pid);
-                self.log(
-                    "warn",
-                    format!(
-                        "Playlist \"{}\" has nothing playable",
-                        self.playlist_name(pid)
-                    ),
-                );
+                self.report_nothing_playable(pid);
             }
         }
     }
@@ -2424,6 +2787,8 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Ensure no preview audio worker/device lingers when the engine goes away.
+        self.stop_preview_internal();
         // Best-effort final save (e.g. when the engine thread unwinds).
         if self.dirty.settings {
             let _ = storage::save_settings(&self.dir, &self.settings);
@@ -2481,12 +2846,16 @@ pub(crate) mod test_support {
     /// Channels the test holds to observe what the engine sends to the workers.
     pub(crate) struct TestWiring {
         pub audio_rx: Receiver<AudioCommand>,
+        pub preview_rx: Receiver<AudioCommand>,
         pub obs_rx: Receiver<ObsCommand>,
     }
 
     impl TestWiring {
         pub fn audio_cmds(&self) -> Vec<AudioCommand> {
             self.audio_rx.try_iter().collect()
+        }
+        pub fn preview_cmds(&self) -> Vec<AudioCommand> {
+            self.preview_rx.try_iter().collect()
         }
         pub fn obs_cmds(&self) -> Vec<ObsCommand> {
             self.obs_rx.try_iter().collect()
@@ -2532,6 +2901,7 @@ pub(crate) mod test_support {
         ) -> (Engine, TestWiring) {
             let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<InternalEvent>();
             let (audio_cmd, audio_rx) = crossbeam_channel::unbounded::<AudioCommand>();
+            let (preview_cmd, preview_rx) = crossbeam_channel::unbounded::<AudioCommand>();
             let (obs_cmd, obs_rx) = crossbeam_channel::unbounded::<ObsCommand>();
             let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
             let snap_slot: SnapSlot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
@@ -2543,6 +2913,7 @@ pub(crate) mod test_support {
                 obs: ObsState::default(),
                 playback: PlaybackView::default(),
                 audio: AudioView::default(),
+                preview: PreviewView::default(),
                 jobs: Vec::new(),
                 logs: Vec::new(),
                 covers: BTreeMap::new(),
@@ -2559,6 +2930,9 @@ pub(crate) mod test_support {
                 live_scene: None,
                 current: None,
                 next_voice_token: 0,
+                preview_current: None,
+                next_preview_generation: 1,
+                next_preview_voice_token: 0,
                 pending_source_error: None,
                 consecutive_failures: 0,
                 manual_stopped: false,
@@ -2574,10 +2948,19 @@ pub(crate) mod test_support {
                 cmd_rx,
                 audio_cmd,
                 frames_played: Arc::new(AtomicU64::new(0)),
+                preview_audio: None,
+                preview_audio_inject: Some(preview_cmd),
                 obs_cmd,
                 snap_slot,
             };
-            (engine, TestWiring { audio_rx, obs_rx })
+            (
+                engine,
+                TestWiring {
+                    audio_rx,
+                    preview_rx,
+                    obs_rx,
+                },
+            )
         }
     }
 }

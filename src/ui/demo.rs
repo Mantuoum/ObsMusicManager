@@ -9,13 +9,14 @@ use std::sync::Arc;
 use rune::TextEdit;
 
 use super::{
-    apply_theme, fix_selected_scene, sync_covers, sync_drafts, AppState, Confirm, LibraryFilter,
-    Screen, SettingsTab, ToastKind, ToastState,
+    apply_theme, fix_selected_scene, sync_covers, sync_drafts, AppState, Confirm, DeviceList,
+    LibraryFilter, Screen, SettingsTab, ToastKind, ToastState,
 };
 use crate::api::{
     CoverImage, CustomTheme, ItemScale, ItemView, JobView, LogLine, PlayState, ShortcutAction,
     Snapshot, ThemePalette, TrackId, YtdlpInstallState, YtdlpInstallView,
 };
+use crate::audio::AudioDevice;
 
 pub(super) type SceneFn = fn(&mut AppState);
 pub(super) type SceneEntry = (&'static str, SceneFn);
@@ -24,10 +25,22 @@ const TOAST_ERROR_TEXT: &str = "Could not import local files: D:\\Music\\Very Lo
 const TOAST_WARNING_TEXT: &str =
     "The saved global shortcut could not be registered because another app is using it.";
 
-/// Headless fixture: freeze the UI on `Snapshot::demo()` (ignores the live core).
+/// Headless fixture: freeze the UI on `Snapshot::demo()` (ignores the live core), with the
+/// shared showcase gradient covers for every library track that has no cover yet.
 fn load_demo(s: &mut AppState) {
     s.demo_frozen = true;
-    s.last_snapshot = Arc::new(Snapshot::demo());
+    let mut snap = Snapshot::demo();
+    let missing: Vec<TrackId> = snap
+        .library
+        .tracks
+        .iter()
+        .map(|t| t.id)
+        .filter(|id| !snap.covers.contains_key(id))
+        .collect();
+    for id in missing {
+        snap.covers.insert(id, demo_cover(id));
+    }
+    s.last_snapshot = Arc::new(snap);
     s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
     let theme = s.last_snapshot.settings.theme.clone();
     apply_theme(s, &theme);
@@ -40,58 +53,19 @@ fn scene_demo(s: &mut AppState) {
     load_demo(s);
 }
 
-/// Synthetic 96×96 RGBA cover for demo snapshots: a two-colour diagonal gradient with a
-/// contrasting diagonal band, distinct per track id (so headless Box/List views can prove
-/// real decoded `Pixels` render).
+/// Showcase gradient cover for demo track `id` (same eight images shared by the fallback
+/// showcase covers), distinct per track id so headless snapshots prove real decoded pixels.
 fn demo_cover(id: TrackId) -> Arc<CoverImage> {
-    const SIZE: u32 = 96;
-    const HUES: [([u8; 3], [u8; 3]); 8] = [
-        ([31, 90, 200], [160, 140, 255]),
-        ([0, 140, 160], [120, 240, 170]),
-        ([210, 70, 90], [250, 190, 90]),
-        ([70, 100, 220], [130, 220, 245]),
-        ([150, 80, 200], [240, 150, 200]),
-        ([190, 130, 40], [245, 220, 120]),
-        ([40, 120, 80], [170, 220, 110]),
-        ([95, 100, 135], [220, 210, 240]),
-    ];
-    let (a, b) = HUES[(id as usize).wrapping_sub(1) % HUES.len()];
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let t = (x + y) as f32 / (2.0 * (SIZE - 1) as f32);
-            let stripe = if (x as i32 - y as i32).abs() < 6 {
-                0.7
-            } else {
-                0.0
-            };
-            let mix = (t * (1.0 - stripe) + stripe).clamp(0.0, 1.0);
-            let ch = |i: usize| -> u8 {
-                (a[i] as f32 + (b[i] as f32 - a[i] as f32) * mix).round() as u8
-            };
-            let idx = ((y * SIZE + x) * 4) as usize;
-            rgba[idx] = ch(0);
-            rgba[idx + 1] = ch(1);
-            rgba[idx + 2] = ch(2);
-            rgba[idx + 3] = 255;
-        }
-    }
-    Arc::new(CoverImage {
-        width: SIZE,
-        height: SIZE,
-        rgba: rgba.into(),
-    })
+    let index = (id as usize).wrapping_sub(1) % crate::covers::SHOWCASE_COUNT;
+    Arc::new(crate::covers::showcase_cover(index, 96))
 }
 
-/// `demo` with Box views for both panels and synthetic covers for every demo library track.
+/// `demo` with Box views for both panels (covers come from `load_demo`).
 fn scene_demo_box(s: &mut AppState) {
     scene_demo(s);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.library_view = ItemView::Box;
     snap.settings.playlist_view = ItemView::Box;
-    for t in &snap.library.tracks {
-        snap.covers.insert(t.id, demo_cover(t.id));
-    }
     s.last_snapshot = Arc::new(snap);
     sync_covers(s);
 }
@@ -293,6 +267,27 @@ fn scene_demo_settings(s: &mut AppState, tab: SettingsTab) {
     go_settings(s, tab);
 }
 
+/// Settings → Audio with synthetic output endpoints so the output and preview device pickers
+/// both render in headless snapshots; preview volume stays at its 50% default.
+fn scene_demo_settings_audio(s: &mut AppState) {
+    scene_demo_settings(s, SettingsTab::Audio);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.preview_volume = 0.5;
+    s.last_snapshot = Arc::new(snap);
+    s.devices = DeviceList::Loaded(vec![
+        AudioDevice {
+            id: "demo-speakers".into(),
+            name: "Speakers (Realtek(R) Audio)".into(),
+            is_default: true,
+        },
+        AudioDevice {
+            id: "demo-cable-input".into(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            is_default: false,
+        },
+    ]);
+}
+
 fn scene_demo_help(s: &mut AppState) {
     scene_demo(s);
     s.screen = Screen::Help;
@@ -378,9 +373,7 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-settings", |s| {
         scene_demo_settings(s, SettingsTab::Obs)
     }),
-    ("demo-settings-audio", |s| {
-        scene_demo_settings(s, SettingsTab::Audio)
-    }),
+    ("demo-settings-audio", scene_demo_settings_audio),
     ("demo-settings-playback", |s| {
         scene_demo_settings(s, SettingsTab::Playback)
     }),

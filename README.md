@@ -5,7 +5,7 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 5. The behaviour contract is [`SPEC.md`](SPEC.md);
+**Status:** MVP, review round 5 (schema v5; Library preview and showcase fallback covers included). The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md).
 
 ## Build & run
@@ -52,7 +52,12 @@ debug builds keep the console for logs. The first build compiles Rune from git a
    is available…" error. Organize tracks into
    groups, select one or more tracks, and add them to a scene's playlist with the selection
    footer's **Add to {Scene}** (the selected scene's playlist) or **Add to…** (a menu of
-   every scene's playlist), or by dragging them onto the Scene Playlist panel.
+   every scene's playlist), or by dragging them onto the Scene Playlist panel. A plain click
+   (or Enter/Space) on a Library track selects and previews it through the app's separate
+   preview output path (default: Windows system output; never the OBS cable) at the preview
+   volume (default 50%); Ctrl/Cmd/Shift selection changes the selection only. Previews are
+   independent of OBS/main playback. Missing local files are skipped with a warning instead
+   of playing; preview errors also show a warning.
 4. **Scenes:** every OBS scene gets its own playlist automatically (an empty playlist plays
    silence). The playlist is always named after its scene and cannot be renamed (there is no
    rename path or command). In the
@@ -126,7 +131,7 @@ The tray icon has Show/Hide, Play/Pause and Exit.
 - **Item scale:** Settings → Appearance has one **Item scale** control (Small / Mid / Large,
   default Mid) that applies to both the Library and the Scene Playlist together (factor
   0.85 / 1.0 / 1.25). It applies immediately and persists in `settings.json`
-  (`item_scale`, schema v4). It scales item rows/cards, covers, titles, format tags,
+  (`item_scale`; current schema v5). It scales item rows/cards, covers, titles, format tags,
   metadata/durations, badges, padding and gaps in the List and Box views; transport and
   panel chrome stay the same. Demo scenes: `demo-scaled` and `demo-box-scaled` (Large),
   `demo-scaled-small` (Small).
@@ -134,12 +139,36 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   ![Item scale set to Large in the Library and Scene Playlist](docs/screenshots/item-scaling.png)
 
 - **Covers:** cover art loads lazily — embedded art or a folder/stem image for local files, the
-  YouTube thumbnail for videos — and is cached under `config/covers/` (files are
-  `{hash16}-{size}.rgba`, read from cache across restarts). Visible rows/cards report their
-  viewport visibility per panel (and clear it on unmount), the UI keeps a bounded LRU of the
-  selected playlist's visible covers then the Library's, and the core re-emits cached covers
-  on request after UI eviction. A placeholder shows while a cover is missing; removing the
-  last library track that uses a cached cover deletes its cache files.
+  YouTube thumbnail for videos — and real covers are cached under `config/covers/` (files are
+  `{hash16}-{size}.rgba`, read from cache across restarts). When a track has no real art, the
+  engine supplies one of 8 deterministic showcase gradient covers chosen from the track's
+  source identity + title (stable across restarts and cache eviction, never written to the
+  disk cache); real art is still checked and preferred on reload. Visible rows/cards report
+  their viewport visibility per panel (and clear it on unmount), the UI keeps a bounded LRU of
+  the selected playlist's visible covers then the Library's, and the core re-emits cached or
+  loaded covers on request after UI eviction. A temporary placeholder shows while loading;
+  removing the last library track that uses a cached cover deletes its cache files. Demo
+  fixtures use the same 8 showcase covers in List and Box views.
+- **Library preview:** a plain click (or Enter/Space) on a Library row/card selects it and
+  starts a Library preview through a separate preview output path — the Windows system
+  default unless another endpoint is chosen in Settings → Audio — never the OBS cable, and
+  without pausing or stopping OBS/main playback. Preview volume defaults to 50% and is
+  adjusted live with the slider in the **Library preview** card of Settings → Audio
+  (persisted in `settings.json` with the preview device; current schema v5). Ctrl/Cmd/Shift
+  clicks build a multi-selection without starting or stopping a preview. Click the
+  previewing selected track again, click blank Library space, press Esc, or remove the track
+  to stop. Missing/unreadable local files show a warning toast and never start playback;
+  preview decoder/device failures also show a warning. The preview mixer/decoder is spawned
+  lazily on first preview and shut down when preview stops, ends or fails, so idle footprint
+  is unchanged.
+- **Unavailable files & playback failures:** playlists skip missing local files at pick time
+  and log `Skipped N unavailable file(s) in playlist "<name>"`; when nothing is playable
+  because local files are missing, a warning toast reads
+  `Playlist "<name>" has nothing playable: N local file(s) not found on disk`. Decoder/source
+  failures publish a `Playback failed: "<title>": <message>` warning toast, skip immediately to
+  the next track within a bounded retry limit, and publish an error toast
+  (`All tracks failed in playlist "<name>" (N consecutive failures)`) when every playable item
+  has failed.
 - **Crossfades:** Settings → Playback has a **Cut / Crossfade** choice for OBS scene
   switches plus one shared duration (default 500 ms, 0–2000 ms). Two switches share that
   duration: **Play / Pause** (default on — pause fades out, resume fades back in; the paused
@@ -226,7 +255,9 @@ Memory is also kept down by loading less work at startup: the audio output-devic
 enumerated lazily (only when Settings → Audio is opened or **Refresh devices** is pressed),
 the UI waits on the core's `wait_for_first_snapshot` signal instead of polling, and hiding the window
 to the tray or starting minimized trims resident pages with `EmptyWorkingSet` while playback
-and the engine keep running.
+and the engine keep running. Library preview also spawns its preview mixer/decoder lazily on
+the first preview and tears them down when preview stops/ends/errors, so the idle figures
+above are unchanged.
 
 ### Tests
 
@@ -236,7 +267,7 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: **453 library tests passed** (5 ignored live YouTube) + doc tests
+Current verified counts: **473 library tests passed** (5 ignored live YouTube) + doc tests
 (0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
@@ -245,7 +276,7 @@ persistence. It expects VB-Audio Virtual Cable to be installed.
 Continuous integration (`.github/workflows/ci.yml`) runs formatting, clippy, library tests,
 doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Locally,
 `scripts\ui-smoke.ps1` runs a headless UI smoke pass over the key demo scenes at 1280×800 and
-960×600 and checks the snapshot PNGs and accessibility-tree keys.
+960×600 and checks the snapshot PNGs and accessibility-tree keys (currently 22/22 checks).
 
 ## Hard requirements
 
@@ -270,10 +301,20 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
   transport bar.
 - **Stream-only playback.** Local files are decoded from disk as they play; YouTube items are
   decoded from the network. No track is ever loaded into RAM whole and there is no preload cache.
-  Memory stays flat regardless of track length.
-- **Audio goes to exactly one OBS source.** Nothing else on the machine hears it (Discord
-  screen-share audio, recordings, etc.). The only way to hear it locally is OBS's own audio
-  monitoring for that source.
+  Memory stays flat regardless of track length. Library preview uses the same stream-only
+  decoder/source path.
+- **Audio routes to OBS by one cable.** Scene/playlist playback goes to exactly one OBS source
+  through the VB-Audio Virtual Cable, never to speakers; the only way to hear playlist
+  playback locally is OBS's own audio monitoring for that source. Library preview is separate:
+  it plays directly to the preview output device (Windows system output by default), never
+  the OBS cable, and never pauses or changes OBS/main playback.
+- **Library preview.** Plain click or Enter/Space on a Library item selects and previews it
+  through the separate preview output path at its own volume (default 50%, live-adjusted in
+  Settings → Audio); the endpoint defaults to Windows system output and is independently
+  selectable (persisted as `preview_device`/`preview_device_name`). Ctrl/Cmd/Shift
+  multi-selection only selects; clicking the previewing track again, Esc, blank Library
+  space, or removing the track stops preview. Missing local files warn and are not played.
+  The preview mixer/decoder is created lazily and torn down when preview stops/ends/errors.
 - **Tiny footprint.** Rust, no webview, no Electron. Low memory and CPU (see Resource usage
   for the measured figures; all three SPEC memory budgets are met).
 - **OBS-style workspace.** Panels are docks: rearranged by dragging, click a pane then press `~`
@@ -283,7 +324,7 @@ doc tests and compiles `mvp_flow` (it does not run the live audio/OBS flow). Loc
   Mocha, Frappe, Latte) plus custom themes imported from JSON, built with
   [Rune](https://github.com/anomalyco/rune).
 - **Menus.** Top-left: File → Settings, Help, Keyboard shortcuts, Exit. Docks → Reset docks,
-  Fullscreen selected pane, Guide.
+  Fullscreen selected pane. Help & Guide opens from File → Help or `F1`.
 - **Keyboard & media keys.** Every non-media shortcut is configurable in File → Keyboard
   shortcuts, including the global Play/Pause (default `Ctrl+Alt+P`, works while hidden to
   tray; can be disabled) and the pane fullscreen (default unshifted backquote, shown as `~`).

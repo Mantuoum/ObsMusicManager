@@ -32,9 +32,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `cargo test core::`, `cargo test storage::`.
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
-  (1 ignored = YouTube through the core) + doc tests. Latest verified count (review round
-  5): **453 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed (1 ignored)** +
-  doc tests 0; verify again and read the latest count in `plan.md` when it changes.
+  (1 ignored = YouTube through the core) + doc tests. Latest verified count (feature update
+  after review round 5): **473 lib passed (5 ignored live)** + **`tests/mvp_flow.rs` 1 passed
+  (1 ignored)** + doc tests 0; verify again and read the latest count in `plan.md` when it
+  changes.
   `mvp_flow` needs VB-Audio Virtual Cable.
   Live YouTube on demand: `cargo test --test mvp_flow -- --ignored --nocapture`,
   `cargo test --lib source:: -- --ignored --nocapture`.
@@ -42,7 +43,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `cargo clippy --all-targets -- -D warnings`, `cargo test --lib`, `cargo test --doc` and
   compiles `mvp_flow` only (`cargo test --test mvp_flow --no-run`) — never runs live audio.
   Local headless UI smoke: `powershell -ExecutionPolicy Bypass -File scripts\ui-smoke.ps1`
-  (fresh temp config per run; demo scenes at 1280×800 and 960×600; checks PNGs and tree keys).
+  (fresh temp config per run; demo scenes at 1280×800 and 960×600; checks PNGs and tree keys;
+  currently 22/22 checks).
 - **Build script & icon:** `build.rs` uses the build-dependency `winres` (MIT, build-time
   only) to embed `assets/app.ico` + ProductName/FileDescription/ProductVersion on Windows,
   and `src/icon.rs` embeds `assets/icon.png` for the window/taskbar (`rune::set_app_icon`)
@@ -131,6 +133,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `omm-devices` (output-device friendly name → `OutputDeviceResolved`), `omm-yt-resolve`
   (YouTube → `YoutubeResolved`), `omm-cover` (cover loads → `CoverLoaded`),
   `omm-ytdlp-install` (installer → `YtdlpInstalled`), plus audio/source event forwarders.
+  Library preview lazily spawns its own independent `audio::spawn()` mixer + `omm-preview-ev`
+  event pump and a preview source/decoder + `omm-preview-src-ev` pump on the first
+  `PreviewTrack`, and tears them down when preview stops/ends/errors.
   The UI thread never blocks on disk/network/device work.
 - **Engine notices & async import** (`src/core/engine.rs`, `core::library`):
   `Command::ImportLocalFiles` never walks directories on the engine thread; it spawns
@@ -148,7 +153,15 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   skipped, Error for unsupported/missing when nothing was added, Info when nothing
   supported was found; YouTube add Info for duplicate/already-resolving URL and 0-new
   playlists, Success for added tracks/playlists, Error for resolve failures (UI no longer
-  pre-announces "queued"). The UI polls the history, shows each new `seq` once as the
+  pre-announces "queued"). Playback failures publish Warning
+  `Playback failed: "<title>": <message>` and (after all playable items fail) Error
+  `All tracks failed in playlist "<name>" (N consecutive failures)`; missing local files
+  skipped at pick time log `Skipped N unavailable file(s) in playlist "<name>"`, and an
+  all-missing playlist publishes Warning `Playlist "<name>" has nothing playable: N local
+  file(s) not found on disk`; preview missing/unknown/decoder/device failures publish
+  Warning notices (`"<title>" is unavailable: file not found on disk (<path>)`,
+  `Track is no longer in the library`, `Preview failed for "<title>": <message>`,
+  `Preview unavailable: <message>`). The UI polls the history, shows each new `seq` once as the
   matching toast kind, and queues toasts instead of overwriting a visible one. Changing
   `settings.output_device` sends `AudioCommand::SetDevice` and resolves
   its name on `omm-devices`; a later reply is ignored if the selection changed again.
@@ -174,13 +187,39 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   events carry a voice token (`TrackEnded { voice_token }`, `DeviceError { message,
   voice_token }`) so a `DeviceError`/stale `TrackEnded` from an older device or
   voice can never stop a newer voice. Output must never fall back to speakers when a cable
-  exists.
+  exists. Library preview uses a second independent `audio::spawn()` mixer lazily with its
+  own voice tokens, `SetDevice(settings.preview_device)` (`None` = Windows system default,
+  not the cable) and `SetVolume(settings.preview_volume)` (default 0.5); preview `TrackEnded`/
+  `DeviceError`/source failures are matched by preview voice token/generation and only stop
+  or warn the preview, never touching the main audio view or OBS playback.
+- **Library preview** (`core/engine.rs`, `api.rs`): a plain Library click / Enter-Space
+  activation sends `PreviewTrack(id)` (`preview_command_on_select`: same playing preview
+  track → `StopPreview`, else `PreviewTrack`); Ctrl/Cmd/Shift selection only changes
+  selection. Preview is a separate audio path: local files are checked with
+  `path.is_file()` before spawning (`"<title>" is unavailable: file not found on disk
+  (<path>)` warning, no playback), then `source::spawn_stream` feeds the lazy preview mixer
+  from 0; it never uses the OBS cable and never pauses/stops/alters OBS/main playback.
+  `StopPreview` sends `AudioCommand::Shutdown` and clears `Snapshot.preview`
+  (`PreviewView { track_id, title, state: PlayState }`); `SetPreviewVolume(v)` clamps
+  finite 0..=1, updates an active preview live and persists `settings.preview_volume`;
+  changing `settings.preview_device` stops an active preview for the next start. Natural
+  end stops preview/logs `Preview finished: "<title>"`; failures warn and tear preview
+  down; removing the previewed track stops it; UI blank click/Esc clearing Library
+  selection sends `StopPreview`. Preview workers/device exist only while previewing, so
+  idle footprint is unchanged.
 - **Playback rules** (`src/core/player.rs`, pure + tested): shuffle bag never repeats the
   last track first across a cycle boundary when >1 item; ordered wraps at the end; per-playlist
   `on_enter` = `fresh` (default) / `resume` / `restart`; `paused` lives in the playlist and
   survives scene switches (paused playlist stays silent when its scene returns; held voice
   not consumed). `Next`/`Prev`/`TogglePause` (resume, or Play when stopped while paused)
-  clear `paused`; `Stop` and `Seek` preserve it.
+  clear `paused`; `Stop` and `Seek` preserve it. Missing local files are unplayable at pick
+  time (`path.is_file()`), skipped with a log (`Skipped N unavailable file(s) in playlist
+  "<name>"`); a playlist with nothing playable because local files are missing publishes a
+  Warning (`Playlist "<name>" has nothing playable: N local file(s) not found on disk`),
+  otherwise logs `Playlist "<name>" has nothing playable`. Failed tracks publish Warning
+  `Playback failed: "<title>": <message>`, set `playback.last_error`, skip immediately (no
+  fade) within the bounded limit (playable count), and the all-failed case goes silent with
+  Error `All tracks failed in playlist "<name>" (N consecutive failures)`.
 - **One playlist per scene** (`core::playlists::ensure_scene_playlist`): the engine
   auto-creates the single playlist of every OBS scene reported by the obs worker (name =
   trimmed scene, `Shuffle`, `default_on_enter`, empty, not paused). No unbound state; empty
@@ -197,7 +236,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   replacements are immediate. 0 ms or switch off = instant; fades are sequential only.
   OBS disconnect must not cut music; only a real scene change (re)activates.
 - **Stream-only, always.** No whole-track decode, no preload cache. Local files decode
-  sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. Local track
+  sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. Library preview
+  uses the same decoder/source path (no whole-track decode). Local track
   durations are probed by `local_audio_duration_ms` (`lofty` tags, then Symphonia
   `probe_file_duration_ms` for containers like `.mkv`; no whole-file decode) on import and
   backfilled at startup for older tracks, so `Track.duration_ms` is real and seeking works
@@ -213,7 +253,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   YouTube auto-installs the official Windows release to `config/tools/yt-dlp.exe` and sets
   `settings.ytdlp_path`.
 - **Storage** (`src/storage/`): `settings.json`, `library.json`, `playlists.json` in config
-  dir, `{ "version": 4, ... }` (`SCHEMA_VERSION = 4`), atomic tmp → rotate valid main to
+  dir, `{ "version": 5, ... }` (`SCHEMA_VERSION = 5`), atomic tmp → rotate valid main to
   `.bak` → rename; corrupt main moved to `.corrupt` then `.bak` tried; a file with
   `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never
   overwritten or rotated over a good `.bak`); normalize on load. One playlist per scene:
@@ -222,7 +262,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   if the scene is missing. Settings include `library_view`/`playlist_view`
   (`ItemView::List` default), `item_scale` (`ItemScale::Mid` default; Small/Mid/Large
   serialized `small`/`mid`/`large`, factors 0.85/1.0/1.25, one shared preset for both
-  panels), `scene_transition`
+  panels), `preview_device` (`Option<String>`, `None` = Windows system default output),
+  `preview_device_name` (friendly name, empty for default), `preview_volume` (0.5 default,
+  0..=1), `scene_transition`
   (`SceneTransition::Crossfade` default), `scene_transition_ms` (0..=2000, default 500,
   shared by all crossfades), `pause_crossfade` (true), `track_crossfade` (true) and
   `shortcuts: ShortcutSettings` (defaults: play_pause `space`, global_play_pause
@@ -232,9 +274,12 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   canonical-order parser; `ShortcutSettings::normalize` stores valid bindings canonically
   and invalid text trimmed lowercase; `enabled_conflict` canonicalizes both sides so
   aliases like `control+alt+p` / `alt+ctrl+p` compare equal; used by recording and enabling
-  Global Play/Pause).
-  Schema change = bump `SCHEMA_VERSION` + load old files (v1/v2/v3 load with defaults for
-  new fields and playlist name = scene; v4 added `item_scale = mid`).
+  Global Play/Pause). `Settings::normalize` trims `preview_device`/`preview_device_name`,
+  collapses a blank `preview_device` to `None`, resets non-finite `preview_volume` to 0.5
+  and clamps it to 0..=1.
+  Schema change = bump `SCHEMA_VERSION` + load old files (v1/v2/v3/v4 load with defaults for
+  new fields and playlist name = scene; v4 added `item_scale = mid`; v5 added
+  `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`).
   **Custom themes** (`config/themes/{id}.json`): core-owned file I/O
   (`storage::{load_custom_themes, import_custom_theme, delete_custom_theme,
   create_custom_theme_template}`); same template as built-ins (`name` optional + `light` +
@@ -254,6 +299,12 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `{hash16}-{size}.rgba` with a source-only hash prefix shared by all sizes (read from
   cache before extracting/fetching; persists across restarts; corrupt regenerates), bounded
   in-memory caches (64 entries in core, oldest-first; 64-entry viewport-driven LRU in UI).
+  When no real cover exists, the engine supplies a deterministic synthetic showcase cover
+  via `covers::showcase_cover_for_track` (`src/covers/fallback.rs`: `SHOWCASE_COUNT = 8`
+  palette gradients; index = FNV-1a over normalized local path or trimmed YouTube URL plus
+  title; stable across restarts/eviction; generated on demand and never written to the
+  disk cache; real art is still checked/preferred on reload), so `CoverLoaded` normally
+  carries `Some(cover)` (missing only if the loader thread itself fails to spawn).
   Core loads lazily on `Command::RequestCover(track_id)` and publishes `Snapshot.covers`;
   if the core cache already holds the cover it re-emits `CoverLoaded` so an evicted UI copy
   returns. The UI never touches image files; rows/cards report viewport visibility through
@@ -264,8 +315,11 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   playlist's items) first, then visible library ids in display order
   (`wanted_cover_ids`, capped at 64); the UI evicts off-screen LRU entries and re-requests
   on scroll/filter (`sync_covers`/`request_missing_covers`, unit-tested).
-  `RemoveTrack` calls `covers::remove_cached_cover` (deletes all sizes of that source) only
-  when no remaining library track shares the prefix. Crates: `lofty` (MIT OR Apache-2.0),
+  `RemoveTrack` calls `covers::remove_cached_cover` (deletes all real-cover sizes of that
+  source) only when no remaining library track shares the prefix. Demo fixtures
+  (`src/ui/demo.rs`) use the shared generator (`showcase_cover`/`SHOWCASE_COUNT`) for every
+  demo track in both List and Box views; `demo-settings-audio` supplies mock output devices
+  so both Audio pickers render. Crates: `lofty` (MIT OR Apache-2.0),
   `image` (MIT OR Apache-2.0).
 - **App icon & Windows resource** (`src/icon.rs`, `assets/`, `build.rs`): `assets/icon.png`
   (512×512 RGBA master) is embedded with `include_bytes!`; `icon::decode_png` /
@@ -297,8 +351,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - **UI** (`src/ui/`, Rune + rune-kit): driven solely by `Snapshot`; uses rune-kit's
   `shell::Dock` + `DockLayout` for the rearrangeable panels (Library, Scene Playlist, Scenes),
   custom titlebar with a full-width 1 px bottom divider (`Heights::DIVIDER`), File (Settings,
-  Help, Keyboard shortcuts, Exit) and Docks (Reset docks, Fullscreen selected pane, Guide)
-  menus, transport bar, status bar, Settings tabs (OBS, Audio, Playback, YouTube,
+  Help, Keyboard shortcuts, Exit) and Docks (Reset docks, Fullscreen selected pane) menus,
+  transport bar, status bar, Settings tabs (OBS, Audio, Playback, YouTube,
   Appearance, About), Help guide, Keyboard shortcuts screen. Modules: `mod.rs` (state/poll/
   run/layouts/cover LRU), `demo.rs` (demo scenes/fixtures), `shortcuts.rs` (parsing/
   validation/capture/global registration), `chrome.rs` (top bar/menus/dialogs/toasts),
@@ -330,7 +384,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   - Panels: Library and Scene Playlist have **List** (rows + small cover) and **Box**
     (cover-card grid) via `settings.library_view` / `playlist_view` (Settings →
     Appearance); lazy covers through `Command::RequestCover` + `Snapshot.covers`
-    (placeholder when missing; UI viewport LRU via `on_visible`/`on_unmount` into
+    (temporary placeholder while loading; deterministic showcase fallback when no real art
+    exists; UI viewport LRU via `on_visible`/`on_unmount` into
     `CoverVisibility { library, playlist }`). Box cards
     center covers, reserve a fixed two-line title area (`ItemMetrics::title_height`, max 2
     lines), equal heights, consistently aligned remove X. Both panels share
@@ -352,10 +407,19 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     Shuffle/Ordered and Play/Pause live in the transport bar; no create/delete/assign/unbind
     controls anywhere. Scenes panel shows each scene's track count only (`♪ Empty` /
     `♪ N tracks`), no duplicate OBS connection indicator (status bar only; realistic
-    offline empty-state remains). Blank click in Library or Esc clears Library selection.
+    offline empty-state remains). Library selection: a plain click/Enter/Space selects only
+    that track and toggles its Library preview (`library::preview_command_on_select`: same
+    playing preview track → `StopPreview`, else `PreviewTrack`); Ctrl/Cmd/Shift selection
+    only adjusts the selection; blank click or Esc clears Library selection and sends
+    `StopPreview` when preview is active (`ui/mod.rs`). Settings → Audio has a **Library
+    preview** card: `settings-preview-device` select (System default + devices; persisted
+    `preview_device`/`preview_device_name`) and `settings-preview-volume-slider` (0–100%,
+    default 50%, live `SetPreviewVolume` persisted; changing the preview device stops an
+    active preview). `Snapshot.preview` exposes `PreviewView { track_id, title, state }`.
   - **Keyboard activation** (`widgets::key_activate`/`is_activate_key`): Enter/Space
     activates Settings tabs, theme cards, Playback on-enter radio rows, Library/Playlist
-    rows and cards, scene cards, group toggles, error chip, toast close and caption
+    rows and cards (Library plain activation selects and previews/toggles preview like a
+    click), scene cards, group toggles, error chip, toast close and caption
     buttons; Settings tabs and Playback radio rows also move with arrow keys (focus moves
     with `tx.focus`); Alt+↑ / Alt+↓ reorders a focused Scene Playlist item (List and Box).
     Built-in palette `muted`/`faint` pass WCAG AA contrast on
@@ -391,7 +455,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     queue rather than overwrite. Demo scenes include `demo-toast-error` /
     `demo-toast-warning`; `demo-scaled` (Large), `demo-box-scaled` (Large),
     `demo-scaled-small` (Small), `demo-custom-theme`, `demo-offline` (realistic offline
-    shape), `demo-box-latte`.
+    shape), `demo-box-latte`, `demo-settings-audio` (mock `AudioDevice` list so the output
+    and preview pickers both render; preview volume 50%).
   - Themes: five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`;
     hex single-source in `api::BUILTIN_PALETTES`, `muted`/`faint` WCAG AA on
     bg/panel/panel_deep/card/card_hover for all five incl. Latte) plus custom
@@ -417,7 +482,8 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `--scene demo*` scenes freeze on `Snapshot::demo()`; a normal run follows the live core.
   `ui/` also reads/writes `config/dock_layout.json` (the one exception to UI-never-touches-files).
   The Settings → Audio device list is fetched lazily on opening that tab / Refresh devices
-  (`spawn_devices`), not from the first poll.
+  (`spawn_devices`), not from the first poll; the same list feeds both the OBS output
+  device picker and the Library preview device picker.
 
 ## Conventions
 
@@ -434,8 +500,11 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   pause/track crossfade switches default on sharing that duration; mode and Play/Pause
   (no separate paused toggle) live in the transport bar only; List default with Box cover
   view and lazy covers (viewport LRU), fixed-height two-line Box cards and shared
-  playing/selected highlight; one universal item-scale preset (Small 0.85 / Mid 1.0 /
-  Large 1.25, default Mid, schema v4) via ItemMetrics;
+  playing/selected highlight; showcase fallback covers when no real art exists (8
+  deterministic styles from source identity + title, generated on demand, never written to
+  `config/covers/`; real art preferred/cached; demo fixtures share the generator); one
+  universal item-scale preset (Small 0.85 / Mid 1.0 /
+  Large 1.25, default Mid, current schema v5) via ItemMetrics;
   multi-select + library groups; import files/folders/drag-drop as path-only references
   scanned on `omm-import` with local durations probed by `local_audio_duration_ms` (`lofty`
   tags + Symphonia container probe fallback, e.g. `.mkv`; backfilled on startup);
@@ -444,7 +513,15 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   resolve calls timeout-bounded); generic pluralized engine notices/toasts (duplicate-only
   imports report Info; bounded `Snapshot.recent_notices` history latest 8; UI queues
   toasts; audio `voice_token` on `TrackEnded`/`DeviceError` so stale device errors cannot
-  stop a newer voice); configurable
+  stop a newer voice; missing local files skipped/logged, all-missing playlist Warning,
+  `Playback failed: ...` Warning and `All tracks failed...` Error); Library preview (plain
+  click/Enter/Space toggles an independent preview; Ctrl/Cmd/Shift selection does not;
+  Settings → Audio preview device defaults to Windows system default and preview volume
+  default 50%, live and persisted; commands `PreviewTrack`/`StopPreview`/`SetPreviewVolume`;
+  `Snapshot.preview`/`PreviewView`; lazy preview mixer/source shut down after end/stop/error;
+  never OBS cable and never pauses/changes OBS playback; missing file warns); Docks menu
+  has Reset docks + Fullscreen selected pane only (Guide item removed; Help & Guide via
+  File → Help / F1); configurable
   shortcuts (unshifted backquote `~`
   pane fullscreen; F2 Keyboard shortcuts screen; fixed media keys; canonical binding
   parsing via `api::canonical_shortcut_binding` and shared `enabled_conflict` validation
@@ -457,14 +534,16 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   New group/Delete and playlist keyboard reorder Alt+↑/Alt+↓; lazy audio-device
   enumeration, `CoreHandle::wait_for_first_snapshot` and `EmptyWorkingSet` on hide/start-minimized;
   yt-dlp auto-installs to
-  `config/tools/yt-dlp.exe` and is never bundled; schema v4 with future-version
+  `config/tools/yt-dlp.exe` and is never bundled; schema v5 with future-version
   quarantine; release exe GUI subsystem (no console).
 - One decision, one place: `playback` rules in `core/player.rs`, playlist auto-creation
   and normalization in `core/playlists.rs`, local duration probing in
   `core::library::local_audio_duration_ms` (+ `source::probe_file_duration_ms`), storage
   rules in `storage/`, types and the built-in palette table in `api.rs`, shortcut parsing/
   canonicalization in `api::canonical_shortcut_binding`, shortcut conflict validation in
-  `api::ShortcutSettings::enabled_conflict`, audio semantics in `audio/mod.rs`, UI spacing/
+  `api::ShortcutSettings::enabled_conflict`, audio semantics in `audio/mod.rs`, showcase
+  cover hashing/rendering in `covers/fallback.rs`, preview playback rules in
+  `core/engine.rs` (+ `ui/library.rs::preview_command_on_select`), UI spacing/
   radii/control heights/scaled item metrics in `ui/theme.rs`, shared track surfaces in
   `ui/track_widgets.rs`, keyboard activation in `ui/widgets.rs`.
   All new UI spacing/padding/radii/control heights MUST use the `theme::Space` /

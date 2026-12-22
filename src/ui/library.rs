@@ -20,7 +20,7 @@ use super::{
     note_cover_visible, panel_header, playlist_for_scene, toast_error, toast_info, toast_warn,
     toggle_select, AppState, Confirm, CoverPanel, LibraryFilter, PanelId,
 };
-use crate::api::{Command, Group, GroupId, ItemView, PlayState, Track, TrackId};
+use crate::api::{Command, Group, GroupId, ItemView, PlayState, PreviewView, Track, TrackId};
 use crate::core::library::SUPPORTED_EXTENSIONS;
 use rune_kit::ScrollBar as _;
 
@@ -50,6 +50,16 @@ pub(super) fn matches_query(t: &Track, query_lower: &str) -> bool {
         }
     }
     false
+}
+
+/// Command for a plain (unmodified) Library selection of `id`: choosing the track that is
+/// already previewing stops its preview; choosing any other track starts previewing it.
+pub(super) fn preview_command_on_select(preview: &PreviewView, id: TrackId) -> Command {
+    if preview.state == PlayState::Playing && preview.track_id == Some(id) {
+        Command::StopPreview
+    } else {
+        Command::PreviewTrack(id)
+    }
 }
 
 impl AppState {
@@ -139,6 +149,8 @@ impl AppState {
     }
 
     /// Click selection: plain = only this row, Ctrl/Cmd = toggle, Shift = range from anchor.
+    /// A plain selection also previews the track (or stops it when it is already previewing);
+    /// Ctrl/Cmd/Shift selections change selection only and never start or stop a preview.
     pub(super) fn select_track(&mut self, id: TrackId, mods: Mods) {
         let toggle = mods.ctrl || mods.cmd;
         let shift = mods.shift;
@@ -164,6 +176,8 @@ impl AppState {
             self.library_selection.clear();
             self.library_selection.insert(id);
             self.library_anchor = Some(id);
+            let cmd = preview_command_on_select(&self.snap().preview, id);
+            self.send(cmd);
         }
     }
 }
@@ -793,6 +807,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         s.library_selection.clear();
         s.library_anchor = None;
         s.selected_pane = PanelId::Library;
+        if s.snap().preview.state != PlayState::Stopped {
+            s.send(Command::StopPreview);
+        }
     })
     .on_focus_within_change(|s: &mut AppState, within, _tx| {
         if within {
@@ -1167,5 +1184,41 @@ mod tests {
             a11y_playing_label("Neon Skyline", true),
             "Neon Skyline (playing)"
         );
+    }
+
+    #[test]
+    fn preview_command_toggles_only_the_currently_playing_track() {
+        let stopped = PreviewView {
+            track_id: None,
+            title: String::new(),
+            state: PlayState::Stopped,
+        };
+        assert!(matches!(
+            preview_command_on_select(&stopped, 4),
+            Command::PreviewTrack(4)
+        ));
+        let playing = PreviewView {
+            track_id: Some(4),
+            title: "Track".into(),
+            state: PlayState::Playing,
+        };
+        assert!(matches!(
+            preview_command_on_select(&playing, 4),
+            Command::StopPreview
+        ));
+        assert!(matches!(
+            preview_command_on_select(&playing, 5),
+            Command::PreviewTrack(5)
+        ));
+        // A preview held paused is not Playing, so a plain select restarts it.
+        let paused = PreviewView {
+            track_id: Some(4),
+            title: "Track".into(),
+            state: PlayState::Paused,
+        };
+        assert!(matches!(
+            preview_command_on_select(&paused, 4),
+            Command::PreviewTrack(4)
+        ));
     }
 }

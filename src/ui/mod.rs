@@ -46,8 +46,8 @@ use rune_kit::shell::{
 use rune_kit::Kit;
 
 use crate::api::{
-    normalized_path, Command, CustomTheme, GroupId, Library, Notice, NoticeLevel, Playlist,
-    PlaylistId, Settings, ShortcutAction, Snapshot, Track, TrackId, TrackSource,
+    normalized_path, Command, CustomTheme, GroupId, Library, Notice, NoticeLevel, PlayState,
+    Playlist, PlaylistId, Settings, ShortcutAction, Snapshot, Track, TrackId, TrackSource,
 };
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
@@ -348,6 +348,8 @@ pub struct AppState {
     pub scrubbing_ms: Option<u64>,
     /// Volume slider position while the user is dragging it.
     pub volume_drag: Option<f32>,
+    /// Preview volume slider position while the user is dragging it in Settings → Audio.
+    pub preview_volume_drag: Option<f32>,
     /// Scene-transition slider value while the user is dragging it in Settings → Playback.
     pub transition_ms_drag: Option<u32>,
     /// The pane selected for fullscreen maximize/restore (accent outline + header highlight).
@@ -432,6 +434,7 @@ impl AppState {
             ytdlp: TextEdit::new(""),
             scrubbing_ms: None,
             volume_drag: None,
+            preview_volume_drag: None,
             transition_ms_drag: None,
             selected_pane: PanelId::Playlist,
             cover_pixels: HashMap::new(),
@@ -1280,6 +1283,11 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 s.volume_drag = None;
             }
         }
+        if let Some(v) = s.preview_volume_drag {
+            if (s.last_snapshot.settings.preview_volume - v).abs() < 0.01 {
+                s.preview_volume_drag = None;
+            }
+        }
     }
 
     // Finish a scene-transition slider drag once the saved setting matches the dragged value
@@ -1754,11 +1762,15 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.shortcut_error = None;
             return true;
         }
+        let had_library = !s.library_selection.is_empty() || s.library_anchor.is_some();
         let had_playlist_item = s.selected_playlist_item.take().is_some();
-        if had_playlist_item || !s.library_selection.is_empty() || s.library_anchor.is_some() {
+        if had_playlist_item || had_library {
             s.library_selection.clear();
             s.library_anchor = None;
             s.selected_playlist_item = None;
+            if had_library && s.snap().preview.state != PlayState::Stopped {
+                s.send(Command::StopPreview);
+            }
             return true;
         }
         return false;

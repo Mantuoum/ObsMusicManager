@@ -3,7 +3,7 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 4, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 5, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse — or
 //! carries a schema version newer than this build supports — is moved to
@@ -13,7 +13,8 @@
 //! load to the one-playlist-per-scene contract: unbound playlists and duplicate
 //! ids/scene bindings are dropped (first wins) and each playlist's name is set to its
 //! trimmed scene. Older schema versions load with defaults for fields added later
-//! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors).
+//! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors;
+//! v5 added Library preview device/name/volume).
 //!
 //! Custom themes are one JSON file per theme under `config/themes/{id}.json`
 //! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
@@ -34,7 +35,7 @@ use crate::api::{
 };
 
 /// Schema version written into every document (newer versions are rejected on load).
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
@@ -634,6 +635,9 @@ mod tests {
                 quit: "ctrl+shift+q".into(),
             },
             item_scale: crate::api::ItemScale::Large,
+            preview_device: Some("preview-dev-1".into()),
+            preview_device_name: "Speakers".into(),
+            preview_volume: 0.25,
         }
     }
 
@@ -731,7 +735,7 @@ mod tests {
 
     #[test]
     fn docs_are_versioned_and_have_no_bom() {
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
         let d = TempDir::new("versioned");
         save_settings(d.path(), &sample_settings()).unwrap();
         save_library(d.path(), &sample_library()).unwrap();
@@ -971,29 +975,34 @@ mod tests {
     #[test]
     fn future_schema_version_without_bak_yields_defaults_and_is_quarantined() {
         let d = TempDir::new("future-defaults");
+        let future = SCHEMA_VERSION + 1;
         let files = [
             (
                 "settings.json",
-                r#"{ "version": 5, "settings": { "obs_host": "future" } }"#,
+                format!(r#"{{ "version": {future}, "settings": {{ "obs_host": "future" }} }}"#),
             ),
             (
                 "library.json",
-                r#"{ "version": 5, "tracks": [{ "id": 1, "kind": "local", "path": "D:/a.mp3", "title": "a" }] }"#,
+                format!(
+                    r#"{{ "version": {future}, "tracks": [{{ "id": 1, "kind": "local", "path": "D:/a.mp3", "title": "a" }}] }}"#
+                ),
             ),
             (
                 "playlists.json",
-                r#"{ "version": 5, "playlists": [{ "id": 1, "name": "A", "scene": "Scene A" }] }"#,
+                format!(
+                    r#"{{ "version": {future}, "playlists": [{{ "id": 1, "name": "A", "scene": "Scene A" }}] }}"#
+                ),
             ),
         ];
-        for (name, body) in files {
+        for (name, body) in &files {
             raw_doc(&d.path().join(name), body);
         }
         assert_eq!(load_settings(d.path()), Settings::default());
         assert_eq!(load_library(d.path()), Library::default());
         assert!(load_playlists(d.path()).is_empty());
-        for (name, body) in files {
+        for (name, body) in &files {
             let corrupt = d.path().join(format!("{name}.corrupt"));
-            assert_eq!(fs::read_to_string(corrupt).unwrap(), body, "{name}");
+            assert_eq!(&fs::read_to_string(corrupt).unwrap(), body, "{name}");
         }
     }
 
@@ -1377,6 +1386,58 @@ mod tests {
         );
         let s = load_settings(d.path());
         assert_eq!(s.item_scale, crate::api::ItemScale::Mid);
+    }
+
+    #[test]
+    fn v4_settings_without_preview_fields_get_v5_defaults() {
+        let d = TempDir::new("v4-defaults");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 4,
+                "settings": { "volume": 0.7, "item_scale": "large" }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.volume, 0.7);
+        assert_eq!(s.item_scale, crate::api::ItemScale::Large);
+        assert_eq!(s.preview_device, None);
+        assert_eq!(s.preview_device_name, "");
+        assert_eq!(s.preview_volume, 0.5);
+    }
+
+    #[test]
+    fn v5_settings_round_trip_preview_fields() {
+        let d = TempDir::new("v5-preview");
+        let mut s = sample_settings();
+        s.item_scale = crate::api::ItemScale::Small;
+        s.preview_device = Some("preview-dev-2".into());
+        s.preview_device_name = "Headphones".into();
+        s.preview_volume = 0.25;
+        save_settings(d.path(), &s).unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["version"], 5);
+        assert_eq!(written["settings"]["preview_device"], "preview-dev-2");
+        assert_eq!(written["settings"]["preview_device_name"], "Headphones");
+        assert_eq!(written["settings"]["preview_volume"], 0.25);
+        assert_eq!(written["settings"]["item_scale"], "small");
+
+        let loaded = load_settings(d.path());
+        assert_eq!(loaded.preview_device.as_deref(), Some("preview-dev-2"));
+        assert_eq!(loaded.preview_device_name, "Headphones");
+        assert_eq!(loaded.preview_volume, 0.25);
+        assert_eq!(loaded, s);
+
+        // A v5 file with a null device (system default) loads as None.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 5, "settings": { "preview_device": null, "preview_volume": 0.75 } }"#,
+        );
+        let loaded = load_settings(d.path());
+        assert_eq!(loaded.preview_device, None);
+        assert_eq!(loaded.preview_volume, 0.75);
     }
 
     #[test]
