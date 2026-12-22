@@ -25,14 +25,37 @@ This is the Phase 0 proof of concept specified in `docs/BACKLOG.md` §5:
 - Uses overlapped Windows named-pipe I/O so reading and writing run concurrently.
 
 `plugin-tone.exe` is a Phase 0 host-side test client (no OBS headers): it opens the
-named-pipe server, performs the app side of the handshake (requires the plugin `HELLO`),
-and streams a 440 Hz stereo tone at 100 packets/s for the requested number of seconds
-(default 15, up to 300). A concurrent reader drains and validates the plugin's
-`HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR` frames; `CREDIT` frames provide flow control so
-long runs do not fill the plugin's outbound pipe buffer. It fails clearly on a missing or
-invalid `HELLO`, plugin `ERROR`, malformed frame, flow-control timeout, or write failure,
-and prints credit/status/PONG counts at the end. Shutdown cancels and drains the pending
-overlapped read, joins the reader, then closes the pipe handle.
+named-pipe server, performs the app side of the handshake (sends app `HELLO` first,
+then requires the plugin `HELLO`), and streams a 440 Hz stereo tone at 100 packets/s
+for the requested number of seconds (default 15, up to 300). A concurrent reader
+drains and validates the plugin's `HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR` frames;
+`CREDIT` frames provide flow control so long runs do not fill the plugin's outbound
+pipe buffer. It sends one `PING` and requires at least one `PONG` with the matching
+nonce: a missing `PONG` or a nonce mismatch fails with a non-zero exit. It also
+fails clearly on a missing or invalid `HELLO`, plugin `ERROR`, malformed frame,
+flow-control timeout, or write failure, and prints credit/status/PONG counts at the
+end. Shutdown cancels and drains the pending overlapped read, joins the reader,
+then closes the pipe handle.
+
+## Handshake order (required for Phase 1)
+
+The app owns the pipe and the plugin connects to it, so the handshake is strictly
+app-first:
+
+1. The **app** creates the named-pipe server `\\.\pipe\obs-music-manager-audio-v1`
+   (one connection) and **must send its app `HELLO` first**.
+2. The **plugin** connects as the named-pipe client, waits for the first app frame
+   and **rejects any first frame that is not `HELLO`** (logs `first app frame was
+   not HELLO`, resets the ring and reconnects).
+3. After receiving and validating the app `HELLO`, the plugin sends its own
+   `HELLO`, the initial `CREDIT(8)` (the ring capacity) and periodic `STATUS`
+   frames (~1 Hz), then `AUDIO`/`CREDIT` frames as playback proceeds.
+4. The app sends `PING`; the plugin replies `PONG` with the same nonce. The host
+   tone client requires at least one matching `PONG` before reporting success.
+
+Do not make the app wait for the plugin `HELLO` before sending its own `HELLO`:
+both sides would wait forever (the plugin does not send anything until it has
+accepted the app `HELLO`).
 
 ## Layout / testable units
 
@@ -46,6 +69,12 @@ overlapped read, joins the reader, then closes the pipe handle.
   frame roundtrip and bad magic/protocol/oversize rejection, `HELLO`/`STATE`/`AUDIO`
   validation (including non-finite sample sanitization), ring overflow/prefill/underrun,
   and playout timestamp cadence + stall resync.
+- `tests/pipe_integration_tests.cpp` — Windows host integration test
+  (`plugin-pipe-tests.exe`, run via CTest, needs no OBS): launches `plugin-tone.exe`
+  on a private `OMM_PIPE_NAME` pipe and acts as the mock plugin client. Verifies the
+  app-first `HELLO` handshake, plugin `HELLO`/`CREDIT`, `STATE`, `PING`/`PONG` and
+  per-packet credit flow (valid run exits 0), and that a missing `PONG`, a wrong
+  `PONG` nonce or a plugin `ERROR` makes `plugin-tone.exe` exit non-zero.
 - `tools/tone_client.cpp` — `plugin-tone.exe`, the Phase 0 flow-controlled test client.
 
 ## Build
@@ -66,8 +95,8 @@ installed `obs.dll`, builds with CMake into a temporary folder (default
 plugin\build.ps1 -ObsDir "C:\Program Files\obs-studio" -BuildDir "C:\temp\omm-plugin-build"
 ```
 
-Host-only build (no OBS install/headers; builds `plugin-tests` + `plugin-tone` and runs
-CTest):
+Host-only build (no OBS install/headers; builds `plugin-tests`, `plugin-pipe-tests` and
+`plugin-tone` and runs CTest):
 
 ```powershell
 plugin\build.ps1 -HostTestsOnly -BuildDir "C:\temp\omm-plugin-host"
@@ -84,6 +113,7 @@ Outputs:
 - `bin\Release\obs-music-manager.dll` — the same plugin DLL
 - `bin\Release\plugin-tone.exe` — Phase 0 test tone client
 - `bin\Release\plugin-tests.exe` — host protocol/ring/playout tests
+- `bin\Release\plugin-pipe-tests.exe` — Windows named-pipe integration test for `plugin-tone`
 
 Manual CMake build after preparing `OBS_INCLUDE_DIR` (OBS 33 `libobs` headers including
 `obs.h`/`obs-module.h`) and `OBS_IMPORT_LIB` (import library generated from `obs.dll`):
@@ -96,9 +126,15 @@ cmake --build $env:TEMP\omm-plugin-build --config Release
 ctest --test-dir $env:TEMP\omm-plugin-build -C Release --output-on-failure
 ```
 
-Pass `-DOMM_BUILD_OBS_PLUGIN=OFF` to build only `plugin-tone` and `plugin-tests` without
-OBS headers/import library. CI runs the host tests and the full plugin compile/link check
-in a separate `plugin` job in `.github/workflows/ci.yml`.
+Pass `-DOMM_BUILD_OBS_PLUGIN=OFF` to build only `plugin-tone`, `plugin-tests` and
+`plugin-pipe-tests` without OBS headers/import library. CI runs the host tests, the
+pipe integration test and the full plugin compile/link check in a separate `plugin`
+job in `.github/workflows/ci.yml`.
+
+The pipe integration test sets `OMM_PIPE_NAME` for its child `plugin-tone.exe` so it
+uses a private per-run pipe name and can run alongside a live OBS instance. Manual
+`plugin-tone.exe` runs keep the default pipe
+`\\.\pipe\obs-music-manager-audio-v1` unless `OMM_PIPE_NAME` is set.
 
 ## Install (Phase 0 manual; later phases make this app-managed)
 
@@ -120,10 +156,11 @@ This PC was tested with a portable OBS 33.0.3 copy and the layout above.
    ```powershell
    plugin-tone.exe 10
    ```
-   It waits for the OBS plugin to connect, requires the plugin handshake `HELLO`, prints
-   version/status, and streams a 440 Hz tone for 10 seconds while draining plugin frames
-   (reports credits/status/PONGs). Long durations (`plugin-tone.exe 60` … `300`) are
-   supported.
+   It waits for the OBS plugin to connect, sends the app `HELLO` first, requires
+   the plugin handshake `HELLO`, prints version/status, and streams a 440 Hz tone
+   for 10 seconds while draining plugin frames (reports credits/status/PONGs). It
+   must receive a matching `PONG` for its `PING` or it exits non-zero. Long
+   durations (`plugin-tone.exe 60` … `300`) are supported.
 4. In OBS, record or use *Monitor and Output*; verify the source meter moves / the
    recording contains the 440 Hz tone.
 

@@ -25,7 +25,9 @@ mod theme;
 mod track_widgets;
 mod widgets;
 
-use shortcuts::{binding_has_command_mod, binding_matches, capture_shortcut, sync_global_shortcut};
+use shortcuts::{
+    binding_allowed_while_editing, binding_matches, capture_shortcut, sync_global_shortcut,
+};
 pub(crate) use shortcuts::{display_binding, shortcut_display};
 
 use std::cell::RefCell;
@@ -33,7 +35,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{
     col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Cursor, Cx, DragPayload, El,
@@ -322,6 +324,63 @@ pub fn scrub_should_clear(scrub: &ScrubOverride, pb: &PlaybackView) -> bool {
     pb.position_ms.abs_diff(scrub.target_ms) < 1500
 }
 
+/// Optimistic settings overlay kept until an engine snapshot confirms the latest UI payload
+/// (or until it goes stale so engine-side corrections cannot be masked indefinitely).
+#[derive(Clone, Debug)]
+pub(super) struct PendingSettings {
+    pub settings: Settings,
+    pub at: Instant,
+}
+
+/// How long an unconfirmed optimistic settings overlay may mask engine snapshots before it is
+/// dropped in favour of the engine's authoritative settings.
+const PENDING_SETTINGS_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Applies `f` on top of `base` (the current optimistic settings), normalizes and mirrors the
+/// engine's rule that actually changing the output endpoint makes it an explicit user choice.
+fn compose_settings(base: &Settings, f: impl FnOnce(&mut Settings)) -> Settings {
+    let mut st = base.clone();
+    f(&mut st);
+    st.normalize();
+    if st.output_device != base.output_device {
+        st.output_device_selected = true;
+    }
+    st
+}
+
+/// Optimistic settings after setting the master volume to `v` (`None` for non-finite input,
+/// matching the engine ignoring it). Clamps to 0..=1 and leaves other pending fields intact.
+fn settings_with_volume(base: &Settings, v: f32) -> Option<Settings> {
+    if !v.is_finite() {
+        return None;
+    }
+    let mut st = base.clone();
+    st.volume = v.clamp(0.0, 1.0);
+    Some(st)
+}
+
+/// Optimistic settings after setting the Library preview volume to `v` (`None` for non-finite
+/// input). Clamps to 0..=1 and leaves other pending fields intact.
+fn settings_with_preview_volume(base: &Settings, v: f32) -> Option<Settings> {
+    if !v.is_finite() {
+        return None;
+    }
+    let mut st = base.clone();
+    st.preview_volume = v.clamp(0.0, 1.0);
+    Some(st)
+}
+
+/// True when a pending optimistic settings overlay should be dropped: the engine snapshot
+/// confirms it, or it has been waiting longer than `timeout`.
+fn pending_settings_should_clear(
+    pending: &PendingSettings,
+    snapshot: &Settings,
+    now: Instant,
+    timeout: Duration,
+) -> bool {
+    pending.settings == *snapshot || now.saturating_duration_since(pending.at) >= timeout
+}
+
 /// Saved settings values the four OBS draft inputs and the yt-dlp draft were last synced
 /// against (`None` before the first sync).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,6 +425,9 @@ pub struct AppState {
     pub handle: CoreHandle,
     pub app: AppHandle<AppState>,
     pub last_snapshot: Arc<Snapshot>,
+    /// Optimistic settings from UI actions sent to the core, shown until a snapshot confirms
+    /// them (bounded by [`PENDING_SETTINGS_TIMEOUT`]). `None` = use `last_snapshot.settings`.
+    pending_settings: Option<PendingSettings>,
     pub screen: Screen,
     pub settings_tab: SettingsTab,
     pub selected_scene: Option<String>,
@@ -464,6 +526,7 @@ impl AppState {
             handle,
             app,
             last_snapshot,
+            pending_settings: None,
             screen: Screen::Main,
             settings_tab: SettingsTab::Obs,
             selected_scene: None,
@@ -531,12 +594,66 @@ impl AppState {
         self.handle.send(cmd);
     }
 
-    /// Clones the current settings, applies `f`, normalizes and sends `UpdateSettings`.
-    pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) {
-        let mut st = self.last_snapshot.settings.clone();
-        f(&mut st);
-        st.normalize();
+    /// Current settings as shown to the UI: the optimistic pending overlay while a settings
+    /// change is in flight, else the engine snapshot's settings.
+    pub fn settings(&self) -> &Settings {
+        match &self.pending_settings {
+            Some(pending) => &pending.settings,
+            None => &self.last_snapshot.settings,
+        }
+    }
+
+    /// Composes `f` on top of the current optimistic settings, normalizes, records the result
+    /// as the pending overlay and sends the complete settings payload to the core.
+    pub fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) {
+        let st = compose_settings(self.settings(), f);
+        self.pending_settings = Some(PendingSettings {
+            settings: st.clone(),
+            at: Instant::now(),
+        });
         self.send(Command::UpdateSettings(Box::new(st)));
+    }
+
+    /// Sends `SetVolume` and mirrors the value in the optimistic settings overlay so a later
+    /// `UpdateSettings` carries it too. Non-finite input is ignored like the engine does.
+    pub fn set_volume(&mut self, v: f32) {
+        let Some(st) = settings_with_volume(self.settings(), v) else {
+            return;
+        };
+        self.pending_settings = Some(PendingSettings {
+            settings: st,
+            at: Instant::now(),
+        });
+        self.send(Command::SetVolume(v.clamp(0.0, 1.0)));
+    }
+
+    /// Sends `SetPreviewVolume` and mirrors the value in the optimistic settings overlay.
+    pub fn set_preview_volume(&mut self, v: f32) {
+        let Some(st) = settings_with_preview_volume(self.settings(), v) else {
+            return;
+        };
+        self.pending_settings = Some(PendingSettings {
+            settings: st,
+            at: Instant::now(),
+        });
+        self.send(Command::SetPreviewVolume(v.clamp(0.0, 1.0)));
+    }
+
+    /// Drops the pending overlay once the engine snapshot confirms it or after the stale
+    /// timeout. Returns true when it was cleared.
+    fn reconcile_pending_settings(&mut self, now: Instant) -> bool {
+        let clear = self.pending_settings.as_ref().is_some_and(|pending| {
+            pending_settings_should_clear(
+                pending,
+                &self.last_snapshot.settings,
+                now,
+                PENDING_SETTINGS_TIMEOUT,
+            )
+        });
+        if clear {
+            self.pending_settings = None;
+        }
+        clear
     }
 
     /// Current library selection ids in stable ascending id order (used for Add-to-playlist
@@ -1235,7 +1352,7 @@ fn install_tray(shared: &Arc<TrayShared>) {
 /// tray and the app keeps running; otherwise the app quits.
 fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
     let hide =
-        s.snap().settings.minimize_to_tray && s.tray.as_ref().is_some_and(|tray| tray.tray_ready());
+        s.settings().minimize_to_tray && s.tray.as_ref().is_some_and(|tray| tray.tray_ready());
     if hide {
         s.save_layout();
         if let Some(tray) = &s.tray {
@@ -1250,12 +1367,10 @@ fn on_close_request(s: &mut AppState, _tx: &mut Tx) -> CloseResponse {
 
 /// The core engine loads `settings.json` on its own thread right after `spawn_core` returns, so
 /// the first snapshot this UI sees can still be the empty default. Wait (bounded) on the core's
-/// first-publish signal before deciding whether to start hidden in the tray.
+/// early loaded-settings signal (published before audio device enumeration / OBS connect) before
+/// deciding whether to start hidden in the tray.
 fn startup_settings(handle: &CoreHandle) -> Settings {
-    handle
-        .wait_for_first_snapshot(Duration::from_millis(400))
-        .settings
-        .clone()
+    handle.startup_settings(Duration::from_millis(400))
 }
 
 /// Trims resident working-set pages that can be paged out (`EmptyWorkingSet`) while the window
@@ -1527,6 +1642,11 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 s.preview_volume_drag = None;
             }
         }
+    }
+
+    // Drop the optimistic settings overlay once the engine confirms it or it goes stale.
+    if s.reconcile_pending_settings(Instant::now()) {
+        changed = true;
     }
 
     // Finish a scene-transition slider drag once the saved setting matches the dragged value
@@ -1910,12 +2030,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     // 3. Configurable app shortcuts. Global Play/Pause is OS-registered only and never matched
     //    here, so it cannot double-fire or fire locally when unregistered.
-    let shortcuts = s.snap().settings.shortcuts.clone();
+    let shortcuts = s.settings().shortcuts.clone();
     let editing = text_editing(s);
 
     if shortcuts.is_enabled(ShortcutAction::Quit)
         && binding_matches(ev, &shortcuts.quit)
-        && !(editing && !binding_has_command_mod(&shortcuts.quit))
+        && !(editing && !binding_allowed_while_editing(&shortcuts.quit))
     {
         s.flush_and_shutdown();
         tx.quit();
@@ -1923,7 +2043,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if shortcuts.is_enabled(ShortcutAction::Settings)
         && binding_matches(ev, &shortcuts.settings)
-        && !(editing && !binding_has_command_mod(&shortcuts.settings))
+        && !(editing && !binding_allowed_while_editing(&shortcuts.settings))
     {
         close_overlays(s);
         s.recording_shortcut = None;
@@ -1935,7 +2055,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if shortcuts.is_enabled(ShortcutAction::Help)
         && binding_matches(ev, &shortcuts.help)
-        && !(editing && !binding_has_command_mod(&shortcuts.help))
+        && !(editing && !binding_allowed_while_editing(&shortcuts.help))
     {
         close_overlays(s);
         s.screen = Screen::Help;
@@ -1943,7 +2063,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if shortcuts.is_enabled(ShortcutAction::Shortcuts)
         && binding_matches(ev, &shortcuts.shortcuts)
-        && !(editing && !binding_has_command_mod(&shortcuts.shortcuts))
+        && !(editing && !binding_allowed_while_editing(&shortcuts.shortcuts))
     {
         close_overlays(s);
         s.recording_shortcut = None;
@@ -3331,5 +3451,85 @@ mod tests {
         // A following unchanged snapshot keeps the synced values.
         drafts.sync(&mut baseline, &saved, DraftFocus::default());
         assert_eq!(drafts.texts(), expected);
+    }
+
+    #[test]
+    fn update_settings_composes_sequential_and_volume_edits() {
+        let base = Settings::default();
+
+        // Two pointer-toggle edits within one poll window compose instead of reverting.
+        let first = compose_settings(&base, |st| st.pause_crossfade = false);
+        let second = compose_settings(&first, |st| st.track_crossfade = false);
+        assert!(!second.pause_crossfade);
+        assert!(!second.track_crossfade);
+
+        // A volume change stays in the optimistic base so a following theme edit keeps it.
+        let with_volume = settings_with_volume(&base, 0.35).expect("finite volume");
+        assert!((with_volume.volume - 0.35).abs() < f32::EPSILON);
+        let themed = compose_settings(&with_volume, |st| st.theme = "mocha".into());
+        assert!((themed.volume - 0.35).abs() < f32::EPSILON);
+        assert_eq!(themed.theme, "mocha");
+
+        // Preview volume is clamped/finite like the engine and preserved by later edits.
+        assert!(settings_with_volume(&base, f32::NAN).is_none());
+        assert!(settings_with_preview_volume(&base, f32::INFINITY).is_none());
+        let preview = settings_with_preview_volume(&base, 2.5).expect("finite preview volume");
+        assert_eq!(preview.preview_volume, 1.0);
+        let after_theme = compose_settings(&preview, |st| st.theme = "latte".into());
+        assert_eq!(after_theme.preview_volume, 1.0);
+    }
+
+    #[test]
+    fn changing_output_device_marks_it_explicitly_selected() {
+        let base = Settings::default();
+        assert!(!base.output_device_selected);
+
+        // Unchanged output device keeps the existing flag (false on fresh defaults).
+        let other = compose_settings(&base, |st| st.theme = "mocha".into());
+        assert!(!other.output_device_selected);
+
+        // Changing to a device or to the Windows default marks the choice explicit.
+        let changed = compose_settings(&base, |st| {
+            st.output_device = Some("cable-id".into());
+            st.output_device_name = "CABLE Input".into();
+        });
+        assert!(changed.output_device_selected);
+        let cleared = compose_settings(&changed, |st| {
+            st.output_device = None;
+            st.output_device_name.clear();
+        });
+        assert!(cleared.output_device_selected);
+    }
+
+    #[test]
+    fn pending_settings_clear_on_matching_snapshot_or_timeout() {
+        let base = Settings::default();
+        let changed = compose_settings(&base, |st| st.track_crossfade = false);
+        let t0 = Instant::now();
+        let pending = PendingSettings {
+            settings: changed.clone(),
+            at: t0,
+        };
+        // Older/mismatched snapshot: keep the overlay while within the timeout.
+        assert!(!pending_settings_should_clear(
+            &pending,
+            &base,
+            t0 + Duration::from_millis(200),
+            PENDING_SETTINGS_TIMEOUT,
+        ));
+        // Matching engine snapshot clears it immediately.
+        assert!(pending_settings_should_clear(
+            &pending,
+            &changed,
+            t0 + Duration::from_millis(1),
+            PENDING_SETTINGS_TIMEOUT,
+        ));
+        // An engine-normalized/divergent snapshot cannot stay masked past the timeout.
+        assert!(pending_settings_should_clear(
+            &pending,
+            &base,
+            t0 + PENDING_SETTINGS_TIMEOUT,
+            PENDING_SETTINGS_TIMEOUT,
+        ));
     }
 }

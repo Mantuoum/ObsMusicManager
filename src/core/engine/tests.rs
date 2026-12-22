@@ -140,16 +140,18 @@ fn preview_kinds(w: &TestWiring) -> Vec<&'static str> {
     w.preview_cmds().iter().map(audio_cmd_kind).collect()
 }
 
-/// Emits `TrackEnded` matching the engine's current preview voice.
+/// Emits `TrackEnded` matching the engine's current preview voice and mixer session.
 fn end_preview_voice(engine: &mut Engine) {
     let voice_token = engine
         .preview_current
         .as_ref()
         .expect("no current preview voice to end")
         .voice_token;
-    engine.handle_internal(InternalEvent::PreviewAudio(AudioEvent::TrackEnded {
-        voice_token,
-    }));
+    let session = engine.preview_audio_session;
+    engine.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::TrackEnded { voice_token },
+    });
 }
 
 /// Simulate OBS reporting its current scene (Connected + Scenes).
@@ -2752,14 +2754,27 @@ fn voice_replace_stop_end_and_device_change_cancel_sources() {
     assert!(!first.load(Ordering::Acquire), "active voice not cancelled");
     let _ = audio_kinds(&w);
 
-    // Next: start_track releases the old voice and starts a fresh source.
+    // Next with the default 500 ms track crossfade: the outgoing source keeps
+    // decoding for the fade and is cancelled only once the fade deadline passes.
     e.handle_command(Command::Next);
     assert!(
-        first.load(Ordering::Acquire),
-        "replaced voice source is cancelled"
+        !first.load(Ordering::Acquire),
+        "fade-out voice source stays alive during the crossfade"
     );
     let second = Arc::clone(&e.current.as_ref().unwrap().cancel);
     assert!(!second.load(Ordering::Acquire), "new voice not cancelled");
+    assert_eq!(e.deferred_cancels.len(), 1);
+    e.process_deferred_cancels(Instant::now());
+    assert!(
+        !first.load(Ordering::Acquire),
+        "not cancelled before the fade deadline"
+    );
+    e.process_deferred_cancels(Instant::now() + Duration::from_secs(2));
+    assert!(
+        first.load(Ordering::Acquire),
+        "fade-out voice source is cancelled after the fade deadline"
+    );
+    assert!(e.deferred_cancels.is_empty());
     let _ = audio_kinds(&w);
 
     // Device change cancels the old voice before restarting the same track.
@@ -2815,6 +2830,275 @@ fn voice_replace_stop_end_and_device_change_cancel_sources() {
         "device-error voice source is cancelled"
     );
     assert!(e.current.is_none());
+}
+
+#[test]
+fn track_crossfade_next_defers_source_cancel_and_tick_drains_expired() {
+    let dir = TestDir::new("cancel-deferred-tick");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let before = Instant::now();
+    let _ = audio_kinds(&w);
+
+    // Next uses the default 500 ms track fade: Transition, old source still alive.
+    e.handle_command(Command::Next);
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert!(!old.load(Ordering::Acquire));
+    assert_eq!(e.deferred_cancels.len(), 1);
+    e.process_deferred_cancels(before);
+    assert!(
+        !old.load(Ordering::Acquire),
+        "the fade deadline is in the future"
+    );
+    e.process_deferred_cancels(before + Duration::from_millis(500));
+    assert!(
+        !old.load(Ordering::Acquire),
+        "cancellation waits past the fade plus guard"
+    );
+    e.process_deferred_cancels(before + Duration::from_millis(600));
+    assert!(old.load(Ordering::Acquire), "cancelled after the deadline");
+    assert!(e.deferred_cancels.is_empty());
+
+    // `on_tick` drains entries whose deadline has passed and keeps future ones.
+    let expired = Arc::new(AtomicBool::new(false));
+    let pending = Arc::new(AtomicBool::new(false));
+    e.deferred_cancels
+        .push((Instant::now(), Arc::clone(&expired)));
+    e.deferred_cancels.push((
+        Instant::now() + Duration::from_secs(60),
+        Arc::clone(&pending),
+    ));
+    e.on_tick();
+    assert!(expired.load(Ordering::Acquire));
+    assert!(!pending.load(Ordering::Acquire));
+    assert_eq!(e.deferred_cancels.len(), 1);
+}
+
+#[test]
+fn immediate_replacements_and_cut_cancel_sources_immediately() {
+    let dir = TestDir::new("cancel-immediate");
+    let variants = [
+        (
+            "no-track-fade",
+            Settings {
+                track_crossfade: false,
+                ..Settings::default()
+            },
+        ),
+        (
+            "zero-ms",
+            Settings {
+                scene_transition_ms: 0,
+                ..Settings::default()
+            },
+        ),
+    ];
+    for (tag, settings) in variants {
+        let lib = fixture(dir.path(), 2);
+        let pls = vec![playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101, 102],
+        )];
+        let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+        obs_scene(&mut e, "S");
+        let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
+        let _ = audio_kinds(&w);
+
+        e.handle_command(Command::Next);
+        assert!(
+            old.load(Ordering::Acquire),
+            "{tag}: immediate replacement cancels the old source"
+        );
+        assert!(e.deferred_cancels.is_empty(), "{tag}: nothing deferred");
+        assert_eq!(audio_kinds(&w), vec!["resume", "play"], "{tag}");
+    }
+
+    // Seek always replaces immediately, even with the track fade enabled.
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = audio_kinds(&w);
+    e.handle_command(Command::Seek { position_ms: 5000 });
+    assert!(old.load(Ordering::Acquire), "seek cancels the old source");
+    assert!(e.deferred_cancels.is_empty());
+    assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+
+    // Scene switch with the Cut transition replaces immediately.
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![
+        playlist(
+            1,
+            "One",
+            Some("Scene 1"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101],
+        ),
+        playlist(
+            2,
+            "Two",
+            Some("Scene 2"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[102],
+        ),
+    ];
+    let settings = Settings {
+        scene_transition: SceneTransition::Cut,
+        ..Settings::default()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+    obs_scene(&mut e, "Scene 1");
+    let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = audio_kinds(&w);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 2".into(),
+    }));
+    assert!(
+        old.load(Ordering::Acquire),
+        "Cut scene switch cancels the old source"
+    );
+    assert!(e.deferred_cancels.is_empty());
+    assert_eq!(audio_kinds(&w), vec!["resume", "play"]);
+}
+
+#[test]
+fn scene_switch_to_silent_scene_defers_fade_out_source_cancel() {
+    let dir = TestDir::new("cancel-scene-fade");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![
+        playlist(
+            1,
+            "One",
+            Some("Scene 1"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101],
+        ),
+        playlist(
+            2,
+            "Empty",
+            Some("Scene 2"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[],
+        ),
+    ];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "Scene 1");
+    let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = audio_kinds(&w);
+
+    // Crossfade to an empty scene: FadeOut, old source stays alive during the fade.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 2".into(),
+    }));
+    assert_eq!(audio_kinds(&w), vec!["fade_out"]);
+    assert!(
+        !old.load(Ordering::Acquire),
+        "fading-out source stays alive"
+    );
+    e.process_deferred_cancels(Instant::now());
+    assert!(
+        !old.load(Ordering::Acquire),
+        "still alive before the fade deadline"
+    );
+    e.process_deferred_cancels(Instant::now() + Duration::from_secs(1));
+    assert!(
+        old.load(Ordering::Acquire),
+        "cancelled after the fade deadline"
+    );
+    assert!(e.deferred_cancels.is_empty());
+
+    // Cut to the empty scene: immediate Stop and cancel.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 1".into(),
+    }));
+    let before = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = audio_kinds(&w);
+    let mut s = e.settings.clone();
+    s.scene_transition = SceneTransition::Cut;
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    let _ = audio_kinds(&w);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 2".into(),
+    }));
+    assert_eq!(audio_kinds(&w), vec!["stop"]);
+    assert!(
+        before.load(Ordering::Acquire),
+        "Cut cancels the source immediately"
+    );
+    assert!(e.deferred_cancels.is_empty());
+}
+
+#[test]
+fn shutdown_and_drop_cancel_deferred_sources() {
+    let dir = TestDir::new("cancel-deferred-shutdown");
+    let pls = || {
+        vec![playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101, 102],
+        )]
+    };
+
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls(), Settings::default());
+    obs_scene(&mut e, "S");
+    let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    e.handle_command(Command::Next);
+    assert!(!old.load(Ordering::Acquire));
+    assert_eq!(e.deferred_cancels.len(), 1);
+    e.shutdown();
+    assert!(
+        old.load(Ordering::Acquire),
+        "shutdown cancels deferred sources immediately"
+    );
+    assert!(e.deferred_cancels.is_empty());
+    assert!(w
+        .audio_cmds()
+        .iter()
+        .any(|c| matches!(c, AudioCommand::Shutdown)));
+
+    // Dropping the engine also cancels any deferred source.
+    let lib = fixture(dir.path(), 2);
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls(), Settings::default());
+    obs_scene(&mut e, "S");
+    let dropped = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    e.handle_command(Command::Next);
+    assert!(!dropped.load(Ordering::Acquire));
+    assert_eq!(e.deferred_cancels.len(), 1);
+    drop(e);
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "dropping the engine cancels deferred sources"
+    );
 }
 
 #[test]
@@ -5667,20 +5951,33 @@ fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
     let token = e.preview_current.as_ref().unwrap().voice_token;
 
     // Initial default-device chatter and stale tokens are ignored.
-    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceStarted {
-        name: "Speakers".into(),
-    }));
-    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceError {
-        message: "old".into(),
-        voice_token: None,
-    }));
-    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceError {
-        message: "old".into(),
-        voice_token: Some(token + 50),
-    }));
-    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::TrackEnded {
-        voice_token: token + 50,
-    }));
+    let session = e.preview_audio_session;
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::DeviceStarted {
+            name: "Speakers".into(),
+        },
+    });
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::DeviceError {
+            message: "old".into(),
+            voice_token: None,
+        },
+    });
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::DeviceError {
+            message: "old".into(),
+            voice_token: Some(token + 50),
+        },
+    });
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::TrackEnded {
+            voice_token: token + 50,
+        },
+    });
     assert_eq!(e.preview.state, PlayState::Playing);
     assert_eq!(e.preview.track_id, Some(101));
     assert!(w.preview_cmds().is_empty());
@@ -5695,9 +5992,10 @@ fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
     let _ = w.preview_cmds();
     let new_token = e.preview_current.as_ref().unwrap().voice_token;
     assert_eq!(new_token, token + 1);
-    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::TrackEnded {
-        voice_token: token,
-    }));
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::TrackEnded { voice_token: token },
+    });
     assert_eq!(e.preview.track_id, Some(102));
     assert_eq!(e.preview.state, PlayState::Playing);
 
@@ -5713,10 +6011,14 @@ fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
     e.handle_command(Command::PreviewTrack(101));
     let _ = w.preview_cmds();
     let token = e.preview_current.as_ref().unwrap().voice_token;
-    e.handle_internal(InternalEvent::PreviewAudio(AudioEvent::DeviceError {
-        message: "device lost".into(),
-        voice_token: Some(token),
-    }));
+    let session = e.preview_audio_session;
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session,
+        event: AudioEvent::DeviceError {
+            message: "device lost".into(),
+            voice_token: Some(token),
+        },
+    });
     assert_eq!(preview_kinds(&w), vec!["shutdown"]);
     assert_eq!(e.preview, PreviewView::default());
     assert!(e.preview_current.is_none());
@@ -5724,6 +6026,80 @@ fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
     assert_eq!(notice.level, NoticeLevel::Warning);
     assert_eq!(notice.message, "Preview unavailable: device lost");
     assert_eq!(e.audio, AudioView::default());
+}
+
+#[test]
+fn preview_audio_events_from_stale_mixer_session_are_ignored() {
+    let dir = TestDir::new("preview-session");
+    let lib = fixture(dir.path(), 2);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let first_session = e.preview_audio_session;
+    let first_token = e.preview_current.as_ref().unwrap().voice_token;
+
+    // Replacing the preview reuses the live preview mixer: same session, new token.
+    e.handle_command(Command::PreviewTrack(102));
+    let _ = w.preview_cmds();
+    assert_eq!(
+        e.preview_audio_session, first_session,
+        "reused preview mixer keeps its session"
+    );
+
+    // Stop tears the mixer down; a fresh preview mixer gets a new session and
+    // restarts its voice-token counter at 1 again.
+    e.handle_command(Command::StopPreview);
+    let _ = w.preview_cmds();
+    e.handle_command(Command::PreviewTrack(101));
+    let _ = w.preview_cmds();
+    let second_session = e.preview_audio_session;
+    let second_token = e.preview_current.as_ref().unwrap().voice_token;
+    assert!(
+        second_session > first_session,
+        "fresh preview mixer gets a new session"
+    );
+    assert_eq!(
+        second_token, first_token,
+        "fresh preview mixer restarts voice tokens"
+    );
+
+    // A stale session's event that matches the current voice token is ignored.
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session: first_session,
+        event: AudioEvent::TrackEnded {
+            voice_token: second_token,
+        },
+    });
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session: first_session,
+        event: AudioEvent::DeviceError {
+            message: "old device".into(),
+            voice_token: Some(second_token),
+        },
+    });
+    assert_eq!(e.preview.state, PlayState::Playing);
+    assert_eq!(e.preview.track_id, Some(101));
+    assert!(e.notice.is_none());
+    assert!(
+        w.preview_cmds().is_empty(),
+        "stale session events do not stop the new preview"
+    );
+
+    // The current session's matching event is handled.
+    e.handle_internal(InternalEvent::PreviewAudio {
+        session: second_session,
+        event: AudioEvent::TrackEnded {
+            voice_token: second_token,
+        },
+    });
+    assert_eq!(preview_kinds(&w), vec!["shutdown"]);
+    assert_eq!(e.preview, PreviewView::default());
+    assert!(e.preview_current.is_none());
 }
 
 #[test]

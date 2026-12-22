@@ -191,8 +191,11 @@ pub(super) fn binding_matches(ev: &KeyEvent, binding: &str) -> bool {
     }
 }
 
-pub(super) fn binding_has_command_mod(raw: &str) -> bool {
-    parse_binding(raw).is_some_and(|b| b.has_command_modifier())
+/// App shortcuts whose binding still fires while a text field is focused: chords carrying
+/// Ctrl/Alt/Super, plus standalone non-text keys (F1–F24, Print Screen) that cannot type.
+/// Plain typing keys (Space, letters, backquote, ...) stay blocked while editing.
+pub(super) fn binding_allowed_while_editing(raw: &str) -> bool {
+    parse_binding(raw).is_some_and(|b| b.has_command_modifier() || b.is_standalone_global_key())
 }
 
 fn display_key(key: &str) -> String {
@@ -253,7 +256,7 @@ pub(crate) fn display_binding(raw: &str) -> String {
 
 /// Display text for `action` from the current settings (`""` when unbound).
 pub(crate) fn shortcut_display(s: &AppState, action: ShortcutAction) -> String {
-    display_binding(s.snap().settings.shortcuts.binding(action))
+    display_binding(s.settings().shortcuts.binding(action))
 }
 
 fn is_global_shortcut_error(msg: &str) -> bool {
@@ -267,7 +270,7 @@ pub(super) fn sync_global_shortcut(s: &mut AppState, tx: &mut Tx) -> bool {
     if s.is_headless {
         return false;
     }
-    let shortcuts = s.snap().settings.shortcuts.clone();
+    let shortcuts = s.settings().shortcuts.clone();
     let raw = shortcuts.global_play_pause.trim().to_ascii_lowercase();
     let desired = if shortcuts.global_play_pause_enabled && !raw.is_empty() {
         Some(canonical_binding(&raw).unwrap_or(raw))
@@ -403,7 +406,7 @@ pub(super) fn capture_shortcut(
         return true;
     }
     // Conflicts with any other enabled action (a disabled global shortcut does not conflict).
-    let shortcuts: ShortcutSettings = s.snap().settings.shortcuts.clone();
+    let shortcuts: ShortcutSettings = s.settings().shortcuts.clone();
     if let Some(other) = shortcuts.enabled_conflict(action, &canon) {
         let shown = display_binding(&canon);
         s.shortcut_error = Some(format!(
@@ -413,10 +416,9 @@ pub(super) fn capture_shortcut(
         return true;
     }
     let shown = display_binding(&canon);
-    let mut st = s.snap().settings.clone();
-    *st.shortcuts.binding_mut(action) = canon;
-    st.normalize();
-    s.send(Command::UpdateSettings(Box::new(st)));
+    s.update_settings(move |st| {
+        *st.shortcuts.binding_mut(action) = canon;
+    });
     s.recording_shortcut = None;
     s.shortcut_error = None;
     s.last_shortcut_error_toast = None;
@@ -477,6 +479,25 @@ mod tests {
             .unwrap()
             .is_standalone_global_key());
         assert!(parse_binding("ctrl+space").unwrap().has_command_modifier());
+    }
+
+    #[test]
+    fn binding_allowed_while_editing_permits_commands_and_function_keys_only() {
+        assert!(binding_allowed_while_editing("f1"));
+        assert!(binding_allowed_while_editing("F2"));
+        assert!(binding_allowed_while_editing("f24"));
+        assert!(binding_allowed_while_editing("printscreen"));
+        assert!(binding_allowed_while_editing("ctrl+alt+p"));
+        assert!(binding_allowed_while_editing("alt+backquote"));
+        assert!(binding_allowed_while_editing("super+space"));
+        // Plain typing keys stay blocked while a text field is focused.
+        assert!(!binding_allowed_while_editing("space"));
+        assert!(!binding_allowed_while_editing("backquote"));
+        assert!(!binding_allowed_while_editing("a"));
+        assert!(!binding_allowed_while_editing("shift+a"));
+        assert!(!binding_allowed_while_editing("delete"));
+        assert!(!binding_allowed_while_editing(""));
+        assert!(!binding_allowed_while_editing("not a binding"));
     }
 
     #[test]

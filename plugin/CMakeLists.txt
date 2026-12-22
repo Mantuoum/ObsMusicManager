@@ -28,6 +28,16 @@ set_target_properties(plugin-tests PROPERTIES
 enable_testing()
 add_test(NAME plugin_tests COMMAND plugin-tests)
 
+# Windows named-pipe integration test: launches plugin-tone.exe against a mock
+# plugin client on a private pipe name (no OBS required).
+add_executable(plugin-pipe-tests tests/pipe_integration_tests.cpp)
+target_include_directories(plugin-pipe-tests PRIVATE src)
+target_link_libraries(plugin-pipe-tests PRIVATE winmm)
+set_target_properties(plugin-pipe-tests PROPERTIES
+  OUTPUT_NAME "plugin-pipe-tests"
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_test(NAME plugin_pipe_tests COMMAND plugin-pipe-tests $<TARGET_FILE:plugin-tone>)
+
 if(OMM_BUILD_OBS_PLUGIN)
   if(NOT OBS_INCLUDE_DIR OR NOT EXISTS "${OBS_INCLUDE_DIR}/obs-module.h")
     message(FATAL_ERROR "Pass -DOBS_INCLUDE_DIR=<path to obs-studio/libobs> (or -DOMM_BUILD_OBS_PLUGIN=OFF for host tests only)")

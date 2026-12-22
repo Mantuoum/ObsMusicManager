@@ -10,7 +10,7 @@ use super::super::theme::{Pal, Space, Widths};
 use super::super::widgets::{self, *};
 use super::super::{spawn_devices, toggle_select, AppState, DeviceList};
 use super::common::{card, heading_style, note_card, section_title};
-use crate::api::{Command, Settings};
+use crate::api::Settings;
 
 /// Compact description of the saved preview output device for status/fallback rows.
 fn preview_device_summary(st: &Settings) -> String {
@@ -22,7 +22,7 @@ fn preview_device_summary(st: &Settings) -> String {
 }
 
 pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
-    let st = &s.snap().settings;
+    let st = s.settings();
     let audio = &s.snap().audio;
 
     // Output device picker
@@ -210,7 +210,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
                         .on_change(|s: &mut AppState, v, _done| {
                             let v = v.clamp(0.0, 1.0);
                             s.volume_drag = Some(v);
-                            s.send(Command::SetVolume(v));
+                            s.set_volume(v);
                         })
                         .build(k)
                         .key("settings-volume-slider"),
@@ -359,7 +359,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
                     .on_change(|s: &mut AppState, v, _done| {
                         let v = v.clamp(0.0, 1.0);
                         s.preview_volume_drag = Some(v);
-                        s.send(Command::SetPreviewVolume(v));
+                        s.set_preview_volume(v);
                     })
                     .build(k)
                     .key("settings-preview-volume-slider"),

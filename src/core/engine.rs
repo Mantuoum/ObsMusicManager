@@ -27,9 +27,13 @@ use crate::storage;
 use super::library as lib_logic;
 use super::player::{self, PlaylistRuntime, ResumePoint, Rng};
 use super::playlists as pl_logic;
+use super::StartupSettingsSlot;
 
 /// Progress / debounce tick.
 const TICK_MS: u64 = 250;
+/// Extra time after a fade deadline before its outgoing source is cancelled, so the
+/// mixer finishes fading it out before the decoder stops feeding it.
+const FADE_CANCEL_GUARD: Duration = Duration::from_millis(50);
 /// Persisted state is written at most once per this interval after becoming dirty.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Ring size for the log view.
@@ -53,8 +57,13 @@ pub(crate) enum InternalEvent {
         generation: u64,
         event: SourceEvent,
     },
-    /// An event from the independent Library-preview mixer.
-    PreviewAudio(AudioEvent),
+    /// An event from the independent Library-preview mixer, tagged with the
+    /// preview-mixer session that produced it (events from an older session are
+    /// ignored once a fresh preview mixer is spawned).
+    PreviewAudio {
+        session: u64,
+        event: AudioEvent,
+    },
     /// A source failure from the Library-preview decoder, tagged by its
     /// preview source generation.
     PreviewSource {
@@ -170,6 +179,9 @@ pub(crate) struct Engine {
     current: Option<Current>,
     /// Next voice token for `Play`/`Transition`; mirrors the mixer's counter.
     next_voice_token: u64,
+    /// Sources that must keep decoding while the mixer fades them out (`Transition`
+    /// / `FadeOut`); each is cancelled once its `(deadline, token)` time passes.
+    deferred_cancels: Vec<(Instant, Arc<AtomicBool>)>,
     /// Voice currently loaded in the independent preview mixer (lazy: only after
     /// the first `PreviewTrack`).
     preview_current: Option<PreviewCurrent>,
@@ -177,6 +189,9 @@ pub(crate) struct Engine {
     next_preview_generation: u64,
     /// Next preview voice token; mirrors the preview mixer's `Play` counter.
     next_preview_voice_token: u64,
+    /// Monotonic session id of the current preview mixer (incremented whenever a
+    /// fresh preview mixer is spawned; stale `PreviewAudio` events are ignored).
+    preview_audio_session: u64,
     /// Source failure recorded for the current voice (generation, message).
     pending_source_error: Option<(u64, String)>,
     /// Consecutive track failures since the last natural end / user play / scene change.
@@ -222,6 +237,7 @@ impl Engine {
         dir: PathBuf,
         snap_slot: SnapSlot,
         cmd_rx: Receiver<Command>,
+        startup_settings: StartupSettingsSlot,
     ) -> Engine {
         let _ = std::fs::create_dir_all(&dir);
 
@@ -239,6 +255,15 @@ impl Engine {
         pl_logic::normalize_playlists(&mut playlists);
         let dropped_playlists = loaded_playlists.saturating_sub(playlists.len());
         settings.normalize();
+        // Publish the loaded settings immediately, before spawning workers or
+        // enumerating audio devices (which can block on COM), so UI startup can read
+        // `start_minimized` and friends without waiting for the first full snapshot.
+        {
+            let (lock, cvar) = &*startup_settings;
+            let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = Some(settings.clone());
+            cvar.notify_all();
+        }
 
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<InternalEvent>();
 
@@ -359,9 +384,11 @@ impl Engine {
             live_scene: None,
             current: None,
             next_voice_token: 0,
+            deferred_cancels: Vec::new(),
             preview_current: None,
             next_preview_generation: 1,
             next_preview_voice_token: 0,
+            preview_audio_session: 0,
             pending_source_error: None,
             consecutive_failures: 0,
             manual_stopped: false,
@@ -478,6 +505,7 @@ impl Engine {
     fn shutdown(&mut self) {
         self.flush_saves();
         self.stop_voice();
+        self.cancel_deferred_cancels();
         self.stop_preview_internal();
         let _ = self.audio_cmd.send(AudioCommand::Shutdown);
         let _ = self.obs_cmd.send(ObsCommand::Shutdown);
@@ -532,6 +560,7 @@ impl Engine {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
+        self.process_deferred_cancels(now);
         if self.dirty.any() && now.duration_since(self.last_save) >= SAVE_DEBOUNCE {
             self.flush_saves();
             self.last_save = now;
@@ -627,11 +656,54 @@ impl Engine {
     /// Used when the next thing sent to the mixer replaces or drops the voice
     /// itself: `Play` replaces an active voice immediately and silently (no
     /// `TrackEnded`), and `SetDevice` drops it silently as well.
-    fn release_voice(&mut self) {
-        if let Some(cur) = self.current.take() {
-            cur.cancel.store(true, Ordering::Release);
+    ///
+    /// `fade_ms` is `Some(ms)` (ms > 0) when the outgoing voice keeps sounding
+    /// under a mixer fade (`Transition`): its source must keep decoding for the
+    /// length of the fade, so its cancellation is deferred until the fade ends.
+    /// Otherwise (`None` or `ms == 0`) the source and any pending deferrals are
+    /// cancelled immediately.
+    fn release_voice(&mut self, fade_ms: Option<u32>) {
+        match fade_ms {
+            Some(ms) if ms > 0 => {
+                if let Some(cur) = self.current.take() {
+                    self.defer_cancel(cur.cancel, ms);
+                }
+            }
+            _ => {
+                if let Some(cur) = self.current.take() {
+                    cur.cancel.store(true, Ordering::Release);
+                }
+                self.cancel_deferred_cancels();
+            }
         }
         self.pending_source_error = None;
+    }
+
+    /// Schedule a fading-out source to be cancelled once its fade has finished
+    /// (the fade length plus a small guard so the mixer completes the fade).
+    fn defer_cancel(&mut self, cancel: Arc<AtomicBool>, fade_ms: u32) {
+        let deadline =
+            Instant::now() + Duration::from_millis(u64::from(fade_ms)) + FADE_CANCEL_GUARD;
+        self.deferred_cancels.push((deadline, cancel));
+    }
+
+    /// Cancel every deferred source whose fade deadline has passed.
+    fn process_deferred_cancels(&mut self, now: Instant) {
+        self.deferred_cancels.retain(|(deadline, cancel)| {
+            if *deadline <= now {
+                cancel.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Cancel all deferred sources immediately and clear the queue (stop/shutdown).
+    fn cancel_deferred_cancels(&mut self) {
+        for (_, cancel) in self.deferred_cancels.drain(..) {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
     /// Go silent: ask the mixer to fade the active voice out and forget it here.
@@ -645,16 +717,31 @@ impl Engine {
     }
 
     /// Go silent for a scene switch: with a crossfade (`Some(ms)`, ms > 0) the
-    /// active voice fades out over `ms` instead of the quick stop fade.
+    /// active voice fades out over `ms` instead of the quick stop fade; its
+    /// source keeps decoding until the fade ends.
     fn silence_voice(&mut self, crossfade_ms: Option<u32>) {
+        let fade = match crossfade_ms {
+            Some(ms) if ms > 0 => Some(ms),
+            _ => None,
+        };
         if let Some(cur) = self.current.take() {
-            cur.cancel.store(true, Ordering::Release);
             self.pending_source_error = None;
-            let cmd = match crossfade_ms {
-                Some(ms) if ms > 0 => AudioCommand::FadeOut { duration_ms: ms },
-                _ => AudioCommand::Stop,
-            };
-            let _ = self.audio_cmd.send(cmd);
+            match fade {
+                Some(ms) => {
+                    self.defer_cancel(cur.cancel, ms);
+                    let _ = self
+                        .audio_cmd
+                        .send(AudioCommand::FadeOut { duration_ms: ms });
+                }
+                None => {
+                    cur.cancel.store(true, Ordering::Release);
+                    self.cancel_deferred_cancels();
+                    let _ = self.audio_cmd.send(AudioCommand::Stop);
+                }
+            }
+        } else if fade.is_none() {
+            // Immediate stop (Stop command, shutdown) also cancels a fade in flight.
+            self.cancel_deferred_cancels();
         }
     }
 
@@ -980,7 +1067,17 @@ impl Engine {
         if self.playlist(pid).is_none() {
             return;
         }
-        self.release_voice();
+        // Only an unpaused `Transition` fade keeps the outgoing source alive; every
+        // immediate replacement cancels it right away.
+        let fade_ms = if paused {
+            None
+        } else {
+            match crossfade_ms {
+                Some(ms) if ms > 0 => Some(ms),
+                _ => None,
+            }
+        };
+        self.release_voice(fade_ms);
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
 
@@ -1026,15 +1123,15 @@ impl Engine {
             // Clear the gate (Stop / a finished voice / a device loss / SetDevice may
             // have left it set) before handing the mixer the new voice.
             let _ = self.audio_cmd.send(AudioCommand::SetPaused(false));
-            match crossfade_ms {
-                Some(ms) if ms > 0 => {
+            match fade_ms {
+                Some(ms) => {
                     let _ = self.audio_cmd.send(AudioCommand::Transition {
                         rx,
                         fade_out_ms: ms,
                         fade_in_ms: ms,
                     });
                 }
-                _ => {
+                None => {
                     let _ = self.audio_cmd.send(AudioCommand::Play { rx });
                 }
             }
@@ -2146,6 +2243,9 @@ impl Engine {
         if let Some(tx) = &self.preview_audio {
             return Some(tx.clone());
         }
+        // Each fresh preview mixer gets a new session id; queued events from an
+        // older mixer (which may reuse the same voice-token numbers) are ignored.
+        let session = self.preview_audio_session.wrapping_add(1);
         let tx = if let Some(inject) = &self.preview_audio_inject {
             inject.clone()
         } else {
@@ -2158,8 +2258,11 @@ impl Engine {
             let spawned = std::thread::Builder::new()
                 .name("omm-preview-ev".into())
                 .spawn(move || {
-                    while let Ok(ev) = events.recv() {
-                        if ev_tx.send(InternalEvent::PreviewAudio(ev)).is_err() {
+                    while let Ok(event) = events.recv() {
+                        if ev_tx
+                            .send(InternalEvent::PreviewAudio { session, event })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -2174,6 +2277,7 @@ impl Engine {
             }
             cmd_tx
         };
+        self.preview_audio_session = session;
         self.preview_audio = Some(tx.clone());
         // A fresh preview mixer starts its voice token counter at 0; mirror that.
         self.next_preview_voice_token = 0;
@@ -2375,6 +2479,8 @@ impl Engine {
                 let position_ms = cur.base_offset_ms.saturating_add(self.frames_ms());
                 (cur.playlist_id, cur.track_id, position_ms)
             });
+            // `SetDevice` drops every voice immediately, including any fade in flight.
+            self.cancel_deferred_cancels();
             self.pending_source_error = None;
 
             let _ = self
@@ -2443,7 +2549,11 @@ impl Engine {
             InternalEvent::Source { generation, event } => {
                 self.handle_source_event(generation, event)
             }
-            InternalEvent::PreviewAudio(e) => self.handle_preview_audio_event(e),
+            InternalEvent::PreviewAudio { session, event } => {
+                if session == self.preview_audio_session {
+                    self.handle_preview_audio_event(event);
+                }
+            }
             InternalEvent::PreviewSource { generation, event } => {
                 self.handle_preview_source_event(generation, event)
             }
@@ -2569,6 +2679,7 @@ impl Engine {
                     if let Some(cur) = self.current.take() {
                         cur.cancel.store(true, Ordering::Release);
                     }
+                    self.cancel_deferred_cancels();
                     self.pending_source_error = None;
                     self.clear_playback_track();
                     // Keep playlist_id / scene so a scene change, Next or unpause can
@@ -2829,6 +2940,8 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Stop any source still decoding for a fade.
+        self.cancel_deferred_cancels();
         // Ensure no preview audio worker/device lingers when the engine goes away.
         self.stop_preview_internal();
         // Best-effort final save (e.g. when the engine thread unwinds).
@@ -2972,9 +3085,11 @@ pub(crate) mod test_support {
                 live_scene: None,
                 current: None,
                 next_voice_token: 0,
+                deferred_cancels: Vec::new(),
                 preview_current: None,
                 next_preview_generation: 1,
                 next_preview_voice_token: 0,
+                preview_audio_session: 0,
                 pending_source_error: None,
                 consecutive_failures: 0,
                 manual_stopped: false,

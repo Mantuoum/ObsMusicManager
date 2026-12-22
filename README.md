@@ -5,7 +5,7 @@ obs-websocket and plays the matching scene playlist into one OBS audio source.
 
 ![Obs Music Manager main window](docs/screenshots/main.png)
 
-**Status:** MVP, review round 5 plus the UI fix round and the latest Critic-fix round (schema v6; Library preview, showcase fallback covers, persisted output-device selection and deterministic shutdown included). The behaviour contract is [`SPEC.md`](SPEC.md);
+**Status:** MVP, review round 5 plus the UI fix round and two Critic-fix rounds (schema v6; Library preview, showcase fallback covers, persisted output-device selection, deterministic shutdown, fade-safe source cancellation and optimistic settings included). The behaviour contract is [`SPEC.md`](SPEC.md);
 post-MVP plans are in [`docs/BACKLOG.md`](docs/BACKLOG.md). The F-01 native OBS plugin
 **Phase 0 proof** lives in [`plugin/`](plugin/README.md) — it is not wired into app
 playback yet and the app still routes audio through VB-Cable.
@@ -74,7 +74,7 @@ debug builds keep the console for logs. The first build compiles Rune from git a
    *Scene Music* source in OBS → Advanced Audio Properties → Audio Monitoring → *Monitor and Output*
    (set it back to *Monitor Off* to keep it stream-only). Discord screen shares still only hear the
    default output device, so they do not hear the music.
-6. **yt-dlp:** press **Install / Update yt-dlp** in Settings → YouTube to download the official
+6. **yt-dlp:** press **Install yt-dlp** (the button reads **Reinstall yt-dlp** once a path is installed) in Settings → YouTube to download the official
    Windows `yt-dlp.exe` into `config/tools/yt-dlp.exe` (the path is set for you and checked with
    `--version`). A manual path and `yt-dlp` on `PATH` also work: the app searches the path set in
    Settings → YouTube, then `yt-dlp.exe` beside the executable, then `PATH`.
@@ -106,7 +106,10 @@ canonical form (modifier/key aliases resolved, modifiers ordered, lowercased) so
 combinations, conflicts with another enabled action, unmodified global shortcuts and `Esc` are
 rejected with an inline error. The Global Play/Pause row has an **Enabled** switch, and
 **Reset to defaults** restores the bindings below. Global registration errors appear on the
-screen and as an error toast. Hardware media keys are fixed and not rebindable.
+screen and as an error toast. Hardware media keys are fixed and not rebindable. While a text
+field is focused, command-modifier chords (Ctrl/Alt/Super) and standalone non-text keys
+such as `F1`, `F2` or Print Screen still fire; plain typing keys (Space, letters, `~`) stay
+blocked so they type normally.
 
 | Default binding | Action |
 | --- | --- |
@@ -195,7 +198,10 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   changes** (default on — Next/Previous fade the old track out then the new one in; a
   natural track end fades the next one in). `0` ms or a switch off makes the change instant.
   Seek, device changes and failed-track skips never fade. A scene with no music fades out to
-  silence; an outgoing held-paused voice is cut silently instead of being woken.
+  silence; an outgoing held-paused voice is cut silently instead of being woken. During a
+  fade the outgoing track's decoder stays alive until the fade ends (source cancellation is
+  deferred by the fade length), so the full crossfade is audible; immediate changes cancel
+  the old source right away.
 - **Custom themes:** Settings → Appearance lists the five built-in palettes plus custom
   themes from `config/themes/*.json`. Use **Import theme…** to add a JSON file, **New theme
   template** to create `config/themes/custom-theme.json` from Graphite, **Reload** to pick
@@ -249,8 +255,12 @@ The tray icon has Show/Hide, Play/Pause and Exit.
   The Library List view highlights the playing row the same way as Scene Playlist (accent
   wash + soft border; selection gets the accent border).
 - **Playback feedback:** the transport subtitle is labelled (`Scene: <name>`, or
-  `No active scene playlist`), the status bar prefixes the last log line with `Last log:`,
-  and the Log is consistently called "Log" in the status bar, dialog and Help.
+  `No active scene playlist`); when no scene playlist is active (OBS offline or an empty
+  state) the Shuffle/Ordered mode segment is visibly disabled and non-interactive. The
+  status bar prefixes the last log line with `Last log:` and shows it in readable form (no
+  raw `info` label; `Warning:`, `Error:` or `Debug:` prefixes for those levels; the Log
+  dialog keeps uppercase level labels), and the Log is consistently called "Log" in the
+  status bar, dialog and Help.
 
 ### Resource usage (measured on the dev PC, release build, review round 5)
 
@@ -275,13 +285,15 @@ window-visible streaming sampled ~2.1% while repainting progress with the window
 The UI defaults to Rune's CPU painter for the lowest memory (set `RUNE_CPU_FIRST=auto` or
 `0` to use the GPU renderer instead: ~54 MB private working set on this PC).
 
-Memory is also kept down by loading less work at startup: the audio output-device list is
-enumerated lazily (only when Settings → Audio is opened or **Refresh devices** is pressed),
-the UI waits on the core's `wait_for_first_snapshot` signal instead of polling, and hiding the window
-to the tray or starting minimized trims resident pages with `EmptyWorkingSet` while playback
-and the engine keep running. Library preview also spawns its preview mixer/decoder lazily on
-the first preview and tears them down when preview stops/ends/errors, so the idle figures
-above are unchanged.
+Memory is also kept down by loading less work at startup: the Settings → Audio device
+picker list is enumerated lazily (only when Settings → Audio is opened or **Refresh
+devices** is pressed). The core still resolves the selected output device and the CABLE
+capture endpoint once at startup; the UI reads the early loaded-settings signal
+(`CoreHandle::startup_settings`, bounded 400 ms) so `start_minimized` is honoured even if
+device enumeration is slow. Hiding the window to the tray or starting minimized trims
+resident pages with `EmptyWorkingSet` while playback and the engine keep running. Library
+preview also spawns its preview mixer/decoder lazily on the first preview and tears them
+down when preview stops/ends/errors, so the idle figures above are unchanged.
 
 ### Tests
 
@@ -291,7 +303,7 @@ cargo test --test mvp_flow -- --ignored --nocapture          # live YouTube thro
 cargo test --lib source:: -- --ignored --nocapture           # live YouTube source tests
 ```
 
-Current verified counts: **494 library tests passed** (5 ignored live YouTube) + doc tests
+Current verified counts: **505 library tests passed** (5 ignored live YouTube) + doc tests
 (0); `tests/mvp_flow.rs` 1 passed (1 ignored live YouTube). `tests/mvp_flow.rs` drives the real
 core, audio mixer, decoder and OBS worker against a mock obs-websocket server: scene switch
 playback, shuffle/ordered, pause persistence, resume/restart, seek, OBS source setup and
@@ -300,10 +312,10 @@ persistence. It expects VB-Audio Virtual Cable to be installed.
 Continuous integration (`.github/workflows/ci.yml`) has a Rust job that runs formatting,
 clippy, library tests, doc tests and compiles `mvp_flow` (it does not run the live
 audio/OBS flow), plus a separate `plugin` job on Windows that sparse-clones OBS 33.0.3
-headers, generates a stub `obs.lib`, builds the plugin DLL, tone client and host tests, and
-runs CTest. Locally, `scripts\ui-smoke.ps1` runs a headless UI smoke pass over the key demo
-scenes at 1280×800 and 960×600 and checks the snapshot PNGs and accessibility-tree keys
-(currently 22/22 checks).
+headers, generates a stub `obs.lib`, builds the plugin DLL, tone client, host tests and pipe
+integration test, and runs CTest (2 tests). Locally, `scripts\ui-smoke.ps1` runs a headless
+UI smoke pass over 17 demo scenes at 1280×800 and 960×600 and checks the snapshot PNGs and
+accessibility-tree keys (currently 34/34 runs).
 
 ### Native OBS plugin (F-01 — Phase 0 proof only)
 
@@ -314,19 +326,33 @@ C++17 OBS Studio 33+ source plugin (`obs-music-manager.dll`, source id
 named-pipe client to `\\.\pipe\obs-music-manager-audio-v1` (protocol v1) and outputs
 48 kHz stereo f32 planar audio to OBS. The protocol, ring and playout logic are pure C++17
 headers (`plugin/src/{protocol.h, ring.h, playout.h}`) covered by host unit tests
-(`plugin-tests.exe`, 1175 checks via CTest): framing/validation, handshake/state/audio
-sanitization, ring overflow/prefill/underrun and playout cadence/stall resync. The playout
-thread uses a resynchronizable 100 Hz clock on a high-resolution waitable timer (coarse
-fallback only), and pipe teardown cancels pending overlapped I/O and joins threads before
-closing the handle. `plugin/tools/tone_client.cpp` builds a throwaway `plugin-tone.exe`
-test server that streams a 440 Hz stereo tone with a concurrent reader validating plugin
-HELLO/CREDIT/STATUS/PONG/ERROR and CREDIT-based flow control (default 15 s, up to 300 s).
+(`plugin-tests.exe`, 1175 checks) and a host named-pipe integration test
+(`plugin-pipe-tests.exe`, 4 scenarios); CTest runs both tests (`plugin_tests` and
+`plugin_pipe_tests`): framing/validation, handshake/state/audio sanitization, ring
+overflow/prefill/underrun, playout cadence/stall resync, and the pipe handshake/credit/PONG
+flow. The playout thread uses a resynchronizable 100 Hz clock on a high-resolution waitable
+timer (coarse fallback only), and pipe teardown cancels pending overlapped I/O and joins
+threads before closing the handle. The named-pipe handshake is app-first: the app/server
+creates the pipe and sends its app `HELLO` first; the plugin connects as a client, rejects
+any first frame that is not `HELLO`, validates the app `HELLO`, then sends its own `HELLO`,
+`CREDIT(8)`, periodic `STATUS` and answers `PING` with `PONG`.
+`plugin/tools/tone_client.cpp` builds a throwaway `plugin-tone.exe` test client that plays
+the app side (app `HELLO` first) and streams a 440 Hz stereo tone with a concurrent reader
+validating plugin HELLO/CREDIT/STATUS/PONG/ERROR and CREDIT-based flow control (default
+15 s, up to 300 s). It requires at least one matching `PONG` (750 ms wait at the end) and
+exits non-zero on a missing or mismatched `PONG`, plugin `ERROR`, credit/timeout, write or
+reader failure. `OMM_PIPE_NAME` overrides the pipe name for tests (default unchanged).
+`plugin/tests/pipe_integration_tests.cpp` → `plugin-pipe-tests.exe` runs a mock plugin on a
+private pipe and checks a valid handshake/credit/PONG run (exit 0) plus missing PONG, wrong
+nonce and plugin ERROR (all non-zero); it needs no OBS. CTest now runs 2 tests:
+`plugin_tests` (1175 checks) and `plugin_pipe_tests` (4 scenarios).
 
 Build it with `powershell -ExecutionPolicy Bypass -File plugin\build.ps1` (requires VS2022
 C++ desktop workload, CMake, Git, and an installed OBS 33+; see
 [`plugin/README.md`](plugin/README.md) for build/install/test details). `-HostTestsOnly`
-builds only the host tests and tone client (no OBS SDK), and `-StubObsImportLib` is the CI
-path that generates a stub `obs.lib` and builds the full plugin DLL + tone client + tests.
+builds only the host tests, pipe integration test and tone client (no OBS SDK), and
+`-StubObsImportLib` is the CI path that generates a stub `obs.lib` and builds the full
+plugin DLL + tone client + tests.
 Phase 0 was verified
 end-to-end on a portable OBS 33.0.3 copy: the plugin loaded, the source appeared in the
 Audio Mixer, the handshake reported `plugin 0.1.0, protocol 1, OBS 33.0.3`, and a 6 s OBS
@@ -430,8 +456,8 @@ application icon (`assets/icon.png`, `assets/app.ico`) is original artwork gener
 | [`docs/AUDIO_ROUTING.md`](docs/AUDIO_ROUTING.md) | The ways to get audio from the app into a single OBS source, compared, with the recommendation and F-01 Phase 0 proof status |
 | [`plugin/README.md`](plugin/README.md) | F-01 Phase 0 OBS plugin proof: build, install, test, limitations (GPL-2.0-or-later, own `plugin/LICENSE`) |
 | [`docs/layouts/compare.html`](docs/layouts/compare.html) | Side-by-side preview of the four dock layout variants (`docs/layouts/v1..v4.png`) |
-| [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over key demo scenes at 1280×800 and 960×600 (PNG + tree key checks) |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: Rust job (fmt, clippy, lib/doc tests, compile `mvp_flow`) + plugin job (stub-link full DLL, tone client, host tests via CTest) |
+| [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over 17 demo scenes at 1280×800 and 960×600 (PNG + tree key checks) |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: Rust job (fmt, clippy, lib/doc tests, compile `mvp_flow`) + plugin job (stub-link full DLL, tone client, host + pipe integration tests via CTest) |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (all `Cargo.lock` Rust packages, build-time tools, separate GPL-2.0-or-later `plugin/` OBS plugin, yt-dlp, VB-Audio, OBS; icon is original artwork) |
 

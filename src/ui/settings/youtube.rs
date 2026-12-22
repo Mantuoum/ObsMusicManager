@@ -10,16 +10,15 @@ use super::common::{card, heading_style, note_card, section_title};
 use crate::api::{Command, YtdlpInstallState};
 
 fn apply_ytdlp(s: &mut AppState, tx: &mut Tx) {
-    let mut st = s.snap().settings.clone();
-    st.ytdlp_path = s.ytdlp.text.trim().to_string();
-    st.normalize();
-    s.send(Command::UpdateSettings(Box::new(st)));
+    let path = s.ytdlp.text.trim().to_string();
+    s.update_settings(move |st| st.ytdlp_path = path);
     toast(s, tx, "YouTube settings saved");
 }
 
 pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
-    let st = &s.snap().settings;
-    let install = s.snap().ytdlp_install.clone();
+    let snap = s.snap();
+    let st = s.settings();
+    let install = snap.ytdlp_install.clone();
     let saved_path = st.ytdlp_path.clone();
 
     let downloading = matches!(

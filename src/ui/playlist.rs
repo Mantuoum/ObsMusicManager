@@ -493,7 +493,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
 
     let pl_id = pl.id;
     let live = is_live_playlist(s, pl);
-    let m = ItemMetrics::new(snap.settings.item_scale.factor());
+    let m = ItemMetrics::new(s.settings().item_scale.factor());
     let ctx = ItemCtx { k, p, m: &m };
 
     // ---- Header block: read-only scene/playlist name ----------------------------------
@@ -590,7 +590,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     .wrap()
                     .align(rune::Align::Center),
             )
-    } else if snap.settings.playlist_view == ItemView::Box {
+    } else if s.settings().playlist_view == ItemView::Box {
         let len = pl.items.len();
         let mut grid = row()
             .key("playlist-item-rows")

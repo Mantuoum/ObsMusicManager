@@ -1,10 +1,12 @@
 // Phase 0 test tone server for the Obs Music Manager OBS plugin.
 //
 // Creates the named pipe the plugin connects to, performs the protocol v1
-// handshake (HELLO/STATE) and streams a 440 Hz stereo sine at 100 packets/s
-// while a concurrent reader drains and validates the plugin's HELLO, CREDIT,
-// STATUS, PONG and ERROR frames. CREDIT frames drive simple flow control so
-// the sender never overruns the plugin's outbound pipe buffer on long runs.
+// handshake (sends app HELLO first, then requires the plugin HELLO) and streams
+// a 440 Hz stereo sine at 100 packets/s while a concurrent reader drains and
+// validates the plugin's HELLO, CREDIT, STATUS, PONG and ERROR frames. A
+// matching PONG for the app PING is required; missing or mismatched PONG fails
+// with a non-zero exit. CREDIT frames drive simple flow control so the sender
+// never overruns the plugin's outbound pipe buffer on long runs.
 //
 // Run it while OBS is open with an "Obs Music Manager (Direct)" source in the
 // active scene; record or monitor that source in OBS to verify direct audio.
@@ -34,6 +36,10 @@ namespace {
 
 constexpr wchar_t PIPE_NAME_W[] = L"\\\\.\\pipe\\obs-music-manager-audio-v1";
 constexpr const char *PIPE_NAME = "\\\\.\\pipe\\obs-music-manager-audio-v1";
+constexpr uint64_t PING_NONCE = 0x4F4D4D4150494E47ULL; // "OMMAPING"
+// After the stream ends, wait this long for the plugin's PONG before stopping
+// the reader (covers very short runs and slow plugin ticks).
+constexpr auto PONG_WAIT = std::chrono::milliseconds(750);
 
 struct ReaderState {
 	std::mutex mu;
@@ -50,6 +56,7 @@ struct ReaderState {
 	omm::StatusInfo last_status = {};
 	uint64_t pong_count = 0;
 	uint64_t last_pong_nonce = 0;
+	bool pong_matched = false;
 	uint64_t frames_received = 0;
 };
 
@@ -167,7 +174,8 @@ bool read_frame(HANDLE h, HANDLE ev, OVERLAPPED &ov, HANDLE stop_event, uint16_t
 	return true;
 }
 
-void reader_thread(HANDLE pipe, HANDLE read_event, HANDLE stop_event, ReaderState *st)
+void reader_thread(HANDLE pipe, HANDLE read_event, HANDLE stop_event, ReaderState *st,
+		   uint64_t expected_nonce)
 {
 	OVERLAPPED ov = {};
 	for (;;) {
@@ -247,8 +255,11 @@ void reader_thread(HANDLE pipe, HANDLE read_event, HANDLE stop_event, ReaderStat
 				std::lock_guard<std::mutex> lk(st->mu);
 				++st->pong_count;
 				st->last_pong_nonce = nonce;
+				if (nonce == expected_nonce)
+					st->pong_matched = true;
 				++st->frames_received;
 			}
+			st->cv.notify_all();
 			break;
 		}
 		case omm::KIND_ERROR: {
@@ -282,8 +293,30 @@ int main(int argc, char **argv)
 		}
 	}
 
+	std::wstring pipe_name_w = PIPE_NAME_W;
+	std::string pipe_name = PIPE_NAME;
+	// Test hook: the integration test overrides the pipe name so it can run
+	// alongside a live OBS instance without touching the production pipe.
+	{
+		wchar_t env_pipe[512];
+		const DWORD env_len =
+			GetEnvironmentVariableW(L"OMM_PIPE_NAME", env_pipe, 512);
+		if (env_len > 0 && env_len < 512) {
+			pipe_name_w.assign(env_pipe, env_len);
+			const int n = WideCharToMultiByte(CP_UTF8, 0, env_pipe,
+							  static_cast<int>(env_len), nullptr, 0,
+							  nullptr, nullptr);
+			if (n > 0) {
+				pipe_name.resize(static_cast<size_t>(n));
+				WideCharToMultiByte(CP_UTF8, 0, env_pipe,
+						    static_cast<int>(env_len), pipe_name.data(), n,
+						    nullptr, nullptr);
+			}
+		}
+	}
+
 	const HANDLE pipe = CreateNamedPipeW(
-		PIPE_NAME_W, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+		pipe_name_w.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0, nullptr);
 	if (pipe == INVALID_HANDLE_VALUE) {
 		std::printf("CreateNamedPipeW failed (error %lu)\n", GetLastError());
@@ -310,7 +343,8 @@ int main(int argc, char **argv)
 	OVERLAPPED conn_ov = {};
 	conn_ov.hEvent = conn_event;
 
-	std::printf("Waiting for Obs Music Manager OBS plugin on %s ...\n", PIPE_NAME);
+	std::printf("Waiting for Obs Music Manager OBS plugin on %s ...\n",
+		    pipe_name.c_str());
 	std::fflush(stdout);
 	BOOL connected = ConnectNamedPipe(pipe, &conn_ov);
 	if (!connected) {
@@ -334,7 +368,7 @@ int main(int argc, char **argv)
 	}
 
 	ReaderState st;
-	std::thread reader(reader_thread, pipe, read_event, stop_event, &st);
+	std::thread reader(reader_thread, pipe, read_event, stop_event, &st, PING_NONCE);
 
 	auto stop_and_close = [&]() {
 		SetEvent(stop_event);
@@ -395,9 +429,8 @@ int main(int argc, char **argv)
 		return fail_and_close("Failed to send STATE" +
 				      (err.empty() ? std::string() : ": " + err));
 	}
-	const uint64_t ping_nonce = 0x4F4D4D4150494E47ULL; // "OMMAPING"
 	if (!write_frame(pipe, write_event, write_ov, stop_event, omm::KIND_PING,
-			 omm::build_nonce_frame(ping_nonce))) {
+			 omm::build_nonce_frame(PING_NONCE))) {
 		std::string err = state_error();
 		return fail_and_close("Failed to send PING" +
 				      (err.empty() ? std::string() : ": " + err));
@@ -477,6 +510,15 @@ int main(int argc, char **argv)
 	}
 	timeEndPeriod(1);
 
+	// Let the reader receive the plugin's PONG if the run was shorter than the
+	// plugin's reply latency (a matching PONG is required for success).
+	if (stream_ok) {
+		std::unique_lock<std::mutex> lk(st.mu);
+		if (!st.pong_matched && !st.failed)
+			st.cv.wait_for(lk, PONG_WAIT,
+				       [&] { return st.pong_matched || st.failed; });
+	}
+
 	// Stop the reader cleanly: signal -> cancel/drain its pending read -> join ->
 	// only then close the pipe handle.
 	SetEvent(stop_event);
@@ -485,6 +527,7 @@ int main(int argc, char **argv)
 
 	// Snapshot reader state after the reader has exited.
 	bool failed = false;
+	bool pong_matched = false;
 	std::string error;
 	std::string plugin_version, plugin_obs_version;
 	uint64_t credits_total = 0, credit_frames = 0, status_count = 0,
@@ -494,6 +537,7 @@ int main(int argc, char **argv)
 	{
 		std::lock_guard<std::mutex> lk(st.mu);
 		failed = st.failed;
+		pong_matched = st.pong_matched;
 		error = st.error;
 		plugin_version = st.plugin_version;
 		plugin_obs_version = st.plugin_obs_version;
@@ -506,15 +550,20 @@ int main(int argc, char **argv)
 		last_pong_nonce = st.last_pong_nonce;
 		frames_received = st.frames_received;
 	}
+	(void)last_pong_nonce;
 	stop_and_close();
 
 	if (stream_ok && failed) {
 		stream_ok = false;
 		stream_error = error;
 	}
-	if (stream_ok && pong_count > 0 && last_pong_nonce != ping_nonce) {
+	if (stream_ok && !pong_matched) {
 		stream_ok = false;
-		stream_error = "PONG nonce mismatch";
+		if (pong_count == 0)
+			stream_error =
+				"no PONG received from plugin (PING nonce was not answered)";
+		else
+			stream_error = "PONG nonce mismatch";
 	}
 	if (!stream_ok) {
 		std::printf("Streaming failed after %llu/%llu packets: %s\n",

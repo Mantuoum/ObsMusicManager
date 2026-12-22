@@ -33,7 +33,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
 - Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   → all lib tests pass (a few ignored = live YouTube) + **`tests/mvp_flow.rs` 1 passed**
   (1 ignored = YouTube through the core) + doc tests. Latest verified count (after the
-  Critic-fix round + F-01 Phase 0 hardening): **494 lib passed (5 ignored live)** +
+  second Critic-fix round + F-01 Phase 0 hardening): **505 lib passed (5 ignored live)** +
   **`tests/mvp_flow.rs` 1 passed (1 ignored)** + doc tests 0; verify again and read the
   latest count in `plan.md` when it changes.
   `mvp_flow` needs VB-Audio Virtual Cable.
@@ -44,11 +44,13 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `cargo test --doc`, compiles `mvp_flow` only via `cargo test --test mvp_flow --no-run` —
   never runs live audio) plus a separate `plugin` job (windows-latest: sparse-clones OBS
   33.0.3 headers, `plugin\build.ps1 -StubObsImportLib` generates a stub `obs.lib` from the
-  plugin's imported libobs symbols, builds the full DLL + `plugin-tone` + `plugin-tests`,
-  runs CTest).
+  plugin's imported libobs symbols, builds the full DLL + `plugin-tone` + `plugin-tests` +
+  `plugin-pipe-tests`, runs CTest's 2 tests).
   Local headless UI smoke: `powershell -ExecutionPolicy Bypass -File scripts\ui-smoke.ps1`
-  (fresh temp config per run; demo scenes at 1280×800 and 960×600; checks PNGs and tree keys;
-  currently 22/22 checks).
+  (fresh temp config per run; 17 demo scenes at 1280×800 and 960×600 = 34 headless runs;
+  checks PNGs and tree keys; currently 34/34 runs — adds `demo-settings-audio`,
+  `demo-settings-about`, `demo-help`, `demo-confirm`, `demo-custom-theme`,
+  `demo-toast-warning`).
 - **Build script & icon:** `build.rs` uses the build-dependency `winres` (MIT, build-time
   only) to embed `assets/app.ico` + ProductName/FileDescription/ProductVersion on Windows,
   and `src/icon.rs` embeds `assets/icon.png` for the window/taskbar (`rune::set_app_icon`)
@@ -114,10 +116,14 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `\\.\pipe\obs-music-manager-audio-v1`, protocol v1) plus `plugin/tools/tone_client.cpp`
   (`plugin-tone.exe` test client) — GPL-2.0-or-later, own `plugin/LICENSE`, not linked into
   the MIT app. `.cpp` is split with pure C++17 helpers `plugin/src/{protocol.h, ring.h,
-  playout.h}` shared by plugin, tone client and `plugin/tests/plugin_tests.cpp`
-  (`plugin-tests.exe`, **1175 checks**, CTest target `plugin_tests`): framing/HELLO/STATE/
-  AUDIO validation incl. NaN/Inf sanitization, CREDIT/STATUS/nonce, ring overflow/prefill/
-  underrun, playout cadence/stall resync. Playout uses a resynchronizable 100 Hz
+  playout.h}` shared by plugin, tone client, `plugin/tests/plugin_tests.cpp`
+  (`plugin-tests.exe`, **1175 checks**, CTest target `plugin_tests`) and
+  `plugin/tests/pipe_integration_tests.cpp` (`plugin-pipe-tests.exe`, CTest target
+  `plugin_pipe_tests`, 4 scenarios: valid handshake/credit/PONG exits 0; missing PONG, wrong
+  nonce and plugin ERROR exit non-zero; private `OMM_PIPE_NAME` pipe, no OBS). Host tests
+  cover framing/HELLO/STATE/AUDIO validation incl. NaN/Inf sanitization, CREDIT/STATUS/nonce,
+  ring overflow/prefill/underrun, playout cadence/stall resync. CTest runs **2 tests**
+  (`plugin_tests` + `plugin_pipe_tests`). Playout uses a resynchronizable 100 Hz
   `PlayoutClock` fed by a fresh `os_gettime_ns()` after each wait and a high-resolution
   waitable timer (coarse-sleep fallback only; no busy loop); a >20 ms stall resyncs the
   grid. Pipe lifetime is safe: handle closed only in `destroy` after all threads release
@@ -125,25 +131,32 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `CancelIoEx` without closing handles; overlapped awaits cancel their specific OVERLAPPED
   and wait `GetOverlappedResult(..., TRUE)`; writer failures cancel instead of closing;
   `source_destroy` signals stop, cancels, joins receiver + playout, then releases/closes.
-  `plugin-tone` runs a concurrent reader draining/validating HELLO/CREDIT/STATUS/PONG/ERROR,
-  uses `CREDIT` frames for flow control (2 s timeout), sends PING and validates PONG, and
-  cleans up/joins before closing; default 15 s, up to 300 s (tested against a mock plugin
-  for 5 s and 60 s: 6000 packets/CREDIT + 59 STATUS + 1 PONG).
+  **Handshake order is app-first:** the app/server creates the pipe and must send its app
+  `HELLO` first; the plugin client connects, rejects any first frame that is not `HELLO`,
+  validates the app `HELLO`, then sends plugin `HELLO`, `CREDIT(8)`, periodic `STATUS` and
+  answers `PING` with `PONG`. An app waiting for the plugin `HELLO` first would deadlock.
+  `plugin-tone` plays the app side (app `HELLO` first), runs a concurrent reader
+  draining/validating HELLO/CREDIT/STATUS/PONG/ERROR, uses `CREDIT` frames for flow control
+  (2 s timeout), sends PING, and **requires at least one matching PONG** (750 ms wait at the
+  end; missing PONG, wrong nonce, plugin ERROR, credit/timeout, write or reader failure exit
+  non-zero), cleans up/joins before closing; default 15 s, up to 300 s (tested against a mock
+  plugin for 5 s and 60 s: 6000 packets/CREDIT + 59 STATUS + 1 PONG). `OMM_PIPE_NAME`
+  overrides the pipe name for tests.
   Build: `powershell -ExecutionPolicy Bypass -File plugin\build.ps1`
   (VS2022 C++ workload + CMake + Git + installed OBS 33+; sparse-clones OBS 33.0.3 libobs
   headers, generates `obs.lib` from installed `obs.dll`, builds into `%TEMP%\omm-plugin-build`
   by default with `-ObsDir`/`BuildDir` overrides; runs CTest). Flags: `-HostTestsOnly`
-  (CMake `OMM_BUILD_OBS_PLUGIN=OFF`, builds only `plugin-tests` + `plugin-tone`, no OBS
-  SDK) and `-StubObsImportLib` (CI path: generates a stub `obs.lib` from the imported
-  libobs symbols and builds the full DLL + tone + tests). Verified locally: host-only
-  build, full OBS 33 build via installed `obs.dll`, stub-OBS build, CTest 1/1, and a full
-  dumpbin symbol check. Manual install targets:
-  `C:\ProgramData\obs-studio\plugins\obs-music-manager\` or
+  (CMake `OMM_BUILD_OBS_PLUGIN=OFF`, builds only `plugin-tests` + `plugin-pipe-tests` +
+  `plugin-tone`, no OBS SDK) and `-StubObsImportLib` (CI path: generates a stub `obs.lib`
+  from the imported libobs symbols and builds the full DLL + tone + tests). Verified locally:
+  host-only build, full OBS 33 build via installed `obs.dll`, stub-OBS build, CTest 2/2
+  (`plugin_tests` + `plugin_pipe_tests`), and a full dumpbin symbol check. Manual install
+  targets: `C:\ProgramData\obs-studio\plugins\obs-music-manager\` or
   `<portable OBS>\plugins\obs-music-manager\` (restart OBS to load/reload). Verified E2E on a
-  portable OBS 33.0.3 copy (6 s recording of the tone, no WASAPI/cable path). **Phases 1–4 are
-  not done:** the app does not send playback into the pipe (no `AudioSink`/`PluginSink`/IPC
-  server), no Settings route/installer UI, no app-managed install/upgrade. Do not commit
-  built DLLs/binaries; `review/plugin-tone.exe` is gitignored.
+  portable OBS 33.0.3 copy (6 s recording of the tone, no WASAPI/cable path). **Phases 1–4
+  are not done:** the app does not send playback into the pipe (no
+  `AudioSink`/`PluginSink`/IPC server), no Settings route/installer UI, no app-managed
+  install/upgrade. Do not commit built DLLs/binaries; `review/plugin-tone.exe` is gitignored.
 - Rune reference checkout is at `C:\My files\Open code projects\temp\rune-ref` (re-clone with
   `git clone --depth 1 --branch dev https://github.com/anomalyco/rune` if missing). On this
   PC: OBS 33.0.3, VB-Audio Virtual Cable, yt-dlp on PATH, ffmpeg on PATH.
@@ -154,15 +167,21 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   and reads `CoreHandle::snapshot()` (`Arc<Snapshot>`, a new `Arc` per publish; `Snapshot::demo()`
   is the UI fixture). UI code must not touch audio/OBS/files directly — the only device call
   is a short-lived UI worker task (`omm-list-output-devices`) around
-  `audio::list_output_devices()` for the Settings device picker; the device list loads
-  lazily when Settings → Audio is opened or Refresh devices is pressed, never at startup in
-  the background (native file/folder dialogs go
+  `audio::list_output_devices()` for the Settings device picker; the picker device list
+  loads lazily when Settings → Audio is opened or Refresh devices is pressed, never at
+  startup in the background (native file/folder dialogs go
   through Rune's `native-file-dialog` `tx.open_files`/`tx.open_folders` and send the chosen
   paths to core; theme palettes are resolved in memory from `api::BUILTIN_PALETTES` /
-  `builtin_palette`). Core must never depend on `ui`. UI startup uses `CoreHandle`'s
-  `Condvar`-based `wait_for_first_snapshot` instead of busy-polling; hiding to the tray (or
-  starting minimized) calls `EmptyWorkingSet` to trim resident pages while playback and the
-  engine keep running. **Shutdown:** `Command::Shutdown { ack }` runs `Engine::shutdown()`
+  `builtin_palette`). Core must never depend on `ui`. At bootstrap the core still resolves
+  the output render device (`find_cable_render_device`, `audio::list_output_devices` for the
+  name) and the CABLE capture endpoint (`find_capture_device`) once before the loop; only
+  the picker list is lazy. **Early startup settings:** `Engine::bootstrap` normalizes and
+  publishes loaded settings on a `Condvar`-backed `StartupSettingsSlot` before spawning
+  workers/device enumeration; the UI reads `CoreHandle::startup_settings(400 ms)` to honour
+  `start_minimized` even when COM/device enumeration is slow.
+  `CoreHandle::wait_for_first_snapshot` (Condvar-based, bounded) remains available for the
+  first real publish. Hiding to the tray (or starting minimized) calls `EmptyWorkingSet` to
+  trim resident pages while playback and the engine keep running. **Shutdown:** `Command::Shutdown { ack }` runs `Engine::shutdown()`
   (flush pending debounced saves, cancel/stop main + preview voices, send audio/OBS
   `Shutdown`), acknowledges on `ack` and exits the loop; `CoreHandle::shutdown(timeout)` is
   serialized and remembers a completed handshake so repeated calls return promptly. UI
@@ -183,7 +202,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `omm-ytdlp-install` (installer → `YtdlpInstalled`), plus audio/source event forwarders.
   Library preview lazily spawns its own independent `audio::spawn()` mixer + `omm-preview-ev`
   event pump and a preview source/decoder + `omm-preview-src-ev` pump on the first
-  `PreviewTrack`, and tears them down when preview stops/ends/errors.
+  `PreviewTrack`, and tears them down when preview stops/ends/errors. Each fresh preview
+  mixer gets a new `preview_audio_session` id; mixer events arrive as
+  `InternalEvent::PreviewAudio { session, event }` and stale old-session events are ignored.
   The UI thread never blocks on disk/network/device work.
 - **Engine notices & async import** (`src/core/engine.rs`, `core::library`):
   `Command::ImportLocalFiles` never walks directories on the engine thread; it spawns
@@ -219,8 +240,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   requires `obs.connected`) while retaining `live_scene`/playback/voice; reconnect
   repopulates. `demo-settings-audio` sets CABLE Input selected with a matching device name.
 - **Test layout:** engine unit tests live in `src/core/engine/tests.rs`; mixer tests in
-  `src/audio/mixer/tests.rs`. Covers/source test fixtures use portable `std::env::temp_dir()`
-  roots (no machine-specific paths).
+  `src/audio/mixer/tests.rs`. Engine tests cover deferred fade cancellation via explicit
+  `process_deferred_cancels(now)` deadlines (no sleeps) and preview session isolation; core
+  handle tests in `src/core/mod.rs` cover early `startup_settings`. Covers/source test
+  fixtures use portable `std::env::temp_dir()` roots (no machine-specific paths).
 - **Audio contract** (`src/audio/mod.rs` doc comment is authoritative): one audible voice,
   48 kHz stereo f32, decoder → bounded channel (`StreamMsg::Chunk`/`End`) → mixer → 0.15 s
   ring → WASAPI shared render on the chosen render endpoint (default = cable "CABLE Input").
@@ -252,6 +275,10 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   `path.is_file()` before spawning (`"<title>" is unavailable: file not found on disk
   (<path>)` warning, no playback), then `source::spawn_stream` feeds the lazy preview mixer
   from 0; it never uses the OBS cable and never pauses/stops/alters OBS/main playback.
+  Preview audio events are tagged with `preview_audio_session` (`InternalEvent::PreviewAudio
+  { session, event }`; a fresh mixer gets a new session and resets its voice tokens to 0), so
+  stale events from an old mixer are ignored even if a token repeats; within a session
+  voice-token/generation matching still applies.
   `StopPreview` sends `AudioCommand::Shutdown` and clears `Snapshot.preview`
   (`PreviewView { track_id, title, state: PlayState }`); `SetPreviewVolume(v)` clamps
   finite 0..=1, updates an active preview live and persists `settings.preview_volume`;
@@ -287,6 +314,11 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   playing track use `track_crossfade` (`Transition`; natural end only fades in as the old
   voice already ended); Seek, device changes, failed-track skips and held-paused
   replacements are immediate. 0 ms or switch off = instant; fades are sequential only.
+  During a fade the outgoing source's cancel token is deferred onto `deferred_cancels`
+  (fade ms + 50 ms `FADE_CANCEL_GUARD`) and cancelled on tick by
+  `process_deferred_cancels(now)` so the old decoder keeps decoding through the fade;
+  Play/Stop/Cut/ms=0/Seek/device change/DeviceError/shutdown/Drop flush deferred cancels
+  immediately; preview cancellation stays immediate.
   OBS disconnect must not cut music; only a real scene change (re)activates.
 - **Stream-only, always.** No whole-track decode, no preload cache. Local files decode
   sequentially via Symphonia; `start_ms` resume/seek = decode-and-discard. Library preview
@@ -445,7 +477,7 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     TRANSPORT_BUTTON=38, STATUS=28, COVER_LIST=28, COVER_GRID=112, COVER_CARD_W=124,
     MIN_PANE=220, DIVIDER=1, DIALOG_LOG_H=480; `Widths` for settings/fields/sliders/time/
     index/toast max plus THEME_CARD=168, CAPTION_BUTTON=40, DIALOG_SM=440,
-    DIALOG_LOG_W=760, PLAYLIST_ON_ENTER=210). Box cards: `COVER_GRID` = `COVER_CARD_W − 2 ×
+    DIALOG_LOG_W=760, PLAYLIST_ON_ENTER=210, GROUP_INDENT=11). Box cards: `COVER_GRID` = `COVER_CARD_W − 2 ×
     Space::SM` (124 − 12 = 112), so the cover fills the content box with equal 6 px padding
     on all four sides at every scale (Mid 124×188, Large 155×235); outer card radius
     `Radius::XL`, inner cover/rows `Radius::MD` in both panels.
@@ -457,6 +489,9 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     next exactly centered (`Heights::TRANSPORT_BUTTON` = 38 px, larger icons), mode +
     volume right. Selected Shuffle/Ordered segment uses a high-contrast accent fill with
     inverse text (`SegmentedLook` + per-segment tint; light palette uses `accent_text`).
+    When no scene playlist is active (`active_playlist_id` is `None`), the mode segment is
+    built with no selected segment, both segments `State::Disabled`, `.aria_disabled(true)`
+    and no `.on_pick` (visibly disabled and non-interactive offline/empty state).
     Play/Pause is the only pause control (no separate paused toggle, no paused badge);
     Play is disabled when the active playlist is empty. Error chip shows "Playback error"
     with full tooltip/aria and opens the Log on click or Enter/Space.
@@ -528,12 +563,25 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     { track_id, target_ms }` + `scrub_should_clear`: cleared when playback stops/fails
     (not Playing/Paused), track changes/disappears, or position is within 1500 ms of the
     target. Log dialog body is padded (`body_padded(true)`).
+    **Optimistic settings overlay:** `AppState.pending_settings: Option<PendingSettings
+    { settings, at }>` (1 s timeout) + `AppState::settings()` returns the pending overlay or
+    snapshot settings; `update_settings(f)` composes on `self.settings()`, normalizes,
+    mirrors `output_device_selected = true` when `output_device` changed, stores pending and
+    sends `UpdateSettings`; `set_volume`/`set_preview_volume` update pending and still send
+    `SetVolume`/`SetPreviewVolume`; theme/OBS/yt-dlp/shortcut edits compose through it; UI
+    reads (settings tabs, transport volume, shortcuts, Help shortcuts, minimize-to-tray
+    close decision, views/scale) use `settings()`; `poll` clears pending on a matching engine
+    snapshot or after 1 s, `load_demo` clears it; rapid edits within one 200 ms poll window
+    compose instead of overwriting.
   - **Engine notices**: `poll` reads `Snapshot.notice` plus the bounded
     `Snapshot.recent_notices` history (latest 8, oldest→newest); each new `seq` shows once
     via the matching toast kind
     (Success/Info/Warning/Error) and toasts queue instead of overwriting a visible toast.
     Log is consistently called "Log";
-    status ticker is prefixed `Last log:`; Refresh scenes is disabled while OBS is offline.
+    status ticker is prefixed `Last log:` and rendered by `friendly_log_line` (`info` omitted,
+    `warn`/`error`/`debug`/`trace` shown as `Warning:`/`Error:`/`Debug:`, no raw lowercase
+    level keys; the Log dialog still shows uppercase levels); Refresh scenes is disabled while
+    OBS is offline.
   - Shortcuts: all non-media bindings configurable in File → Keyboard shortcuts
     (`ShortcutSettings`; Change/record per action, Esc cancels recording; binding parsing/
     canonicalization and alias/comparison helpers live in `api::canonical_shortcut_binding`
@@ -549,7 +597,11 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
     (headless skips OS hooks; errors in screen + error toast). Media keys
     Play/Pause/Next/Previous fixed. Changes save via `UpdateSettings`. Esc hierarchy: close
     overlay/dialog/log → leave screen → on Main clear playlist/library selection. Fixed
-    `Delete` acts only on Main (see above; not a configurable binding).
+    `Delete` acts only on Main (see above; not a configurable binding). While a text field
+    is focused, shortcuts are blocked unless the binding carries a command modifier
+    (Ctrl/Alt/Super) or is a standalone non-text key (`shortcuts::binding_allowed_while_editing`
+    permits Ctrl/Alt/Super chords and `f1`–`f24`/`printscreen`; plain text keys stay blocked) —
+    used by the `on_key` guards for Quit, Settings, Help and Shortcuts.
   - Toasts (`ToastKind`): top-right below titlebar, responsive up to 560 px, wrap long text,
     click/close dismiss; Success 3.2 s (check/accent), Info 4.5 s (music note/purple),
     Warning 8 s (triangle/amber), Error 9.5 s (distinct error glyph separate from Warning,
@@ -634,8 +686,19 @@ and the feature playbook are in `docs/BACKLOG.md`; audio rationale in
   card with a confirmation); OBS `Connected` reports the obs-websocket version
   (`OBS connected · WebSocket {version}`), `SetupSource` re-enables a disabled `Scene
   Music` item via `SetSceneItemEnabled`; library selection footer Add to {Scene}/Add to…/
-  New group/Delete and playlist keyboard reorder Alt+↑/Alt+↓; lazy audio-device
-  enumeration, `CoreHandle::wait_for_first_snapshot` and `EmptyWorkingSet` on hide/start-minimized;
+  New group/Delete and playlist keyboard reorder Alt+↑/Alt+↓; lazy Settings → Audio picker
+  device list (core still resolves output/capture devices once at startup), early startup
+  settings (`StartupSettingsSlot`/`CoreHandle::startup_settings` 400 ms),
+  `CoreHandle::wait_for_first_snapshot` and `EmptyWorkingSet` on hide/start-minimized;
+  fade-safe deferred source cancellation (`deferred_cancels` + 50 ms `FADE_CANCEL_GUARD`,
+  processed on tick; immediate flush on instant changes/stop/seek/device change/error/
+  shutdown/Drop; preview immediate); preview audio session tagging (`PreviewAudio { session,
+  event }`); optimistic settings overlay (`PendingSettings`/`settings()`, 1 s timeout,
+  compose + mirror `output_device_selected`); function keys/command chords firing while
+  typing (`binding_allowed_while_editing`); friendly status ticker (`friendly_log_line`);
+  disabled offline mode segment; `Widths::GROUP_INDENT`; F-01 Phase 0 CTest 2 tests
+  (`plugin_tests` 1175 checks + `plugin_pipe_tests` 4 scenarios), app-first handshake,
+  `plugin-tone` requiring a matching PONG, `OMM_PIPE_NAME` override;
   yt-dlp auto-installs to
   `config/tools/yt-dlp.exe` and is never bundled; schema v6 with future-version
   quarantine; explicit persisted output device selection (`output_device_selected`,

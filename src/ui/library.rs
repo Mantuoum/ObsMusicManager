@@ -13,7 +13,7 @@ use rune_kit::{
     SelectOption, TextInput,
 };
 
-use super::theme::{Heights, ItemMetrics, Pal, Radius, Space};
+use super::theme::{Heights, ItemMetrics, Pal, Radius, Space, Widths};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
 use super::{
@@ -331,8 +331,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let lib = &snap.library;
     let selected_scene = s.selected_scene.clone();
     let scene_pl = playlist_for_scene(snap, selected_scene.as_deref());
-    let box_view = snap.settings.library_view == ItemView::Box;
-    let m = ItemMetrics::new(snap.settings.item_scale.factor());
+    let box_view = s.settings().library_view == ItemView::Box;
+    let m = ItemMetrics::new(s.settings().item_scale.factor());
     let ctx = ItemCtx { k, p, m: &m };
 
     let mut root = col()
@@ -1007,7 +1007,7 @@ fn ungrouped_header(count: usize, k: &Kit, p: &Pal) -> El {
         .px(Space::XS)
         .gap(Space::XS)
         .center_y()
-        .child(el().w(11.0))
+        .child(el().w(Widths::GROUP_INDENT))
         .child(text("Ungrouped").font(k.ty.small_medium).color(p.muted))
         .child(pill(format!("{count}"), p.card, p.muted, k.ty.small))
         .child(el().grow(1.0))

@@ -7,6 +7,19 @@
 //   12-byte frame header: "OMMA" | protocol u16 | kind u16 | payload_len u32
 //   payload: kind-specific (see below); payload_len <= MAX_PAYLOAD.
 //
+// Handshake order (Phase 0/1 contract):
+//   - The app owns the pipe: it creates the named-pipe server and MUST send its
+//     app HELLO first.
+//   - The plugin connects as the named-pipe client, rejects any first app frame
+//     that is not HELLO (logs "first app frame was not HELLO", resets and
+//     reconnects), and validates the app HELLO.
+//   - Only after receiving a valid app HELLO does the plugin send its own HELLO,
+//     its initial CREDIT(RING_PACKETS) and periodic STATUS frames, and reply to
+//     app PING frames with PONG carrying the same nonce.
+//   - An app PING must be answered with a matching PONG; the host tone client
+//     requires at least one matching PONG and exits non-zero if none arrives or
+//     the nonce differs.
+//
 // Copyright (C) 2026 Obs Music Manager contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
@@ -220,7 +233,9 @@ inline bool decode_frame(const uint8_t *data, size_t len, Frame &out,
 // ---------------------------------------------------------------------------
 // HELLO: protocol u16, role u8, sample_rate u32, channels u8, format u8,
 //        packet_frames u16, reserved u16, version_len u8, version,
-//        obs_version_len u8, obs_version
+//        obs_version_len u8, obs_version.
+// Sent by the app FIRST on every connection; the plugin rejects any other first
+// frame and sends its own HELLO only after a valid app HELLO arrives.
 // ---------------------------------------------------------------------------
 
 struct HelloInfo {
@@ -386,7 +401,8 @@ inline bool parse_audio(const std::vector<uint8_t> &payload, AudioPacket &out)
 
 // ---------------------------------------------------------------------------
 // CREDIT: credits u16. STATUS: buffered u16, capacity u16, underruns u32,
-// overflows u32, reserved u32. PING/PONG: nonce u64.
+// overflows u32, reserved u32. PING/PONG: nonce u64 (PONG must echo the PING
+// nonce; the host tone client fails non-zero if no matching PONG is received).
 // ---------------------------------------------------------------------------
 
 inline std::vector<uint8_t> build_credit(uint16_t credits)

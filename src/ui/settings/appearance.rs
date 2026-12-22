@@ -11,12 +11,9 @@ use crate::api::{Command, ItemScale, ItemView};
 
 fn choose_theme(s: &mut AppState, name: impl Into<String>) {
     let name: String = name.into();
-    s.pending_theme = Some(name.clone());
+    s.pending_theme = Some(name.trim().to_ascii_lowercase());
     apply_theme(s, &name);
-    let mut st = s.snap().settings.clone();
-    st.theme = name;
-    st.normalize();
-    s.send(Command::UpdateSettings(Box::new(st)));
+    s.update_settings(move |st| st.theme = name);
 }
 
 fn import_theme_dialog(_s: &mut AppState, tx: &mut Tx) {
@@ -42,7 +39,7 @@ fn import_theme_dialog(_s: &mut AppState, tx: &mut Tx) {
 
 pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let snap = s.snap();
-    let st = &snap.settings;
+    let st = s.settings();
     let mut entries: Vec<_> = THEMES
         .iter()
         .map(|(id, label)| ((*id).to_string(), (*label).to_string(), theme::palette(id)))

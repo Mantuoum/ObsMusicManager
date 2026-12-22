@@ -41,13 +41,18 @@ The separate GPL-2.0-or-later C++17 plugin in `plugin/` plus its `plugin-tone.ex
 were built and verified end-to-end on a portable OBS 33.0.3 copy (source loaded, protocol v1
 named-pipe handshake, 440 Hz tone recorded by OBS with no WASAPI/cable path). Phase 0 was
 hardened: pure C++17 `protocol.h`/`ring.h`/`playout.h` helpers with host tests
-(`plugin-tests.exe`, 1175 checks via CTest), resynchronizable playout clock on a
-high-resolution waitable timer, safe pipe teardown (`CancelIoEx` + joins before close),
-flow-controlled cancellable `plugin-tone`, and a CI `plugin` job building the full DLL
-against OBS 33.0.3 headers plus a stub `obs.lib` and running CTest. Phases 1–4
-(app `AudioSink`/`PluginSink` + IPC server, OBS setup/route UI, app-managed installer,
-hardening/E2E) are **planned and not implemented**; details in §5 and §5.12. The app still
-routes audio only through VB-Cable, and the plugin is not wired into playback yet.
+(`plugin-tests.exe`, 1175 checks) plus a host pipe integration test (`plugin-pipe-tests.exe`,
+4 scenarios, no OBS) — CTest runs 2 tests (`plugin_tests`, `plugin_pipe_tests`),
+resynchronizable playout clock on a high-resolution waitable timer, safe pipe teardown
+(`CancelIoEx` + joins before close), app-first handshake (the app/server creates the pipe and
+sends its `HELLO` first; the plugin rejects a non-`HELLO` first frame, validates the app
+`HELLO`, then sends its `HELLO`, `CREDIT(8)` and periodic `STATUS` and answers `PING` with
+`PONG`), flow-controlled cancellable `plugin-tone` that requires at least one matching `PONG`
+(750 ms wait at the end) and supports `OMM_PIPE_NAME` for tests, and a CI `plugin` job building
+the full DLL against OBS 33.0.3 headers plus a stub `obs.lib` and running CTest's 2 tests.
+Phases 1–4 (app `AudioSink`/`PluginSink` + IPC server, OBS setup/route UI, app-managed
+installer, hardening/E2E) are **planned and not implemented**; details in §5 and §5.12. The app
+still routes audio only through VB-Cable, and the plugin is not wired into playback yet.
 
 ---
 
@@ -58,7 +63,7 @@ suggestion; each item becomes a milestone-style task list when picked up.
 
 | ID | Feature | Value | Size | Notes / dependencies |
 | --- | --- | --- | --- | --- |
-| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | **Phase 0 proof complete 2026-12-22** (`plugin/`: C++17 OBS 33 plugin `obs-music-manager.dll` + `plugin-tone.exe`, pure `protocol.h`/`ring.h`/`playout.h` + 1175-check host tests via CTest, verified E2E on portable OBS 33.0.3; CI `plugin` job builds the DLL against a stub `obs.lib` and runs CTest). Phases 1–4 planned, not implemented. Spec in §5 / §5.12. `AudioSink` impl over local named pipe; `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
+| F-01 | **Native OBS audio source plugin** (agreed Phase 2, after MVP) | Drops the virtual cable; perfect isolation; lowest latency | L | **Phase 0 proof complete 2026-12-22** (`plugin/`: C++17 OBS 33 plugin `obs-music-manager.dll` + `plugin-tone.exe`, pure `protocol.h`/`ring.h`/`playout.h` + 1175-check host tests + 4-scenario pipe integration test via CTest (2 tests: `plugin_tests`, `plugin_pipe_tests`), app-first handshake, `plugin-tone` requires a matching PONG and honors `OMM_PIPE_NAME`, verified E2E on portable OBS 33.0.3; CI `plugin` job builds the DLL against a stub `obs.lib` and runs CTest). Phases 1–4 planned, not implemented. Spec in §5 / §5.12. `AudioSink` impl over local named pipe; `obs_source_info`; OBS 33 ABI; install step. Settled 2026-12-21: after the MVP |
 | F-02 | ~~Crossfade / gapless chaining~~ | Promoted into the MVP (review round 2, 2026-12-22; extended review round 3): scene-switch transition (`Cut` / `Crossfade`, sequential fade old-out then new-in, 0–2000 ms, default 500 ms) plus Play/Pause and track-change crossfade switches (both default on, sharing that duration) | — | See `SPEC.md` §3, §5, §8, §10. Remaining unimplemented: gapless/pre-open chaining between tracks; pick it up as a new item if wanted |
 | F-03 | ~~Global hotkeys + media keys~~ | Delivered in MVP review round 3 | — | All app shortcuts configurable in File → Keyboard shortcuts: Play/Pause, global Play/Pause + enabled switch (default `Ctrl+Alt+P`), previous, next, stop, fullscreen, settings, help, open Keyboard shortcuts screen (default `F2`), quit; recording with Esc-cancel and conflict/invalid/unmodified-global validation (round 4: canonical alias/modifier-order parsing via `api::canonical_shortcut_binding`, conflict checks compare canonical forms), Reset to defaults, runtime Rune `register_shortcut`/`unregister_shortcut`; fixed hardware media Play/Pause/Next/Previous keys. See `SPEC.md` §2, §3, §8, §10 |
 | F-04 | Scene override ("pin") | Force a playlist until the next OBS scene change, or for N minutes | S | Core flag; transport/status indicator |
@@ -315,8 +320,10 @@ the C++17 OBS 33+ source plugin (`plugin/src/plugin.cpp` → `obs-music-manager.
 throwaway test client (`plugin/tools/tone_client.cpp` → `plugin-tone.exe`), verified
 end-to-end on a portable OBS 33.0.3 copy (§5.12 Phase 0). The pure helpers
 `plugin/src/{protocol.h, ring.h, playout.h}` are covered by `plugin/tests/plugin_tests.cpp`
-(`plugin-tests.exe`, 1175 checks via CTest), and a CI `plugin` job builds the full DLL
-against OBS 33.0.3 headers with a stub `obs.lib` and runs CTest. **Phases 1–4 are planned
+(`plugin-tests.exe`, 1175 checks) and the host named-pipe integration test
+`plugin/tests/pipe_integration_tests.cpp` (`plugin-pipe-tests.exe`, 4 scenarios, no OBS);
+CTest runs 2 tests (`plugin_tests`, `plugin_pipe_tests`). A CI `plugin` job builds the full
+DLL against OBS 33.0.3 headers with a stub `obs.lib` and runs CTest. **Phases 1–4 are planned
 and NOT implemented**: no app-side `AudioSink`/`PluginSink`/IPC server, no OBS setup/route
 UI, no app-managed installer. Agreed Phase 2 item (settled 2026-12-21: cable
 now, native plugin later). VB-Cable stays the default route (`audio_route = cable`) until
@@ -497,9 +504,13 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
 | `PING` (7) | app -> plugin | `nonce u64` | App sends once per second while connected (this is the plugin's liveness signal). |
 | `PONG` (8) | plugin -> app | `nonce u64` | Echoes `PING`; with `STATUS` keeps plugin -> app traffic ~1 Hz. |
 
-- **Handshake:** plugin connects, sends `HELLO` (carrying its `plugin_version`, `protocol`
-  and optional OBS version); app validates framing/format, replies `HELLO` + `STATE` (or
-  `ERROR` then closes); plugin validates app `HELLO`, sends `CREDIT(8)`. The app records
+- **Handshake (app-first):** the app/server creates the pipe and **must send its app
+  `HELLO` first**; the plugin connects as a client, **rejects any first frame that is not
+  `HELLO`** (logs `first app frame was not HELLO`, resets the ring and reconnects), validates
+  the app `HELLO` framing/format, then sends its own `HELLO` (carrying its `plugin_version`,
+  `protocol` and optional OBS version) + `CREDIT(8)` and periodic `STATUS`; the app replies
+  `STATE` (or `ERROR` then closes); the plugin answers `PING` with `PONG`. An app waiting for
+  the plugin `HELLO` before sending its own `HELLO` would deadlock. The app records
   the spoken plugin version/protocol as the link's running-version truth and applies the
   §5.6 policy: audio is only enabled when protocol == 1 and the spoken version is not
   lower than the app's bundled expected version; an older spoken version with protocol 1
@@ -562,11 +573,18 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
   thread writes (HELLO/CREDIT/STATUS/PONG) without blocking the audio tick; the receiver
   thread and the playout thread still run the two-thread discipline below. Framing/validation,
   the jitter ring and the playout clock live in pure C++17 headers `plugin/src/{protocol.h,
-  ring.h, playout.h}`, shared by the plugin, `plugin/tools/tone_client.cpp` and
+  ring.h, playout.h}`, shared by the plugin, `plugin/tools/tone_client.cpp`,
   `plugin/tests/plugin_tests.cpp` (`plugin-tests.exe`, 1175 checks, CTest target
   `plugin_tests`: framing + bad magic/protocol/oversize/truncation, HELLO/STATE/AUDIO
   validation incl. NaN/Inf sanitization, CREDIT/STATUS/nonce, ring overflow/prefill/underrun,
-  playout cadence/stall resync). The Phase 0 property dialog shows version/connection/
+  playout cadence/stall resync) and `plugin/tests/pipe_integration_tests.cpp`
+  (`plugin-pipe-tests.exe`, CTest target `plugin_pipe_tests`, 4 scenarios: valid
+  handshake/credit/PONG exits 0; missing PONG, wrong nonce and plugin ERROR exit non-zero;
+  mock plugin on a private `OMM_PIPE_NAME` pipe, no OBS). CTest runs 2 tests. The handshake
+  order is app-first: the app/server creates the pipe and sends its app `HELLO` first; the
+  plugin client rejects any first frame that is not `HELLO`, validates the app `HELLO`, then
+  sends plugin `HELLO`, `CREDIT(8)`, periodic `STATUS` and answers `PING` with `PONG`. The
+  Phase 0 property dialog shows version/connection/
   buffer/underrun/overflow status, and the test client is a C++ throwaway
   (`plugin/tools/tone_client.cpp`) rather than a Rust example.
   Playout timestamps derive from the resynchronizable 100 Hz `PlayoutClock` (`next_tick`),
@@ -578,17 +596,21 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
   `cancel_event` + `CancelIoEx` without closing handles; overlapped awaits cancel their
   specific `OVERLAPPED` and wait `GetOverlappedResult(..., TRUE)` before returning; writer
   failures cancel instead of closing. `source_destroy` signals stop, cancels, joins the
-  receiver and playout threads, then releases/closes. `plugin-tone.exe` runs a concurrent
-  reader draining/validating plugin `HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR`, uses `CREDIT`
-  frames for flow control (2 s timeout), sends `PING` and validates `PONG`, cancels/joins
-  cleanly before closing, and supports 15 s default through 300 s (verified against a mock
-  plugin for 5 s and 60 s: 6000 packets/6000 CREDIT/59 STATUS/1 PONG).
+  receiver and playout threads, then releases/closes. `plugin-tone.exe` plays the app side
+  (app `HELLO` first), runs a concurrent reader draining/validating plugin
+  `HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR`, uses `CREDIT` frames for flow control (2 s
+  timeout), sends `PING`, and **requires at least one matching `PONG`** (750 ms wait at the
+  end; a missing or mismatched `PONG`, plugin `ERROR`, credit/timeout, write or reader
+  failure exits non-zero), cancels/joins cleanly before closing, and supports 15 s default
+  through 300 s (verified against a mock plugin for 5 s and 60 s: 6000 packets/6000 CREDIT/59
+  STATUS/1 PONG). `OMM_PIPE_NAME` overrides the pipe name for tests.
 - Source data: fixed buffers only (~31 KB ring + planar arrays); no OBS settings; two
   threads started in `create`:
   - **Receiver thread:** loop: `CreateFileW` on the pipe (GENERIC_READ|GENERIC_WRITE,
     `OPEN_EXISTING`, no sharing; 500 ms first retry, then 1 s; wait interruptible by
-    stop event) -> verify server image -> handshake as above (read app `HELLO`/`STATE`
-    with a 2 s timeout; validate protocol/format) -> read loop parsing frames into the
+    stop event) -> verify server image -> handshake as above (read app `HELLO` first with a
+    2 s timeout; reject any first frame that is not `HELLO`; validate protocol/format; the
+    playout thread then sends plugin `HELLO`/`CREDIT(8)`) -> read loop parsing frames into the
     ring, updating connection/status, recording `PING` nonce for the playout thread's
     `PONG`, handling `STATE`/`ERROR`; on any error/EOF/timeout: log transition once,
     reset ring/credits/streaming state, close handle, retry. Never writes to the pipe
@@ -602,8 +624,8 @@ UI/core commands -> Engine -> AudioCommand -> mixer thread (MixerCore + ring)
     `format = AUDIO_FORMAT_FLOAT_PLANAR`, `samples_per_sec = 48000`,
     `timestamp = base_ns + emitted_frames * 1_000_000_000 / 48000` (monotonic 48 kHz
     grid derived from emitted tick count, never per-tick wall-clock jitter). This thread
-    is also the sole pipe writer: sends plugin `HELLO` on a new connection, `CREDIT(8)`
-    once app `HELLO` is validated, `CREDIT(1)` per popped packet, `PONG` for the latest
+    is also the sole pipe writer: sends plugin `HELLO` and `CREDIT(8)` once the app `HELLO`
+    is received and validated (the app sends its `HELLO` first), `CREDIT(1)` per popped packet, `PONG` for the latest
     `PING`, `STATUS` ~1 Hz; all writes non-blocking/bounded so a full pipe never stalls
     the audio tick (on failure it cancels the connection; receiver reconnects).
 - `destroy`: signal stop, cancel pending overlapped I/O, join the receiver and playout
@@ -1082,8 +1104,9 @@ fallback and the app states when the plugin route has no signal.
   input untouched, failure messages).
 - **Plugin C++ host tests (CTest, no OBS runtime):** frame parser edge cases, version
   constant reported in HELLO, ring prefill/underrun/overflow/drop-oldest, credit
-  returns, silence fill, timestamp grid, `STATE.streaming` gating, PING/PONG; optional
-  mock pipe server test for connect/handshake/reconnect/mismatch. CI builds plugin
+  returns, silence fill, timestamp grid, `STATE.streaming` gating, PING/PONG; mock pipe
+  integration test for connect/app-first handshake/credit/PONG/error paths (delivered in
+  Phase 0 as `plugin-pipe-tests.exe`, CTest target `plugin_pipe_tests`). CI builds plugin
   debug/release against OBS 33 headers and runs these.
 - **Live E2E (OBS 33.0.3 on this PC; Phase 0 spike and Phase 4):** Phase 0 spike done
   2026-12-22 (tone recorded by portable OBS 33.0.3 over the pipe with no WASAPI/cable path;
@@ -1179,8 +1202,20 @@ ABI/protocol findings.
       host targets build when OFF); `plugin/build.ps1` flags `-HostTestsOnly` and
       `-StubObsImportLib`, runs CTest; CI `plugin` job (windows-latest, OBS 33.0.3 headers,
       stub `obs.lib`) builds DLL + tone + tests and runs CTest. Verified locally: host-only
-      build, full OBS 33 build via installed `obs.dll`, stub-OBS build, CTest 1/1, dumpbin
-      symbol check.
+      build, full OBS 33 build via installed `obs.dll`, stub-OBS build, dumpbin symbol check.
+- Round-2 hardening (2026-12-22, delivered): handshake order documented and enforced as
+      app-first (app/server creates the pipe and sends app `HELLO` first; plugin rejects a
+      non-`HELLO` first frame, validates the app `HELLO`, then sends plugin `HELLO` +
+      `CREDIT(8)` + periodic `STATUS` and answers `PING` with `PONG`); `plugin-tone.exe`
+      now requires at least one matching `PONG` (750 ms wait at reader stop/end) and fails
+      non-zero on missing/mismatched `PONG`, plugin `ERROR`, credit/timeout, write or reader
+      failure; `OMM_PIPE_NAME` env override added for tests (default pipe unchanged); new host
+      pipe integration test `plugin/tests/pipe_integration_tests.cpp` →
+      `plugin-pipe-tests.exe`, CTest target `plugin_pipe_tests` (valid handshake/credit/PONG
+      exits 0; missing PONG, wrong nonce, plugin ERROR exit non-zero; unique
+      `OMM_PIPE_NAME` pipe, no OBS). CTest now runs **2 tests** (`plugin_tests` +
+      `plugin_pipe_tests`); host-only, full OBS 33, and stub-OBS builds verified with CTest
+      2/2.
 
 **Phase 1 — `AudioSink` + IPC core (~1.5-2.5 days).**
 - [ ] `src/plugin/` protocol + server (ACL, accept, handshake carrying spoken
@@ -1281,8 +1316,9 @@ ABI/protocol findings.
 
 **Phase 0 proof delivered 2026-12-22** (plugin + tone client in `plugin/`, verified E2E on
 portable OBS 33.0.3, 26 ms plugin-internal handshake→output latency; host tests
-`plugin-tests.exe` 1175 checks via CTest and CI `plugin` job with stub `obs.lib`; see
-§5.12). F-01 is
+`plugin-tests.exe` 1175 checks plus pipe integration `plugin-pipe-tests.exe` 4 scenarios,
+CTest 2 tests, app-first handshake, `plugin-tone` requires a matching PONG; CI `plugin` job
+with stub `obs.lib`; see §5.12). F-01 is
 **not complete**: every remaining check below depends on Phases 1–4 and is still open.
 
 - [ ] `AudioSink` abstraction: `CableSink` unchanged, `PluginSink` (100 Hz, 480-frame

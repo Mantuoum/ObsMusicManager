@@ -170,7 +170,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             bullet(k, pv, "Import files or folders", "In the Library panel press Import or Import folder, or drag files/folders onto the window. Folders scan recursively; only the path reference is stored in config/library.json and audio streams from that location \u{2014} files are never copied or moved. Supported: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF, MP4/MKV audio (no Opus). Duplicates skipped."),
             bullet(k, pv, "Add URL (YouTube)", "Paste a video URL into Add URL for one track, or a playlist URL to expand it into one track per video (up to 300, duplicates skipped). Long resolves run as background jobs shown in the status bar."),
             bullet(k, pv, "yt-dlp auto-installs", "YouTube tracks are resolved with the external yt-dlp tool. Settings \u{2192} YouTube can install the official Windows release to config/tools/yt-dlp.exe automatically, or use yt-dlp on your PATH, beside the app, or at the path you set. Audio is streamed directly, never downloaded in full."),
-            bullet(k, pv, "Cover art", "Covers load lazily in the background: embedded art or folder/stem images for local files, and YouTube thumbnails for links. A neutral music placeholder shows until a cover is ready."),
+            bullet(k, pv, "Cover art", "Covers load lazily in the background: embedded art or folder/stem images for local files, and YouTube thumbnails for links. A temporary placeholder shows while a cover loads; when no real art exists, a deterministic showcase gradient is shown instead (generated on demand, never saved to the cover cache)."),
         ],
     );
 
@@ -181,7 +181,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         "Playlists & scenes",
         vec![
             bullet(k, pv, "One playlist per scene", "Every OBS scene gets its own playlist automatically \u{2014} just add tracks to it. There is nothing to create, assign or delete. The playlist is always named after its OBS scene. A scene whose playlist is empty stays silent."),
-            bullet(k, pv, "Edit the playlist", "The Scene Playlist panel shows the playlist of the selected scene. Choose what happens when the scene becomes active: Fresh track, Resume where it left off, or Restart playlist. Shuffle / Ordered and Paused live in the transport bar; the Pause/Play icon in the transport shows the paused state."),
+            bullet(k, pv, "Edit the playlist", "The Scene Playlist panel shows the playlist of the selected scene. Choose what happens when the scene becomes active: Fresh track, Resume where it left off, or Restart playlist. Shuffle / Ordered and the Play/Pause control live in the transport bar; its icon reflects the paused state, and there is no separate paused toggle or badge."),
             bullet(k, pv, "Add, reorder, remove", "Drag library tracks (or the current multi-selection) onto the Scene Playlist panel to add them, and drag playlist items to reorder them (the \u{2191}/\u{2193} buttons still work). Keyboard users can reorder a selected playlist item with Alt+\u{2191} / Alt+\u{2193} in both List and Box views. Remove an item with \u{00d7}, or select it and press Delete (removes it from the playlist only; the library track stays). The same track can live in any number of playlists."),
             bullet(k, pv, "Select & clear", "Click an item in Scene Playlist to select/highlight it; click empty space in the panel or press Esc to clear the selection. Clicking empty space in Library or pressing Esc clears the library selection too."),
             bullet(k, pv, "Shuffle & Ordered", "Shuffle uses a bag: every item plays once per cycle, and across a cycle boundary the track just played never comes next (unless it is the only item). Ordered plays the list top to bottom and wraps around."),
@@ -216,7 +216,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
             bullet(k, pv, "Select and maximize a pane", "Click a pane to select it \u{2014} its header shows an accent highlight. Press the fullscreen shortcut (default ~, the unshifted backquote key) or Docks \u{2192} Fullscreen selected pane to maximize it and press it again to restore the split."),
             bullet(k, pv, "Rearrange docks", "Drag a pane header (the grip and title area) onto another pane\u{2019}s edge to split beside it, or onto its middle to swap. The accent preview shows where it will land. Panes never shrink below 220 px."),
             bullet(k, pv, "Resize & persistence", "Drag the dividers to resize; double-click a divider to reset it to 50/50. The layout is saved to config/dock_layout.json and restored on launch. Docks \u{2192} Reset docks rebuilds the default layout of the active workspace preset (OMM_UI_LAYOUT=v1..v4, default v2: Scenes | Scene Playlist | Library)."),
-            bullet(k, pv, "Menus & shortcuts", "File \u{2192} Settings, Help, Keyboard shortcuts (default F2), Exit. Docks \u{2192} Reset docks, Fullscreen selected pane. File \u{2192} Help (or F1) opens this Guide. File \u{2192} Keyboard shortcuts lets you click Change and record a new shortcut for any action, toggle the global shortcut, or reset defaults. Media keys are fixed (Media Play/Pause, Next, Previous). The pane fullscreen default is the backquote/`~` key (unshifted)."),
+            bullet(k, pv, "Menus & shortcuts", "File \u{2192} Settings, Help, Keyboard shortcuts (default F2), Exit. Docks \u{2192} Reset docks, Fullscreen selected pane. File \u{2192} Help (or F1) opens this Guide. File \u{2192} Keyboard shortcuts lets you click Change and record a new shortcut for any action, toggle the global shortcut, or reset defaults. Media keys are fixed (Media Play/Pause, Next, Previous). The pane fullscreen default is the backquote/`~` key (unshifted). Shortcuts with Ctrl, Alt or Super and standalone function keys (F1 Help, F2 Keyboard shortcuts, etc.) still work while typing in a field; plain keys such as Space and letters stay with the text field."),
             bullet(k, pv, "Keyboard controls", "Tab moves focus between controls. Enter or Space activates the focused control, including Settings tabs, theme cards, Playback scene-entry options and custom rows. Delete removes selected Library tracks (after confirmation) or the selected Scene Playlist item. Arrow keys move between Settings tabs and between the Playback scene-entry options. Esc cancels shortcut recording, closes menus and dialogs, or goes back."),
             bullet(k, pv, "Background & tray", "Closing the window hides it to the system tray when \u{201c}Minimize to tray when closing\u{201d} is on in Settings \u{2192} Appearance: playback keeps running, the configurable global Play/Pause shortcut (default Ctrl+Alt+P) and the media keys still play/pause and skip while hidden, and the tray menu brings the window back, pauses/resumes or exits. File \u{2192} Exit and the Quit shortcut (default Ctrl+Q) always quit completely."),
             bullet(k, pv, "Status bar & log", "The bottom bar shows OBS, scene, audio device, active jobs and the last log line. Press Log for the last 200 lines in the Log dialog, or Settings to jump to configuration."),
@@ -321,7 +321,7 @@ fn action_description(action: ShortcutAction) -> &'static str {
 /// One editable action row on the Keyboard shortcuts screen: label/description on the left,
 /// current keycap (or recording prompt), optional global enable switch and Change button.
 fn shortcut_action_row(s: &AppState, action: ShortcutAction, k: &Kit, p: &Pal) -> El {
-    let sc = &s.snap().settings.shortcuts;
+    let sc = &s.settings().shortcuts;
     let slug = action_slug(action);
     let recording = s.recording_shortcut == Some(action);
     let enabled = sc.is_enabled(action);
@@ -394,7 +394,7 @@ fn shortcut_action_row(s: &AppState, action: ShortcutAction, k: &Kit, p: &Pal) -
                             return;
                         }
                         // Enabling uses the same conflict rules as recording a shortcut.
-                        let shortcuts = s.snap().settings.shortcuts.clone();
+                        let shortcuts = s.settings().shortcuts.clone();
                         let binding = shortcuts
                             .binding(ShortcutAction::GlobalPlayPause)
                             .trim()
@@ -517,7 +517,7 @@ pub fn shortcuts_view(s: &AppState, k: &Kit, p: &Pal) -> El {
                 .key("shortcuts-open-help"),
         );
 
-    let sc = &snap.settings.shortcuts;
+    let sc = &s.settings().shortcuts;
     let global_enabled = sc.global_play_pause_enabled;
     let global_display = shortcut_display(s, ShortcutAction::GlobalPlayPause);
     let playback_hint = if !global_enabled {

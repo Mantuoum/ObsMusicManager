@@ -18,13 +18,15 @@ fn save_obs(s: &mut AppState, tx: &mut Tx) -> bool {
         }
         Ok(p) => p,
     };
-    let mut st = s.snap().settings.clone();
-    st.obs_host = s.obs_host.text.trim().to_string();
-    st.obs_port = port;
-    st.obs_password = s.obs_password.text.clone();
-    st.obs_source_name = s.obs_source.text.trim().to_string();
-    st.normalize();
-    s.send(Command::UpdateSettings(Box::new(st)));
+    let host = s.obs_host.text.trim().to_string();
+    let password = s.obs_password.text.clone();
+    let source = s.obs_source.text.trim().to_string();
+    s.update_settings(move |st| {
+        st.obs_host = host;
+        st.obs_port = port;
+        st.obs_password = password;
+        st.obs_source_name = source;
+    });
     true
 }
 

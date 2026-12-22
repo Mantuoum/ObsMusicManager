@@ -123,6 +123,8 @@ impl Widths {
     pub const DIALOG_SM: f32 = 440.0;
     pub const DIALOG_LOG_W: f32 = 760.0;
     pub const PLAYLIST_ON_ENTER: f32 = 210.0;
+    /// Left indent of the ungrouped header matching the group toggle's disclosure chevron.
+    pub const GROUP_INDENT: f32 = 11.0;
 }
 
 /// Base line height (points) of item text at 100% scale; matches rune-kit's `ui_medium`

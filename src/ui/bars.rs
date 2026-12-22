@@ -3,7 +3,7 @@
 use rune::{col, el, icon, row, text, Cursor, El, Tx};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButtonVariant, Kit, SegmentedControl,
-    SegmentedLook, Slider, Spinner,
+    SegmentedLook, Slider, Spinner, State,
 };
 
 use super::theme::{Heights, Pal, Radius, Space, Widths};
@@ -217,8 +217,10 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         );
 
     // Row 2: controls.
+    let mode_enabled = active_pl.is_some();
     let mode = active_pl.map(|pl| pl.mode).unwrap_or(PlaybackMode::Shuffle);
     let mode_idx = if mode == PlaybackMode::Ordered { 1 } else { 0 };
+    let mode_selected = if mode_enabled { Some(mode_idx) } else { None };
     let mode_pick_id = active_id;
     // Selected segment: accent fill with a high-contrast ink (dark blue on light themes so
     // latte stays readable; bg ink on dark themes). Unselected/hovered inks stay legible on the
@@ -236,13 +238,14 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         inactive_ink: p.muted,
         flat: true,
     };
-    let mode_seg = SegmentedControl::new(&["Shuffle", "Ordered"], Some(mode_idx))
+    let mut mode_builder = SegmentedControl::new(&["Shuffle", "Ordered"], mode_selected)
         .label("Playlist mode")
         .look(mode_look)
         .fit()
         .segment_active_tint(0, mode_fill, mode_ink)
-        .segment_active_tint(1, mode_fill, mode_ink)
-        .on_pick(move |s: &mut AppState, i, _| {
+        .segment_active_tint(1, mode_fill, mode_ink);
+    if mode_enabled {
+        mode_builder = mode_builder.on_pick(move |s: &mut AppState, i, _| {
             if let Some(id) = mode_pick_id {
                 let mode = if i == 1 {
                     PlaybackMode::Ordered
@@ -251,9 +254,16 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 };
                 s.send(Command::SetPlaylistMode { id, mode });
             }
-        })
-        .build(k)
-        .key("transport-mode");
+        });
+    } else {
+        // Offline / no active playlist: visibly disabled and non-interactive (no selected
+        // segment, dimmed segments, aria-disabled).
+        mode_builder = mode_builder
+            .aria_disabled(true)
+            .segment_state(0, State::Disabled)
+            .segment_state(1, State::Disabled);
+    }
+    let mode_seg = mode_builder.build(k).key("transport-mode");
 
     let playing = pb.state == PlayState::Playing;
     let (play_icon, play_label) = if playing {
@@ -306,10 +316,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .key("transport-next"),
         );
 
-    let vol = s
-        .volume_drag
-        .unwrap_or(snap.settings.volume)
-        .clamp(0.0, 1.0);
+    let vol = s.volume_drag.unwrap_or(s.settings().volume).clamp(0.0, 1.0);
     let vol_slider = Slider::new("volume", vol)
         .range(0.0..=1.0)
         .label("Volume")
@@ -318,7 +325,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
         .on_change(|s: &mut AppState, v, done| {
             let v = v.clamp(0.0, 1.0);
             s.volume_drag = Some(v);
-            s.send(Command::SetVolume(v));
+            s.set_volume(v);
             if done {
                 s.volume_drag = Some(v);
             }
@@ -481,11 +488,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
         );
     }
 
-    let last_log = snap
-        .logs
-        .last()
-        .map(|l| format!("Last log: {}: {}", l.level, l.text))
-        .unwrap_or_else(|| "No log lines yet".to_string());
+    let last_log = last_log_ticker(&snap.logs);
     bar = bar.child(
         el().key("status-log-wrap")
             .grow(1.0)
@@ -526,6 +529,25 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
                 .key("open-settings"),
         );
     bar
+}
+
+/// Status-bar ticker text for the newest log line: omits the internal `info` level label and
+/// gives warning/error/debug lines readable prefixes instead of raw lowercase keys.
+fn last_log_ticker(logs: &[LogLine]) -> String {
+    match logs.last() {
+        None => "No log lines yet".to_string(),
+        Some(line) => format!("Last log: {}", friendly_log_line(line)),
+    }
+}
+
+fn friendly_log_line(line: &LogLine) -> String {
+    let level = line.level.trim().to_ascii_lowercase();
+    match level.as_str() {
+        "warn" | "warning" => format!("Warning: {}", line.text),
+        "error" | "err" => format!("Error: {}", line.text),
+        "debug" | "trace" => format!("Debug: {}", line.text),
+        _ => line.text.clone(),
+    }
 }
 
 /// Modal overlay listing the most recent log lines from the snapshot.
@@ -596,4 +618,48 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
         .footer(footer)
         .child(list)
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(level: &str, text: &str) -> LogLine {
+        LogLine {
+            level: level.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn status_ticker_hides_internal_info_level_and_labels_warnings_and_errors() {
+        assert_eq!(last_log_ticker(&[]), "No log lines yet");
+        assert_eq!(
+            last_log_ticker(&[line("info", "Playing: Neon Skyline")]),
+            "Last log: Playing: Neon Skyline"
+        );
+        assert_eq!(
+            last_log_ticker(&[
+                line("info", "old"),
+                line(
+                    "warn",
+                    "Waiting for OBS at 127.0.0.1:4455 (retrying\u{2026})"
+                ),
+            ]),
+            "Last log: Warning: Waiting for OBS at 127.0.0.1:4455 (retrying\u{2026})"
+        );
+        assert_eq!(
+            last_log_ticker(&[line("ERROR", "Could not connect")]),
+            "Last log: Error: Could not connect"
+        );
+        assert_eq!(
+            last_log_ticker(&[line("debug", "Resolve attempt 2")]),
+            "Last log: Debug: Resolve attempt 2"
+        );
+        // Unknown levels never leak raw internal keys into the ticker.
+        assert_eq!(
+            last_log_ticker(&[line("custom", "hello")]),
+            "Last log: hello"
+        );
+    }
 }

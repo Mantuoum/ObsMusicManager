@@ -82,6 +82,36 @@ $scenes = @(
         Scene = 'demo-log'
         Keys = @('log-dialog-layer', 'log-dialog-dialog', 'log-lines')
         Absent = @()
+    },
+    @{
+        Scene = 'demo-settings-audio'
+        Keys = @('settings-tab-audio', 'settings-audio', 'audio-device-card', 'audio-volume-card', 'audio-preview-card', 'audio-refresh-devices', 'set-device-trigger', 'settings-preview-device-trigger', 'settings-volume-slider', 'settings-volume-label', 'settings-preview-volume-slider', 'settings-preview-volume-label')
+        Absent = @()
+    },
+    @{
+        Scene = 'demo-settings-about'
+        Keys = @('settings-tab-about', 'settings-about', 'about-app-card', 'about-credits-card', 'about-repo-url', 'about-open-repo', 'about-open-help', 'about-open-obs')
+        Absent = @()
+    },
+    @{
+        Scene = 'demo-help'
+        Keys = @('screen-help', 'help-scroll', 'help-open-shortcuts', 'help-open-settings')
+        Absent = @('shortcut-rows', 'shortcuts-play-toggle')
+    },
+    @{
+        Scene = 'demo-confirm'
+        Keys = @('confirm-remove-tracks-dialog', 'confirm-remove-tracks-layer', 'confirm-remove-tracks-scrim', 'screen-main')
+        Absent = @('confirm-delete-theme-dialog', 'confirm-delete-group-dialog')
+    },
+    @{
+        Scene = 'demo-custom-theme'
+        Keys = @('settings-tab-appearance', 'settings-appearance', 'theme-card-graphite', 'theme-card-ocean-custom', 'theme-custom-themes', 'theme-custom-row-ocean-custom', 'theme-delete-ocean-custom')
+        Absent = @('theme-delete-graphite', 'theme-delete-latte')
+    },
+    @{
+        Scene = 'demo-toast-warning'
+        Keys = @('toast', 'toast-close', 'toast-message')
+        Absent = @()
     }
 )
 $sizes = @('1280x800', '960x600')

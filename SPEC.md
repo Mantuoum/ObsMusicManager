@@ -83,11 +83,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   UI-originated device call is a short-lived worker task (`omm-list-output-devices`) around
   `audio::list_output_devices()` for the Settings device picker; the device list loads
   lazily when Settings → Audio is first opened (or **Refresh devices** is pressed), never in
-  the background at startup. Core resolves the selected
+  the background at startup (the core itself still resolves the selected output device and
+  the CABLE capture endpoint once during bootstrap, below). Core resolves the selected
   output device's friendly name on `omm-devices` (`InternalEvent::OutputDeviceResolved`), and
   theme palettes are resolved in memory (single-source built-in palette table in `api.rs`).
-  At startup the UI uses `CoreHandle`'s `Condvar`-based `wait_for_first_snapshot` (bounded,
-  400 ms) instead of busy-polling for the engine's first real publish.
+  **Early startup settings:** `Engine::bootstrap` loads and normalizes `settings.json` and
+  publishes it on a `Condvar`-backed `StartupSettingsSlot` immediately, before spawning
+  workers or enumerating audio devices; the UI reads `CoreHandle::startup_settings(400 ms)`
+  so `start_minimized` is honoured even if COM/device enumeration is slow. `CoreHandle`'s
+  `Condvar`-based `wait_for_first_snapshot` (bounded) remains available for the first real
+  snapshot instead of busy-polling.
 - The UI thread MUST NOT block on disk, network, yt-dlp, cover decoding or device calls.
 - The core engine thread owns library, playlists, settings, runtime state; uses one crossbeam
   `select!` over commands, internal events and a 250 ms tick; publishes a snapshot after
@@ -117,7 +122,13 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     read (no audio packets decoded), so durations are real for all supported formats.
   - **Output device lookup (`omm-devices`):** changing `settings.output_device` sends
     `AudioCommand::SetDevice` and resolves the friendly name on a worker; the result updates
-    `settings.output_device_name` only if the selection did not change meanwhile.
+    `settings.output_device_name` only if the selection did not change meanwhile. At
+    bootstrap the engine still runs blocking device setup once before the loop: fresh
+    settings auto-select the CABLE render device (`find_cable_render_device`), output
+    devices are enumerated once (`audio::list_output_devices`) to fill the output name,
+    `SetDevice`/`SetVolume` are sent, and the CABLE capture endpoint
+    (`find_capture_device`) is resolved once for the OBS worker; only the Settings → Audio
+    picker's device list is lazy.
   - **yt-dlp resolves (`omm-yt-resolve`), covers (`omm-cover`)** and the yt-dlp installer
     report through their own internal events; the engine never blocks on them.
   - **Library preview (`ensure_preview_audio`, preview source):** `Command::PreviewTrack(id)`
@@ -130,8 +141,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     `StopPreview` shuts the preview mixer down (`Shutdown`) and clears `Snapshot.preview`
     (`PreviewView { track_id, title, state: PlayState }`); `SetPreviewVolume(v)` clamps
     finite `0..=1`, updates an active preview live and persists `settings.preview_volume`.
-    Preview audio/source events are matched by preview voice token / source generation and
-    never touch the main audio view or OBS/main playback; natural end/stop/failure clears
+    Preview audio events arrive as `InternalEvent::PreviewAudio { session, event }`; the
+    engine bumps `preview_audio_session` each time `ensure_preview_audio` spawns a fresh
+    preview mixer (voice tokens reset to 0 per mixer), so stale events from an older
+    session are ignored even if a token repeats; within a session events are matched by
+    preview voice token / source generation. They never touch the main audio view or
+    OBS/main playback; natural end/stop/failure clears
     the preview and tears down its workers so idle footprint is unchanged. Removing the
     previewed track stops preview; changing `settings.preview_device` stops an active
     preview and the next preview starts on the new endpoint.
@@ -223,6 +238,17 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     out, then new fades in); a natural track end has no active voice, so the next track
     simply fades in over `ms`. `Seek`, device changes, failed-track skips and `Next`/`Prev`
     from a held paused voice never fade (immediate `Play`); a paused start ignores fades.
+- **Fade-safe source cancellation** (`src/core/engine.rs`): the outgoing source must keep
+  decoding while the mixer fades it out, so the engine defers its cancellation instead of
+  setting the token eagerly. `defer_cancel` pushes `(deadline, token)` onto
+  `deferred_cancels` (fade length + a 50 ms `FADE_CANCEL_GUARD`);
+  `release_voice(Some(ms > 0))` (an unpaused `Transition`) and `silence_voice(Some(ms > 0))`
+  (`FadeOut`) defer, while `start_track` passes `None` for paused/instant starts. `on_tick`
+  calls `process_deferred_cancels(now)` and cancels expired entries. Immediate replacement
+  (`Play`), `Stop`/`Cut`/`ms == 0`, `Seek`, device changes, `DeviceError`, shutdown and
+  `Drop` flush and cancel pending deferred tokens at once; Library preview cancellation
+  stays immediate. Tests drive deadlines with an explicit `process_deferred_cancels(now)`
+  (no sleeps).
 - **One playlist per scene**: the engine calls
   `core::playlists::ensure_scene_playlist` for every scene reported by the OBS worker
   (`Scenes`/`CurrentScene` events). A newly discovered scene gets exactly one playlist
@@ -235,7 +261,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `SourceEvent::Failed` then `End`; dropping the receiver stops the thread. `start_ms`
   skips decoded frames (resume/seek). The engine stores a fresh cancellation token per
   main/preview voice and sets it on stop/replace/device change/failure/preview stop or
-  replace; a cancelled stream stops promptly and quietly (`End`, no `SourceEvent::Failed`,
+  replace (main-voice cancellation is deferred for fade crossfades as described above;
+  preview cancellation is immediate); a cancelled stream stops promptly and quietly (`End`, no `SourceEvent::Failed`,
   no failure toast). Bounded-channel sends use `send_timeout` polling so a blocked send
   stops promptly on cancellation or receiver drop. On Windows, yt-dlp pipe reads poll
   `PeekNamedPipe` (5 ms) checking the token so a stalled child cannot pin the decoder
@@ -465,7 +492,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     `Crossfade` with `scene_transition_ms > 0` → sequential fade: the old voice fades out
     over `ms` (unless it was held paused — then it is cut/dropped silently instead of
     woken), then the new voice starts and fades in over `ms`; a silent target (empty /
-    paused / no playable item) fades the old voice out to silence. The `Cut`/`Crossfade`
+    paused / no playable item) fades the old voice out to silence. During a crossfade the
+    outgoing voice's source keeps decoding until the fade ends (deferred cancellation; §3).
+    The `Cut`/`Crossfade`
     choice controls OBS scene switches; Play/Pause and track-change fades use the
     `pause_crossfade`/`track_crossfade` toggles sharing the same duration (§3).
   - A replaced voice never emits `TrackEnded`; a second scene switch during a fade replaces
@@ -622,7 +651,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   - `Widths`: settings nav/content, fields, selects, theme cards (`THEME_CARD` 168 so names
     like "Ocean Custom" fit and cards wrap 3+3 at 960 px), sliders, time/duration, index,
     help columns, status log, toast max (560), icon-button hit targets (26 px),
-    `CAPTION_BUTTON` 40, `DIALOG_SM` 440, `DIALOG_LOG_W` 760, `PLAYLIST_ON_ENTER` 210.
+    `CAPTION_BUTTON` 40, `DIALOG_SM` 440, `DIALOG_LOG_W` 760, `PLAYLIST_ON_ENTER` 210,
+    `GROUP_INDENT` 11 (ungrouped header indent matching the group disclosure chevron).
 - **Item scaling (`ItemScale` / `ItemMetrics`).** One shared `settings.item_scale` chooses
   **Small / Mid / Large** (default **Mid**; serialized `small`/`mid`/`large`; factors
   0.85 / 1.0 / 1.25) for both the Library and Scene Playlist panels together.
@@ -744,7 +774,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   resume; there is no separate paused toggle); the transported Play/Pause icon shows the
   state. Play is disabled when the active playlist has no tracks to play. The selected
   Shuffle/Ordered segment has a high-contrast accent fill with inverse text (light palettes
-  use the `accent_text` fill). No paused badge. When `playback.last_error` is set, the
+  use the `accent_text` fill). When no scene playlist is active (`active_playlist_id` is
+  `None`), the Shuffle/Ordered segmented control is built with no selected segment, both
+  segments `State::Disabled`, `aria_disabled(true)` and no pick handler, so it renders and
+  behaves disabled in the offline/empty state; active playlists behave normally. No paused
+  badge. When `playback.last_error` is set, the
   error chip shows "Playback error" with the full text in its tooltip/aria label and opens
   the Log on click or Enter/Space.
 - **Toasts**: transient notifications float at the top-right below the titlebar,
@@ -772,7 +806,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   already used locally, is rejected with the inline error and the setting stays off).
   Changes save immediately via `UpdateSettings`; `ShortcutSettings::normalize` stores valid
   bindings in canonical form and the UI shortcut code delegates parsing/formatting to the
-  API helpers.
+  API helpers. While a text field is focused, configured shortcuts whose binding carries a
+  command modifier (Ctrl/Alt/Super) or is a standalone non-text key (`F1`–`F24`,
+  `Print Screen`) still fire; plain typing keys (Space, letters, backquote, Delete) stay
+  blocked for that field. This guard (`ui/shortcuts.rs::binding_allowed_while_editing`)
+  applies to Quit, Settings, Help and Keyboard shortcuts.
   The global Play/Pause shortcut is registered at runtime with
   `AppHandle::register_shortcut`/`unregister_shortcut` (headless runs skip OS hooks);
   registration errors appear on the shortcuts screen and as an error toast. Hardware
@@ -799,8 +837,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   no shortcut recording; configurable shortcuts keep precedence; the selected pane decides
   when both selections exist.
 - **Status bar** (`Heights::STATUS`): OBS status, current scene, audio device + health,
-  active jobs, last log line prefixed `Last log:` (or `No log lines yet`), Log button
-  (dialog titled "Log" with the last ~200 lines, padded body, full lines wrap), Settings button. While
+  active jobs, last log line prefixed `Last log:` (or `No log lines yet`) rendered by a
+  friendly formatter (`friendly_log_line`): the internal `info` level label is omitted and
+  `warn`/`error`/`debug`/`trace` become `Warning: …` / `Error: …` / `Debug: …` (raw lowercase
+  level keys are never shown; the Log dialog still renders uppercase level labels), Log
+  button (dialog titled "Log" with the last ~200 lines, padded body, full lines wrap), Settings button. While
   connected the OBS status reads `OBS connected · WebSocket {version}` — the obs-websocket
   version from the Hello frame, not the OBS Studio version. The
   status button, dialog title and Help all call it the Log.
@@ -820,7 +861,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   rows — click or Enter/Space; arrow keys move between choices; Cut/Crossfade + shared
   duration slider 0–2000 ms, default 500 ms; **Play / Pause** crossfade switch and **Track
   changes** crossfade switch, both default on; 0 ms disables fades / scene switches cut
-  immediately), YouTube (yt-dlp path field, auto-install button + progress/result),
+  immediately), YouTube (yt-dlp path field, **Install yt-dlp** / **Reinstall yt-dlp**
+  button + progress/result),
   Appearance (theme cards for the five built-ins plus custom themes, each showing a single
   display title — no id subtitle; all theme cards are equal height (fixed `Heights::BUTTON_SM`
   title row); custom themes are also listed in a **Custom themes** list below the cards with
@@ -842,6 +884,18 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   periodic snapshots update only an unfocused draft whose saved setting actually changed,
   and focused drafts are never overwritten (the baseline still advances), so multi-field
   edits in progress are not wiped by playback/retry snapshots.
+  **Optimistic settings overlay:** while a settings change is in flight the UI reads
+  `AppState::settings()`, which returns `pending_settings: Option<PendingSettings { settings, at }>`
+  when present, else the snapshot settings. `AppState::update_settings(f)` composes `f` on
+  top of the current optimistic settings, normalizes, mirrors the engine rule that changing
+  `output_device` sets `output_device_selected = true`, stores the pending overlay and sends
+  `UpdateSettings`; `set_volume`/`set_preview_volume` update the overlay alongside
+  `SetVolume`/`SetPreviewVolume`, and theme choice, OBS save, yt-dlp path apply and shortcut
+  save/toggle compose through it. UI reads (Settings tabs, transport volume, shortcuts, Help
+  shortcuts, the minimize-to-tray close decision, library/playlist view and item scale) use
+  optimistic settings. The overlay clears when a snapshot matches it or after 1 s;
+  `load_demo` clears it. Rapid edits within one 200 ms poll window therefore compose instead
+  of overwriting each other.
 - **Lifecycle & shutdown**: `AppState::flush_and_shutdown` saves the dock layout and calls
   `CoreHandle::shutdown(2 s)` (`Command::Shutdown { ack }`) on every real quit path — File
   → Exit, Ctrl+Q/quit shortcut, window close when not hiding to tray, tray Exit, and
@@ -864,6 +918,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   warnings, views/covers/item scaling, built-in + custom themes, docks & pane fullscreen,
   configurable keyboard shortcuts, keyboard controls (including `Delete` for the selected
   Library tracks after confirmation or the selected Scene Playlist item), toasts and the Log.
+  Help copy matches the UI: cover placeholder then deterministic showcase gradient when no
+  real art exists (not disk-cached), Shuffle/Ordered and Play/Pause in the transport bar with
+  the Play/Pause icon showing paused state and no separate paused toggle/badge, and the
+  **Install yt-dlp** / **Reinstall yt-dlp** button labels.
 - **Tray**: colored app icon (32 px; the window/taskbar uses the same artwork), menu Show/Hide,
   Play/Pause, Exit; close-to-tray when `minimize_to_tray`.
 - **Covers**: lazy cover art for tracks in the Library and Scene Playlist panels in both
@@ -943,51 +1001,79 @@ in `plugin/` loads in portable OBS 33.0.3, registers `obs_music_manager_source`
 (`plugin 0.1.0, protocol 1, OBS 33.0.3`) and delivers a 440 Hz tone that OBS records with no
 WASAPI/cable path (OBS recording mean −15.1 dB / max −11.4 dB over 6 s; plugin-internal
 handshake→first-output latency 26 ms). The plugin is split into pure C++17 helpers
-(`protocol.h`, `ring.h`, `playout.h`) with host tests (`plugin-tests.exe`, 1175 checks via
-CTest: framing/validation, HELLO/STATE/AUDIO sanitization, ring prefill/underrun/overflow,
-playout cadence/stall resync); playout uses a resynchronizable 100 Hz clock and a
+(`protocol.h`, `ring.h`, `playout.h`) with host tests (`plugin-tests.exe`, 1175 checks) and
+a host named-pipe integration test (`plugin-pipe-tests.exe`, 4 scenarios: valid
+handshake/credit/PONG exits 0; missing PONG, wrong nonce and plugin ERROR exit non-zero;
+private `OMM_PIPE_NAME` pipe, no OBS); CTest runs 2 tests (`plugin_tests`,
+`plugin_pipe_tests`). The handshake is app-first (the app/server creates the pipe and sends
+its app `HELLO` first; the plugin client rejects any first frame that is not `HELLO`,
+validates the app `HELLO`, then sends its own `HELLO`, `CREDIT(8)`, periodic `STATUS` and
+answers `PING` with `PONG`); playout uses a resynchronizable 100 Hz clock and a
 high-resolution waitable timer (coarse fallback only), pipe lifetime cancels pending
 overlapped I/O (`CancelIoEx`) and joins threads before closing the handle, and
 `plugin-tone.exe` validates plugin HELLO/CREDIT/STATUS/PONG/ERROR concurrently with
-CREDIT-based flow control for runs up to 300 s. CI has a separate `plugin` job (OBS 33.0.3
-headers + stub `obs.lib`; builds DLL, tone client and tests; runs CTest). Phases 1–4 (app
-`PluginSink`/IPC server, route UI and OBS setup, app-managed installer, hardening/E2E) are
-still pending; the app plays only through the cable route.
+CREDIT-based flow control for runs up to 300 s, requiring at least one matching `PONG`
+(750 ms wait at the end) and exiting non-zero on a missing/mismatched `PONG`, plugin
+`ERROR`, credit/timeout, write or reader failure. CI has a separate `plugin` job (OBS
+33.0.3 headers + stub `obs.lib`; builds DLL, tone client, host tests and pipe integration
+test; runs CTest's 2 tests). Phases 1–4 (app `PluginSink`/IPC server, route UI and OBS
+setup, app-managed installer, hardening/E2E) are still pending; the app plays only through
+the cable route.
+
+The second Critic-fix round delivered: fade-safe source cancellation (outgoing sources keep
+decoding for the whole fade via deferred cancellation with a 50 ms guard, flushed
+immediately on instant changes/stop/seek/device change/error/shutdown; preview stays
+immediate), preview audio session tagging (`PreviewAudio { session, event }` ignores stale
+events from an older preview mixer), early startup settings publication
+(`CoreHandle::startup_settings`, 400 ms bounded; core still resolves output/capture devices
+at startup while only the Settings → Audio picker list stays lazy), an optimistic UI
+settings overlay (1 s timeout; rapid edits compose and mirror `output_device_selected`),
+function keys and command-modifier chords firing while a text field is focused
+(`binding_allowed_while_editing`; plain typing keys stay blocked), a friendly status ticker
+(`info` omitted, `Warning:`/`Error:`/`Debug:` prefixes, Log dialog still uppercase), a
+disabled non-interactive Shuffle/Ordered mode segment when no playlist is active, corrected
+Help copy (cover placeholder/showcase wording, Shuffle/Ordered + Play/Pause in the transport
+bar with the icon showing paused state and no separate paused toggle/badge, Install
+yt-dlp/Reinstall yt-dlp labels), the `Widths::GROUP_INDENT` token, expanded UI smoke
+coverage (17 scenes × 2 sizes = 34/34 runs), and F-01 Phase 0 hardening (app-first handshake
+obliging the app to send its HELLO first, `plugin-tone` requiring a matching PONG and
+accepting `OMM_PIPE_NAME`, and the 4-scenario pipe integration test alongside the
+1175-check host tests in CTest's 2 tests).
 Feature work follows the playbook in that file.
 
 ## 10. Settled decisions (do not re-litigate)
 
 | Decision | Detail |
 | --- | --- |
-| Audio transport | VB-Cable for the MVP; native OBS source plugin afterwards (F-01) behind the audio sink. Phase 0 proof delivered 2026-12-22 in separate GPL-2.0-or-later `plugin/` (verified E2E on OBS 33.0.3, not wired into the app); Phases 1–4 pending |
+| Audio transport | VB-Cable for the MVP; native OBS source plugin afterwards (F-01) behind the audio sink. Phase 0 proof delivered 2026-12-22 in separate GPL-2.0-or-later `plugin/` (verified E2E on OBS 33.0.3, not wired into the app); Phases 1–4 pending. Phase 0 CTest runs 2 tests: `plugin_tests` (1175 checks) and `plugin_pipe_tests` (4 pipe integration scenarios: valid handshake/credit/PONG exits 0; missing PONG, wrong nonce, plugin ERROR exit non-zero; private `OMM_PIPE_NAME` pipe, no OBS). The handshake is app-first: the app/server creates the pipe and must send its app `HELLO` first; the plugin client rejects any non-`HELLO` first frame, validates the app `HELLO`, then sends plugin `HELLO`, `CREDIT(8)`, periodic `STATUS` and answers `PING` with `PONG`. `plugin-tone.exe` requires at least one matching `PONG` (750 ms wait) and fails non-zero on missing/mismatched PONG, plugin ERROR, credit/timeout, write or reader failure; `OMM_PIPE_NAME` overrides the pipe name for tests |
 | OBS link & setup | `Connected` version is the **obs-websocket** version from the WebSocket Hello frame (not the OBS Studio version): status bar `OBS connected · WebSocket {version}`, Settings → OBS and Log `Connected to OBS (WebSocket {version})`, demo log `Connected to OBS (WebSocket 5.5.0)`; `SetupSource` ensures `Scene Music` is an **enabled** scene item in every scene, re-enabling an existing disabled item with `SetSceneItemEnabled` and reporting added/re-enabled/present counts + failures; `Disconnected` clears `obs.scenes`/`obs.current_scene` (stale scene cards and false LIVE badge disappear) while playback/`live_scene` continue, and reconnect repopulates |
 | Output device selection | Fresh/default settings (`output_device_selected: false`, `output_device: None`) auto-select the CABLE render endpoint when present; changing the output device in Settings → Audio marks `output_device_selected: true` (including choosing Windows default `None`) and persists across restarts; settings echoes/unrelated edits keep the flag; output must never fall back to speakers when a cable exists; schema v6 added `output_device_selected = false` (v1–v5 load with false) |
 | One playlist per scene | Every OBS scene always has exactly one auto-created exclusive playlist (name = trimmed scene, never renamed; no rename path or command; Shuffle, default on-enter, empty, not paused); no create/delete/assign/unbind/rename UI; empty = silence; legacy unbound playlists dropped on load; normalization sets name = scene |
 | On scene enter | Per-playlist option with all three choices; default = fresh track |
 | Paused playlist | Stays paused across scene switches until the user unpauses; `Next`/`Prev` and unpause/Play clear `paused`, while `Stop` and `Seek` preserve it; held voice silent (not consumed), pause/resume never emits `TrackEnded` |
 | Scene-switch transition | `Crossfade` default 500 ms (range 0–2000 ms) with `Cut` option; sequential fade old out then new in; scene-switch choice applies to OBS scene switches; held paused outgoing voice is cut/dropped silently; duration shared with pause/track crossfades |
-| Pause & track crossfades | Round 3: `pause_crossfade` and `track_crossfade` toggles default on, share `scene_transition_ms` (default 500); pause fades out / resume fades in via gate fades; Next/Prev and playing-track removal fade old out then new in; a natural end only fades the next track in (the old voice already ended); Seek, device changes, failed-track skips and held-paused replacements stay instant; 0 ms or off = instant; sequential only |
-| Mode & pause controls | Shuffle/Ordered toggle and Play/Pause (pause/resume — no separate paused toggle) live in the transport bar only (no paused badge — the play/pause icon conveys state); transport bottom row centers prev/play/stop/next |
-| Library preview | Plain click or Enter/Space on a Library item selects it and toggles its preview: `PreviewTrack(id)` starts a separate, independent preview audio path (same stream-only decoder/source) or `StopPreview` when that track is already previewing; Ctrl/Cmd/Shift selection never starts/stops preview; blank Library click/Esc clears selection and sends `StopPreview`; removing the previewed track stops it. Preview output defaults to Windows system default (`preview_device: None`), selectable in Settings → Audio (`settings-preview-device`, persisted with `preview_device_name`), and volume defaults to 50% (`preview_volume`, live `SetPreviewVolume`, persisted, finite clamped 0..=1). It never routes through the OBS cable and never pauses/stops/changes OBS/main playback; changing preview device stops an active preview. Preview workers/mixer are lazily spawned on first preview and shut down on stop/end/failure; missing local file/unknown track or decoder/device errors publish Warning notices (`"<title>" is unavailable: file not found on disk (<path>)`, `Preview failed...`, `Preview unavailable...`); `Snapshot.preview` exposes `PreviewView { track_id, title, state }`; commands `PreviewTrack`, `StopPreview`, `SetPreviewVolume` |
+| Pause & track crossfades | Round 3: `pause_crossfade` and `track_crossfade` toggles default on, share `scene_transition_ms` (default 500); pause fades out / resume fades in via gate fades; Next/Prev and playing-track removal fade old out then new in; a natural end only fades the next track in (the old voice already ended); Seek, device changes, failed-track skips and held-paused replacements stay instant; 0 ms or off = instant; sequential only. Outgoing source cancellation is deferred for the fade duration + 50 ms guard (`deferred_cancels`, processed on tick with `process_deferred_cancels`; tests use explicit deadlines, no sleeps) so the whole fade is audible; immediate replacement (`Play`), Stop/Cut/ms=0, Seek, device change, DeviceError, shutdown and Drop flush deferred cancels at once; Library preview cancellation stays immediate |
+| Mode & pause controls | Shuffle/Ordered toggle and Play/Pause (pause/resume — no separate paused toggle) live in the transport bar only (no paused badge — the play/pause icon conveys state); transport bottom row centers prev/play/stop/next; when no scene playlist is active the Shuffle/Ordered segment has no selected segment, both segments `State::Disabled`, `aria_disabled(true)` and no pick handler (visibly disabled, non-interactive offline/empty state) |
+| Library preview | Plain click or Enter/Space on a Library item selects it and toggles its preview: `PreviewTrack(id)` starts a separate, independent preview audio path (same stream-only decoder/source; preview audio events carry a preview mixer session id via `InternalEvent::PreviewAudio { session, event }`, `preview_audio_session` increments per fresh preview mixer and voice tokens reset to 0 per mixer, so stale events from an older mixer are ignored even if a token repeats) or `StopPreview` when that track is already previewing; Ctrl/Cmd/Shift selection never starts/stops preview; blank Library click/Esc clears selection and sends `StopPreview`; removing the previewed track stops it. Preview output defaults to Windows system default (`preview_device: None`), selectable in Settings → Audio (`settings-preview-device`, persisted with `preview_device_name`), and volume defaults to 50% (`preview_volume`, live `SetPreviewVolume`, persisted, finite clamped 0..=1). It never routes through the OBS cable and never pauses/stops/changes OBS/main playback; changing preview device stops an active preview. Preview workers/mixer are lazily spawned on first preview and shut down on stop/end/failure; missing local file/unknown track or decoder/device errors publish Warning notices (`"<title>" is unavailable: file not found on disk (<path>)`, `Preview failed...`, `Preview unavailable...`); `Snapshot.preview` exposes `PreviewView { track_id, title, state }`; commands `PreviewTrack`, `StopPreview`, `SetPreviewVolume` |
 | Unavailable files & playback failures | Missing local files are unplayable at pick time (`path.is_file()`) and skipped with log `Skipped N unavailable file(s) in playlist "<name>"`; when nothing is playable because local files are missing, Warning notice `Playlist "<name>" has nothing playable: N local file(s) not found on disk` (plain log otherwise). Decoder/source failure sets `playback.last_error`, logs and publishes Warning `Playback failed: "<title>": <message>`, and skips immediately (no fade) within a bounded retry limit; when all playable items fail in a row, playlist goes silent and Error notice reports `All tracks failed in playlist "<name>" (N consecutive failures)`; never retries endlessly |
 | Group select | Multi-select **and** Discord-style library groups, both in MVP |
-| YouTube URLs | Single videos and playlist URLs (playlists expand at add time; pluralized notices, e.g. `Added 1 track from YouTube playlist "…"`); duplicate/already-resolving URLs and 0-new playlists publish Info notices, added tracks/playlists Success (UI does not pre-announce "queued"), failures Error; format MUST be AAC/MP4 only (`bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]`, **no `/best` fallback**; Opus/WebM-only sources fail with `No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)`); yt-dlp dump-JSON/resolve calls are bounded by a timeout, killed on expiry with a readable timeout error; yt-dlp auto-installs from Settings → YouTube into `config/tools/yt-dlp.exe`, never bundled |
+| YouTube URLs | Single videos and playlist URLs (playlists expand at add time; pluralized notices, e.g. `Added 1 track from YouTube playlist "…"`); duplicate/already-resolving URLs and 0-new playlists publish Info notices, added tracks/playlists Success (UI does not pre-announce "queued"), failures Error; format MUST be AAC/MP4 only (`bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]`, **no `/best` fallback**; Opus/WebM-only sources fail with `No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)`); yt-dlp dump-JSON/resolve calls are bounded by a timeout, killed on expiry with a readable timeout error; yt-dlp auto-installs from Settings → YouTube into `config/tools/yt-dlp.exe` (button **Install yt-dlp**, becomes **Reinstall yt-dlp** once installed), never bundled |
 | Covers | Lazy track art in Library and Scene Playlist (List small, Box large), local embedded/folder art or YouTube thumbnail; real covers cached under `config/covers/{hash16}-{size}.rgba` (source-only hash prefix shared by sizes; read from cache first; persists across restarts; corrupt regenerates); when no real cover exists the engine supplies a deterministic showcase gradient (`covers::showcase_cover_for_track`/`showcase_cover`: 8 styles, FNV-1a of normalized source identity + title, stable across restarts/eviction, generated on demand and never written to the disk cache; real art still checked/preferred); demo fixtures use the same shared generator in List and Box; `RemoveTrack` deletes a source's cached files when no remaining track shares the prefix; bounded memory caches (core ~64 oldest-first, UI viewport-driven LRU of 64 requested/pixel entries; per-panel `CoverVisibility { library, playlist }` updated by `.on_visible` / `.on_unmount`, wanted covers = visible selected-playlist items ∩ current playlist first then visible library display order, stale ids pruned; core re-emits cached/loaded covers on `RequestCover`); temporary loading placeholder |
 | List vs Box views | `library_view` and `playlist_view` (`List` default, `Box` cover cards), toggled in Settings → Appearance, persisted; Box cards use centered covers that fill the card content box with equal padding on all four sides (`COVER_GRID` 112 = `COVER_CARD_W` 124 − 2×`Space::SM` 6; Mid card 124×188, Large 155×235), outer card radius `Radius::XL`, inner cover radius `Radius::MD` (both panels), a fixed two-line title area, max 2 title lines, equal row heights and consistently aligned remove buttons; playing/selected items share the `track_widgets::track_surface` highlight (selection wins; no tiny indicator glyph) |
 | Item scaling | Round 4 (F-25): one universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, `#[serde(default)]`; introduced in v4, persisted in current schema v6; factors 0.85 / 1.0 / 1.25), shared by both panels; edited in Settings → Appearance via one segmented control (`settings-item-scale`, label "Item scale", choices Small / Mid / Large), applied immediately and persisted; scales item rows/cards, covers, titles, format tags, metadata/durations, pill heights, padding and gaps in Library and Scene Playlist (List & Box) together via `theme::ItemMetrics`; transport/panel chrome unchanged; demo scenes `demo-scaled` (Large), `demo-box-scaled` (Large), `demo-scaled-small` (Small) |
 | Storage schema | Schema v6 (`{ "version": 6, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1–v5 files load with defaults for fields added since (v4 added `item_scale = "mid"`; v5 added `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`; v6 added `output_device_selected = false`); a file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
-| Clean exit & cancellation | `Command::Shutdown { ack }` runs `Engine::shutdown()` (flush pending debounced saves, cancel/stop main + preview voices, send audio/OBS `Shutdown`), acknowledges, exits; `CoreHandle::shutdown(timeout)` is serialized and repeatable-safe; UI `flush_and_shutdown` saves layout + calls core shutdown on File → Exit, Ctrl+Q/quit shortcut, window close when not hiding to tray, tray Exit and `on_quit`; minimize-to-tray/close-to-tray only saves layout and keeps core/playback running; dock layout writes are synchronous and atomic (sibling temp + rename) and Reset docks removes the file synchronously; engine voices carry cancellation tokens (`spawn_stream_with_cancel`) set on stop/replace/device change/failure/preview stop/replace — cancelled streams end quietly (`End`, no failure notice); yt-dlp pipe reads are cancellable on Windows (`PeekNamedPipe` 5 ms poll, broken pipe → EOF, `Drop` kills/reaps child and joins stderr drain), all yt-dlp network commands pass `--socket-timeout 20`, and bounded channel sends poll cancellation |
+| Clean exit & cancellation | `Command::Shutdown { ack }` runs `Engine::shutdown()` (flush pending debounced saves, cancel/stop main + preview voices, send audio/OBS `Shutdown`), acknowledges, exits; `CoreHandle::shutdown(timeout)` is serialized and repeatable-safe; UI `flush_and_shutdown` saves layout + calls core shutdown on File → Exit, Ctrl+Q/quit shortcut, window close when not hiding to tray, tray Exit and `on_quit`; minimize-to-tray/close-to-tray only saves layout and keeps core/playback running; dock layout writes are synchronous and atomic (sibling temp + rename) and Reset docks removes the file synchronously; engine voices carry cancellation tokens (`spawn_stream_with_cancel`) set on stop/replace/device change/failure/preview stop/replace — for main-voice fade crossfades the token is cancelled when the fade ends (+50 ms guard) instead of eagerly; cancelled streams end quietly (`End`, no failure notice); yt-dlp pipe reads are cancellable on Windows (`PeekNamedPipe` 5 ms poll, broken pipe → EOF, `Drop` kills/reaps child and joins stderr drain), all yt-dlp network commands pass `--socket-timeout 20`, and bounded channel sends poll cancellation |
 | Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`, timeout-bounded) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) plus a bounded `Snapshot.recent_notices` history (latest 8, oldest→newest) surfaces theme actions, import outcomes (Success with counts; Info `Already in library: N duplicates` when only duplicates skipped; Error for unsupported/missing when nothing added; Info when nothing supported found), YouTube add outcomes (Info for duplicate/already-resolving/0-new playlist; Success for added tracks/playlists; Error for resolve failures), unavailable-file/playback-failure (`Playback failed: ...` Warning, `All tracks failed...` Error) and preview warning notices, and pluralized playlist/group notices as toasts once per `seq`, matching toast kind, queued in the UI so bursts are not lost; failures also logged; audio events carry a voice token so device errors cannot stop a newer voice; local durations probed by `local_audio_duration_ms` (`lofty` tags first, then Symphonia `source::probe_file_duration_ms` fallback for containers such as `.mkv`; no audio decoded) so all supported local formats are seekable |
 | Packaging & accessibility | Release exe uses Windows GUI subsystem (`windows_subsystem = "windows"` under `not(debug_assertions)`, no console window); debug/headless keeps console logging. Built-in palettes single-source in `api::BUILTIN_PALETTES` (`muted`/`faint` >= 4.5:1 WCAG AA on bg/panel/panel_deep/card/card_hover for every built-in palette including Latte, hierarchy preserved, light semantic inks `accent_text`/`purple_text`/`amber_text`/`red_text` AA on light surfaces; Latte `text #3A3D52`, `muted #414459`, `faint #484B62`); keyboard activation via `widgets::key_activate` on Settings tabs (Enter/Space + arrow navigation), theme cards, Playback radio rows (Enter/Space + arrows), Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons, plus Alt+↑ / Alt+↓ keyboard reorder of a focused Scene Playlist item in List and Box, and the fixed main-screen `Delete` key (Library selection opens `Confirm::RemoveTracks`; selected Scene Playlist item is removed from that playlist only; selected-pane precedence, ignored off Main/overlays/editing/shortcut recording/empty selection); Transport subtitle `Scene: <name>`/`No active scene playlist`; status ticker `Last log:`; Log naming unified; Refresh scenes disabled offline; Play disabled when the active playlist has no tracks; selection clears on scene change; stale Show group resets to All with fallback empty states; truthful About license wording (notices table, full texts in package repositories) |
-| Startup & background footprint | The audio output-device list loads lazily only when Settings → Audio is opened or **Refresh devices** is pressed (never at startup in the background; the same list feeds both the OBS output and preview device pickers); UI startup uses `CoreHandle::wait_for_first_snapshot` (`Condvar`-based, bounded 400 ms) instead of busy-polling; hiding to the tray or starting minimized calls `EmptyWorkingSet` to trim resident pages while playback and the engine keep running; Library preview mixer/decoder are spawned only on first preview and torn down afterwards so idle/streaming budgets are unchanged |
+| Startup & background footprint | The Settings → Audio picker device list loads lazily only when Settings → Audio is opened or **Refresh devices** is pressed (never at startup in the background; the same list feeds both the OBS output and preview device pickers). The core still resolves the selected output device and the CABLE capture endpoint once during bootstrap (`find_cable_render_device`, `audio::list_output_devices` for the name, `find_capture_device`). The engine publishes normalized loaded settings early on a `Condvar`-backed `StartupSettingsSlot` before spawning workers/device enumeration; the UI's `CoreHandle::startup_settings` (bounded 400 ms) decides `start_minimized` without waiting for device enumeration or the first full snapshot; `CoreHandle::wait_for_first_snapshot` (Condvar-based, bounded) remains available. Hiding to the tray or starting minimized calls `EmptyWorkingSet` to trim resident pages while playback and the engine keep running; Library preview mixer/decoder are spawned only on first preview and torn down afterwards so idle/streaming budgets are unchanged |
 | Pane fullscreen | Click a pane to select it, `~` (default binding = unshifted backquote key labelled `~`, configurable) or Docks → Fullscreen selected pane toggles maximize/restore; no per-pane maximize button; minimum pane width 220 px |
 | Menus | File → Settings, Help, Keyboard shortcuts, Exit; Docks → Reset docks, Fullscreen selected pane only (Guide item removed; Help & Guide opens via File → Help, F1, Settings → About, or the Help button) |
-| Configurable shortcuts | File → Keyboard shortcuts (default F2) edits every non-media binding (Play/Pause, Global Play/Pause + enabled toggle, Prev, Next, Stop, Fullscreen, Settings, Help, Keyboard shortcuts, Quit) with recording, canonical binding parsing via `api::canonical_shortcut_binding` (modifier/key aliases resolved, modifiers ordered, lowercase) used by storage normalization, UI shortcuts and conflict checks, validation via shared `ShortcutSettings::enabled_conflict` comparing canonical forms (Esc reserved; conflicts/invalid/unmodified-global rejected), Global Enabled also rejected with inline error when its binding is empty or conflicts with an enabled local action; Reset to defaults; global shortcut runtime-registered via Rune `register_shortcut`/`unregister_shortcut` (headless skips OS hooks); hardware media keys Play/Pause/Next/Previous fixed |
+| Configurable shortcuts | File → Keyboard shortcuts (default F2) edits every non-media binding (Play/Pause, Global Play/Pause + enabled toggle, Prev, Next, Stop, Fullscreen, Settings, Help, Keyboard shortcuts, Quit) with recording, canonical binding parsing via `api::canonical_shortcut_binding` (modifier/key aliases resolved, modifiers ordered, lowercase) used by storage normalization, UI shortcuts and conflict checks, validation via shared `ShortcutSettings::enabled_conflict` comparing canonical forms (Esc reserved; conflicts/invalid/unmodified-global rejected), Global Enabled also rejected with inline error when its binding is empty or conflicts with an enabled local action; Reset to defaults; global shortcut runtime-registered via Rune `register_shortcut`/`unregister_shortcut` (headless skips OS hooks); hardware media keys Play/Pause/Next/Previous fixed; while a text field is focused, command-modifier chords (Ctrl/Alt/Super) and standalone non-text keys (`F1`–`F24`, `Print Screen`) still fire (`ui/shortcuts.rs::binding_allowed_while_editing`, applied to Quit/Settings/Help/Keyboard shortcuts), plain typing keys stay blocked |
 | Custom themes | Built-in five palettes plus user themes in `config/themes/{id}.json` using the same 16-token template (`name` optional, `light`, hex colours; SoundDeck-compatible); id = file stem lowercased `[a-z0-9_-]+`, built-in ids reserved, 256 KB guard, atomic writes; built-in palette hex single-source in `api::BUILTIN_PALETTES`/`builtin_palette` (template uses Graphite); core owns all theme disk I/O (load/import/delete/template/reload); custom themes also appear in a **Custom themes** list below the cards with a separate delete control outside the theme card (all cards equal height via a `Heights::BUTTON_SM` title row, no nested button inside a `role=button` card); clicking delete confirms via `Delete theme?` / **Delete theme** before sending `DeleteCustomTheme` for `config/themes/{id}.json`; invalid files skipped with warnings; unknown/deleted selection falls back to Graphite and resets the setting; UI resolves palettes in memory only; built-in `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on `bg`/`panel`/`panel_deep`/`card`/`card_hover` (all palettes incl. Latte) |
 | Local imports | Import files, Import folder, and drag/drop files or folders anywhere on the window; directories scanned recursively on `omm-import` (multiple roots, deterministic order, symlink/junction loops skipped, depth cap 32, unreadable skipped); local durations probed by `local_audio_duration_ms` (`lofty` tags + Symphonia container probe fallback for e.g. `.mkv`) on import (`Track.duration_ms` real, seek slider works for all supported formats) and missing durations backfilled at startup by `omm-durations`; only the original path is stored — never copied/moved; supported `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv` (no Opus); duplicates skipped and counts logged; completion/failure surfaced as a generic `Snapshot.notice` toast (Success with pluralized added/skipped counts; Info `Already in library: N duplicates` when only duplicates were skipped; Error with skipped counts and example paths when nothing added for unsupported/missing reasons; Info when nothing supported found) |
-| Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s (check icon/accent) / Info 4.5 s (music-note icon/purple) / Warning 8 s (triangle/amber) / Error 9.5 s (distinct error glyph, separate from Warning's triangle; red border/fill) with full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) plus bounded `Snapshot.recent_notices` history (latest 8) drives theme, import, YouTube, playback/preview failure and playlist/group outcome toasts once per `seq`, queued in the UI rather than overwriting a visible toast; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; transport shows `ScrubOverride { track_id, target_ms }` while dragging/after a seek, cleared on stop/failure/track change/target reached (< 1500 ms); log dialog has padded body and wraps full lines; status ticker prefixed `Last log:`; transport subtitle labelled `Scene: X` or `No active scene playlist`; Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
-| Settings drafts | OBS host/port/password/source and yt-dlp drafts keep a last-synced saved-value baseline (`DraftBaseline`/`sync_draft_texts`): first sync populates all fields; later snapshots only update an unfocused draft when that field's saved value changed; focused drafts are preserved (baseline still advances), so multi-field edits survive playback/retry snapshots |
-| UI spacing & scaling | All spacing/padding/gaps/radii/control heights come from `src/ui/theme.rs` tokens (`Space`, `Radius`, `Heights`, `Widths`); no raw numbers outside the tokens; item panels scale through `theme::ItemMetrics` (shared `ui/track_widgets.rs` primitives; one shared `item_scale` preset Small/Mid/Large, current schema v6) |
+| Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s (check icon/accent) / Info 4.5 s (music-note icon/purple) / Warning 8 s (triangle/amber) / Error 9.5 s (distinct error glyph, separate from Warning's triangle; red border/fill) with full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) plus bounded `Snapshot.recent_notices` history (latest 8) drives theme, import, YouTube, playback/preview failure and playlist/group outcome toasts once per `seq`, queued in the UI rather than overwriting a visible toast; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; transport shows `ScrubOverride { track_id, target_ms }` while dragging/after a seek, cleared on stop/failure/track change/target reached (< 1500 ms); log dialog has padded body and wraps full lines; status ticker prefixed `Last log:` rendered by `friendly_log_line` (`info` omitted, `warn`/`error`/`debug`/`trace` shown as `Warning:`/`Error:`/`Debug:`, no raw lowercase keys; Log dialog still uppercase); transport subtitle labelled `Scene: X` or `No active scene playlist`; Shuffle/Ordered mode segment visibly disabled and non-interactive when no scene playlist is active; Help copy matches the UI (cover placeholder/showcase wording, Shuffle/Ordered + Play/Pause in the transport bar with the icon showing paused state and no separate paused toggle/badge, Install yt-dlp/Reinstall yt-dlp labels); Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
+| Settings drafts & optimistic updates | OBS host/port/password/source and yt-dlp drafts keep a last-synced saved-value baseline (`DraftBaseline`/`sync_draft_texts`): first sync populates all fields; later snapshots only update an unfocused draft when that field's saved value changed; focused drafts are preserved (baseline still advances), so multi-field edits survive playback/retry snapshots. Optimistic overlay: `AppState.pending_settings: Option<PendingSettings { settings, at }>` (1 s timeout) is returned by `AppState::settings()`; `update_settings(f)` composes on the current optimistic settings, normalizes, mirrors `output_device_selected = true` when `output_device` changed, stores the overlay and sends `UpdateSettings`; `set_volume`/`set_preview_volume` update it alongside `SetVolume`/`SetPreviewVolume`; UI reads (Settings tabs, transport volume, shortcuts, Help shortcuts, minimize-to-tray close decision, views/scale) use optimistic settings; clears on matching snapshot or after 1 s; rapid edits within one 200 ms poll window compose instead of overwriting |
+| UI spacing & scaling | All spacing/padding/gaps/radii/control heights come from `src/ui/theme.rs` tokens (`Space`, `Radius`, `Heights`, `Widths` incl. `GROUP_INDENT` 11 for the ungrouped header indent); no raw numbers outside the tokens; item panels scale through `theme::ItemMetrics` (shared `ui/track_widgets.rs` primitives; one shared `item_scale` preset Small/Mid/Large, current schema v6) |
 | Volume layering | Master volume now for OBS/playlist output; Library preview has its own persisted `preview_volume` (0.0..=1.0, default 0.5); per-scene × per-track multipliers planned as F-24 (effective = master × scene × track, each 0..=1, default 1) |
 | UI layout | 4 variants offered (`OMM_UI_LAYOUT`); **V2 — Scenes first picked as default** (v1 = original sketch stays available) |
 | Name | `ObsMusicManager` working title (final name later) |

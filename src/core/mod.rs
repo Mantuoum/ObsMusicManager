@@ -22,12 +22,20 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 
-use crate::api::{Command, Snapshot};
+use crate::api::{Command, Settings, Snapshot};
+
+/// Slot the engine fills with the loaded settings as soon as bootstrap has read and
+/// normalized them (before spawning workers or enumerating audio devices), so UI
+/// startup can read `start_minimized` and friends without waiting for the first full
+/// snapshot.
+pub(crate) type StartupSettingsSlot = Arc<(Mutex<Option<Settings>>, Condvar)>;
 
 #[derive(Clone)]
 pub struct CoreHandle {
     tx: Sender<Command>,
     snapshot: Arc<Mutex<Arc<Snapshot>>>,
+    /// Loaded settings, published early by the engine thread during bootstrap.
+    startup_settings: StartupSettingsSlot,
     /// Set to `true` once the engine thread has published its first real snapshot.
     first_snapshot: Arc<(Mutex<bool>, Condvar)>,
     /// Serializes [`Self::shutdown`] calls and remembers a completed handshake so
@@ -107,6 +115,34 @@ impl CoreHandle {
         drop(published);
         self.snapshot()
     }
+
+    /// Wait (bounded, never busy-waiting) until the engine thread has loaded and
+    /// normalized `settings.json`, then return those settings. Falls back to the
+    /// latest snapshot's settings (or defaults) if the engine has not signaled
+    /// within `timeout`. Unlike [`Self::wait_for_first_snapshot`] this does not wait
+    /// for audio device enumeration, OBS connection or the first snapshot.
+    pub fn startup_settings(&self, timeout: Duration) -> Settings {
+        let started = Instant::now();
+        let (lock, cvar) = &*self.startup_settings;
+        let mut slot = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while slot.is_none() {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, result) = cvar
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            slot = guard;
+            if result.timed_out() {
+                break;
+            }
+        }
+        match slot.clone() {
+            Some(settings) => settings,
+            None => self.snapshot().settings.clone(),
+        }
+    }
 }
 
 /// Spawn the core engine using the default config directory.
@@ -123,13 +159,16 @@ pub fn spawn_core() -> CoreHandle {
 pub fn spawn_core_in(config_dir: std::path::PathBuf) -> CoreHandle {
     let (tx, rx) = crossbeam_channel::unbounded::<Command>();
     let snapshot: Arc<Mutex<Arc<Snapshot>>> = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
+    let startup_settings: StartupSettingsSlot = Arc::new((Mutex::new(None), Condvar::new()));
     let first_snapshot = Arc::new((Mutex::new(false), Condvar::new()));
     let snap_for_engine = Arc::clone(&snapshot);
+    let startup_for_engine = Arc::clone(&startup_settings);
     let first_for_engine = Arc::clone(&first_snapshot);
     std::thread::Builder::new()
         .name("omm-core".into())
         .spawn(move || {
-            let mut engine = engine::Engine::bootstrap(config_dir, snap_for_engine, rx);
+            let mut engine =
+                engine::Engine::bootstrap(config_dir, snap_for_engine, rx, startup_for_engine);
             engine.publish();
             {
                 let (lock, cvar) = &*first_for_engine;
@@ -143,6 +182,7 @@ pub fn spawn_core_in(config_dir: std::path::PathBuf) -> CoreHandle {
     CoreHandle {
         tx,
         snapshot,
+        startup_settings,
         first_snapshot,
         shutdown_lock: Arc::new(Mutex::new(())),
         shutdown_acked: Arc::new(AtomicBool::new(false)),
@@ -153,6 +193,45 @@ pub fn spawn_core_in(config_dir: std::path::PathBuf) -> CoreHandle {
 mod tests {
     use super::*;
     use crate::api::Settings;
+
+    #[test]
+    fn startup_settings_returns_loaded_settings_promptly() {
+        let dir = std::env::temp_dir().join(format!(
+            "omm-core-tests-startup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Point OBS at a closed local port so no real OBS instance is contacted.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let settings = Settings {
+            obs_port: closed_port,
+            volume: 0.42,
+            start_minimized: true,
+            ..Settings::default()
+        };
+        crate::storage::save_settings(&dir, &settings).expect("write test settings");
+
+        let handle = spawn_core_in(dir.clone());
+        let started = Instant::now();
+        let loaded = handle.startup_settings(Duration::from_secs(2));
+        assert_eq!(loaded.obs_port, closed_port);
+        assert!((loaded.volume - 0.42).abs() < f32::EPSILON);
+        assert!(loaded.start_minimized);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "startup settings are published before the full first snapshot"
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn wait_for_first_snapshot_returns_the_bootstrapped_snapshot() {

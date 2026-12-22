@@ -89,7 +89,7 @@ fn on_enter_row(k: &Kit, p: &Pal, choice: OnEnter, desc: &'static str, active: b
 }
 
 pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
-    let st = &s.snap().settings;
+    let st = s.settings();
 
     let transition_idx = if st.scene_transition == SceneTransition::Crossfade {
         1
