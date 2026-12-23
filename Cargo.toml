@@ -1,6 +1,6 @@
 [package]
 name = "obs-music-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight OBS scene-driven playlist manager with stream-only audio"
