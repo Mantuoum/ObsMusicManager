@@ -24,6 +24,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Install ffmpeg (test fixture generator)
+        run: choco install ffmpeg -y --no-progress
+
       - name: Library tests
         run: cargo test --lib
 
