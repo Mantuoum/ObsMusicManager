@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Could not read package version from Cargo.toml" }
+          $cargoVersion = $Matches[1]
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          if ($version -ne $cargoVersion) { throw "Tag $tag does not match Cargo.toml version $cargoVersion" }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build release executable
+        run: cargo build --release --locked
+
+      - name: Verify release executable is Windows GUI subsystem
+        shell: pwsh
+        run: |
+          $exe = "target\release\obs-music-manager.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          if ($subsystem -ne 2) { throw "Expected Windows GUI subsystem (2), got $subsystem" }
+          "Release executable: $((Get-Item $exe).Length) bytes, PE subsystem $subsystem (Windows GUI)"
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          $stage = "dist\stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\obs-music-manager.exe", "README.md", "THIRD_PARTY_NOTICES.md" -Destination $stage
+          $zip = "dist\obs-music-manager-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $title = "Obs Music Manager $env:VERSION"
+          gh release create $env:GITHUB_REF_NAME $env:ZIP --title $title --generate-notes
