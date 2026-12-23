@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::api::{
-    is_builtin_theme_id, AudioView, Command, CoverImage, CustomTheme, JobView, Library, LogLine,
-    Notice, NoticeLevel, ObsState, PlayState, PlaybackMode, PlaybackView, Playlist, PlaylistId,
-    PreviewView, SceneTransition, Settings, Snapshot, TrackId, TrackSource, YtdlpInstallState,
-    YtdlpInstallView,
+    is_builtin_theme_id, AudioRoute, AudioView, Command, CoverImage, CustomTheme, JobView, Library,
+    LogLine, Notice, NoticeLevel, ObsState, PlayState, PlaybackMode, PlaybackView, Playlist,
+    PlaylistId, PluginInstallView, PluginLinkState, PluginLinkView, PreviewView, SceneTransition,
+    Settings, Snapshot, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
 };
 use crate::audio::{self, AudioCommand, AudioEvent, AudioHandle};
 use crate::obs::{self, ObsCommand, ObsConfig, ObsEvent, ObsHandle};
+use crate::plugin::install::{InstallCommand, InstallContext, InstallEvent, InstallHandle};
+use crate::plugin::{LinkHandle, PluginEvent};
 use crate::source::{self, SourceEvent, StreamInput, YoutubeInfo};
 use crate::storage;
 
@@ -71,6 +73,10 @@ pub(crate) enum InternalEvent {
         event: SourceEvent,
     },
     Obs(ObsEvent),
+    /// An event from the direct-audio OBS source plugin link.
+    Plugin(PluginEvent),
+    /// An event from the OBS plugin installer worker.
+    PluginInstall(InstallEvent),
     YoutubeResolved {
         url: String,
         result: Result<YoutubeInfo, String>,
@@ -156,6 +162,13 @@ pub(crate) struct Engine {
     covers: BTreeMap<TrackId, Arc<CoverImage>>,
     ytdlp_install: Option<YtdlpInstallView>,
     custom_themes: Vec<CustomTheme>,
+    /// Pipe link state of the direct OBS source plugin.
+    plugin_link: PluginLinkView,
+    /// OBS plugin discovery/install state.
+    plugin_install: PluginInstallView,
+    /// Set when a plugin-link loss warning was shown while playback was active on
+    /// the plugin route; cleared on reconnect so an Info reconnect notice follows.
+    plugin_link_loss_warned: bool,
     notice: Option<Notice>,
     /// Bounded history of recent notices, oldest→newest (includes `notice`).
     recent_notices: VecDeque<Notice>,
@@ -216,6 +229,11 @@ pub(crate) struct Engine {
     cmd_rx: Receiver<Command>,
     audio_cmd: Sender<AudioCommand>,
     frames_played: Arc<AtomicU64>,
+    /// Voice token the mixer's `frames_played` currently counts (0 = none).
+    /// Compared against `Current.voice_token`: a mismatch means the mixer has
+    /// not started the current voice yet (e.g. a `Transition` is still fading
+    /// the outgoing voice out).
+    mixer_voice_token: Arc<AtomicU64>,
     /// Sender to the lazily-spawned preview mixer (None while no preview audio
     /// engine is running). Dropped after a best-effort `Shutdown`.
     preview_audio: Option<Sender<AudioCommand>>,
@@ -223,6 +241,15 @@ pub(crate) struct Engine {
     /// channel instead of spawning a real audio worker. Always `None` in production.
     preview_audio_inject: Option<Sender<AudioCommand>>,
     obs_cmd: Sender<ObsCommand>,
+    /// Handle to the direct-audio pipe server, kept alive for the engine's lifetime
+    /// (the audio mixer holds a clone too). `None` in unit tests.
+    plugin_link_handle: Option<LinkHandle>,
+    /// Handle to the OBS plugin installer worker. `None` in unit tests.
+    install: Option<InstallHandle>,
+    /// Test injection point: when `Some`, installer commands go to this channel
+    /// instead of the real worker. Always `None` in production.
+    #[cfg(test)]
+    install_inject: Option<Sender<InstallCommand>>,
     snap_slot: SnapSlot,
 }
 
@@ -267,12 +294,47 @@ impl Engine {
 
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<InternalEvent>();
 
+        // --- direct OBS source plugin link + event pump (always listening) ---
+        let (plugin_link_handle, plugin_events) = crate::plugin::spawn();
+        {
+            let tx = ev_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("omm-plugin-ev".into())
+                .spawn(move || {
+                    while let Ok(ev) = plugin_events.recv() {
+                        if tx.send(InternalEvent::Plugin(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+
+        // --- OBS plugin installer worker + event pump ---
+        let (install, install_events) = crate::plugin::install::spawn(
+            dir.clone(),
+            std::env::current_exe().unwrap_or_default(),
+            settings.obs_install_path.clone(),
+        );
+        {
+            let tx = ev_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("omm-plugin-install-ev".into())
+                .spawn(move || {
+                    while let Ok(ev) = install_events.recv() {
+                        if tx.send(InternalEvent::PluginInstall(ev)).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+
         // --- audio worker + event pump ---
         let AudioHandle {
             cmd_tx: audio_cmd,
             frames_played,
+            current_voice_token: mixer_voice_token,
             events: audio_events,
-        } = audio::spawn();
+        } = audio::spawn_with_link(plugin_link_handle.clone());
         {
             let tx = ev_tx.clone();
             let _ = std::thread::Builder::new()
@@ -337,6 +399,11 @@ impl Engine {
 
         let _ = audio_cmd.send(AudioCommand::SetDevice(settings.output_device.clone()));
         let _ = audio_cmd.send(AudioCommand::SetVolume(settings.volume));
+        // Start on the persisted route without waiting for a Play: the mixer always
+        // boots on Cable, so switch it now when the saved route is the direct plugin.
+        if settings.audio_route == AudioRoute::ObsPlugin {
+            let _ = audio_cmd.send(AudioCommand::SetRoute(AudioRoute::ObsPlugin));
+        }
 
         // --- OBS connect (the worker retries with its own backoff) ---
         // Capture endpoint discovery runs once here at startup; it is cached on the
@@ -373,6 +440,9 @@ impl Engine {
             covers: BTreeMap::new(),
             ytdlp_install: None,
             custom_themes: Vec::new(),
+            plugin_link: PluginLinkView::default(),
+            plugin_install: PluginInstallView::default(),
+            plugin_link_loss_warned: false,
             notice: None,
             recent_notices: VecDeque::new(),
             notice_seq: 1,
@@ -404,9 +474,14 @@ impl Engine {
             cmd_rx,
             audio_cmd,
             frames_played,
+            mixer_voice_token,
             preview_audio: None,
             preview_audio_inject: None,
             obs_cmd,
+            plugin_link_handle: Some(plugin_link_handle),
+            install: Some(install),
+            #[cfg(test)]
+            install_inject: None,
             snap_slot,
         };
         // Custom themes: load every valid `themes/*.json` (bad files are logged and
@@ -432,6 +507,7 @@ impl Engine {
             );
         }
         engine.spawn_missing_duration_probe();
+        engine.sync_install_context();
         engine
     }
 
@@ -507,6 +583,16 @@ impl Engine {
         self.stop_voice();
         self.cancel_deferred_cancels();
         self.stop_preview_internal();
+        // Stop the installer worker promptly: join it (bounded) in production; unit
+        // tests inject a command channel instead of a real worker.
+        if let Some(install) = &self.install {
+            let _ = install.shutdown(Duration::from_millis(2000));
+        } else {
+            self.send_install(InstallCommand::Shutdown);
+        }
+        if let Some(link) = &self.plugin_link_handle {
+            link.shutdown();
+        }
         let _ = self.audio_cmd.send(AudioCommand::Shutdown);
         let _ = self.obs_cmd.send(ObsCommand::Shutdown);
     }
@@ -542,6 +628,8 @@ impl Engine {
             custom_themes: self.custom_themes.clone(),
             notice: self.notice.clone(),
             recent_notices: self.recent_notices.iter().cloned().collect(),
+            plugin_link: self.plugin_link.clone(),
+            plugin_install: self.plugin_install.clone(),
         }
     }
 
@@ -553,6 +641,179 @@ impl Engine {
                 let mut guard = poisoned.into_inner();
                 *guard = snap;
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ plugin link / installer
+
+    /// Forward an installer command to the worker (or the test injection channel).
+    fn send_install(&self, cmd: InstallCommand) {
+        #[cfg(test)]
+        if let Some(tx) = &self.install_inject {
+            let _ = tx.send(cmd);
+            return;
+        }
+        if let Some(handle) = &self.install {
+            handle.send(cmd);
+        }
+    }
+
+    /// Push the current link/OBS state to the installer worker (status classification
+    /// and restart guards depend on it).
+    fn sync_install_context(&self) {
+        self.send_install(InstallCommand::Context(InstallContext {
+            link: self.plugin_link.clone(),
+            obs_connected: self.obs.connected,
+            obs_streaming: self.obs.streaming,
+            obs_recording: self.obs.recording,
+        }));
+    }
+
+    fn handle_plugin_event(&mut self, ev: PluginEvent) {
+        match ev {
+            PluginEvent::Link(view) => self.apply_plugin_link(view),
+            PluginEvent::Log { level, text } => self.log(&level, text),
+        }
+    }
+
+    /// Apply a link view from the plugin server. Logs and notifies the installer only
+    /// on meaningful changes (state/handshake/detail), never on stats-only refreshes.
+    fn apply_plugin_link(&mut self, view: PluginLinkView) {
+        let old = std::mem::replace(&mut self.plugin_link, view);
+        let new = self.plugin_link.clone();
+        let meaningful = old.state != new.state
+            || old.plugin_version != new.plugin_version
+            || old.protocol != new.protocol
+            || old.obs_version != new.obs_version
+            || old.detail != new.detail;
+        if !meaningful {
+            return;
+        }
+        match new.state {
+            PluginLinkState::Connected => {
+                let version = new.plugin_version.as_deref().unwrap_or("unknown");
+                let protocol = new
+                    .protocol
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                let mut text =
+                    format!("OBS plugin connected: version {version} (protocol {protocol})");
+                if let Some(obs) = new.obs_version.as_deref().filter(|v| !v.is_empty()) {
+                    text.push_str(&format!(", OBS {obs}"));
+                }
+                if let Some(detail) = new.detail.as_deref().filter(|d| !d.is_empty()) {
+                    text.push_str(&format!("; {detail}"));
+                }
+                self.log("info", text);
+            }
+            PluginLinkState::Incompatible => {
+                let mut text = "OBS plugin link incompatible".to_string();
+                if let Some(version) = new.plugin_version.as_deref().filter(|v| !v.is_empty()) {
+                    text.push_str(&format!(" (plugin version {version})"));
+                }
+                if let Some(detail) = new.detail.as_deref().filter(|d| !d.is_empty()) {
+                    text.push_str(&format!(": {detail}"));
+                }
+                self.log("warn", text);
+            }
+            PluginLinkState::Error => {
+                let detail = new.detail.as_deref().unwrap_or("unknown pipe error");
+                self.log("error", format!("OBS plugin link error: {detail}"));
+            }
+            PluginLinkState::Listening => {
+                let text = match old.state {
+                    PluginLinkState::Connected => "OBS plugin disconnected; listening again",
+                    PluginLinkState::Incompatible | PluginLinkState::Error => {
+                        "OBS plugin link reset; listening again"
+                    }
+                    PluginLinkState::Listening => "OBS plugin link listening",
+                };
+                self.log("info", text);
+            }
+        }
+        // Surface link loss/refusal while audio is actively routed through the
+        // plugin: OBS silently stops receiving audio otherwise. One notice per
+        // Connected -> unhealthy transition; stats-only refreshes returned above.
+        let active_on_plugin_route = self.active_on_plugin_route();
+        if active_on_plugin_route
+            && old.state == PluginLinkState::Connected
+            && is_unhealthy_link_state(new.state)
+        {
+            self.plugin_link_loss_warned = true;
+            let detail = new.detail.as_deref().filter(|d| !d.is_empty());
+            self.set_notice(
+                NoticeLevel::Warning,
+                plugin_unhealthy_notice(new.state, detail),
+            );
+        }
+        if new.state == PluginLinkState::Connected && self.plugin_link_loss_warned {
+            self.plugin_link_loss_warned = false;
+            if active_on_plugin_route {
+                self.set_notice(
+                    NoticeLevel::Info,
+                    "OBS plugin reconnected — OBS is receiving audio",
+                );
+            }
+        }
+        self.sync_install_context();
+    }
+
+    /// True when a voice is active (playing or paused) and the main audio route
+    /// is the direct OBS plugin.
+    fn active_on_plugin_route(&self) -> bool {
+        self.settings.audio_route == AudioRoute::ObsPlugin
+            && self.current.is_some()
+            && matches!(self.playback.state, PlayState::Playing | PlayState::Paused)
+    }
+
+    /// Switching onto the plugin route while the link is already unhealthy and a
+    /// voice is active: warn once, since no Connected -> unhealthy transition can
+    /// fire for a link that was already down before the switch.
+    fn warn_if_plugin_route_unhealthy(&mut self, route: AudioRoute) {
+        if route != AudioRoute::ObsPlugin || !self.active_on_plugin_route() {
+            return;
+        }
+        let state = self.plugin_link.state;
+        if !is_unhealthy_link_state(state) {
+            return;
+        }
+        self.plugin_link_loss_warned = true;
+        let detail = self.plugin_link.detail.clone().filter(|d| !d.is_empty());
+        self.set_notice(
+            NoticeLevel::Warning,
+            plugin_unhealthy_notice(state, detail.as_deref()),
+        );
+    }
+
+    fn handle_install_event(&mut self, ev: InstallEvent) {
+        match ev {
+            InstallEvent::View(view) => {
+                self.plugin_install = view;
+            }
+            InstallEvent::PathAccepted(path) => {
+                if self.settings.obs_install_path != path {
+                    self.settings.obs_install_path = path.clone();
+                    self.dirty.settings = true;
+                }
+                let (log_text, notice) = match &path {
+                    Some(path) => (
+                        format!("Using OBS folder {path}"),
+                        format!("OBS folder set: {path}"),
+                    ),
+                    None => (
+                        "Cleared the custom OBS folder; using automatic discovery".into(),
+                        "OBS folder cleared; using automatic discovery".into(),
+                    ),
+                };
+                self.log("info", log_text);
+                self.set_notice(NoticeLevel::Info, notice);
+            }
+            InstallEvent::PathRejected { message, view } => {
+                self.plugin_install = view;
+                self.set_notice(NoticeLevel::Warning, message);
+            }
+            InstallEvent::Log { level, text } => self.log(&level, text),
+            InstallEvent::Notice { level, message } => self.set_notice(level, message),
         }
     }
 
@@ -624,24 +885,52 @@ impl Engine {
         self.frames_played.load(Ordering::Relaxed) * 1000 / audio::SAMPLE_RATE as u64
     }
 
+    /// Frames elapsed (ms) attributed to the loaded voice `cur`.
+    ///
+    /// While the mixer's `frames_played` still counts an outgoing voice (a
+    /// crossfade `Transition` is fading it out, or the mixer has not processed
+    /// the `Play` yet), `mixer_voice_token` differs from `cur.voice_token`; the
+    /// new voice has played zero frames yet so its elapsed time is 0. A paused
+    /// loaded voice keeps its token, so its frozen frames still count.
+    fn elapsed_ms_for(&self, cur: &Current) -> u64 {
+        if self.swap_pending_for(cur) {
+            0
+        } else {
+            self.frames_ms()
+        }
+    }
+
+    /// True while the mixer has not started `cur` yet: its `frames_played` and
+    /// `current_voice_token` still belong to the previous voice (or none).
+    fn swap_pending_for(&self, cur: &Current) -> bool {
+        self.mixer_voice_token.load(Ordering::Relaxed) != cur.voice_token
+    }
+
+    /// Position (ms) of the loaded voice `cur`: its start offset plus frames
+    /// elapsed for it (ignoring frames that still belong to an outgoing voice).
+    fn position_of(&self, cur: &Current) -> u64 {
+        cur.base_offset_ms.saturating_add(self.elapsed_ms_for(cur))
+    }
+
     fn refresh_position(&mut self) {
         if let Some(cur) = &self.current {
-            self.playback.position_ms = cur.base_offset_ms.saturating_add(self.frames_ms());
+            let position_ms = self.position_of(cur);
+            self.playback.position_ms = position_ms;
         }
     }
 
     fn current_position_ms(&self) -> u64 {
         match &self.current {
-            Some(cur) => cur.base_offset_ms.saturating_add(self.frames_ms()),
+            Some(cur) => self.position_of(cur),
             None => self.playback.position_ms,
         }
     }
 
-    /// Remember where the loaded voice is, in its playlist's runtime `saved` slot.
-    fn save_current_to_runtime(&mut self) {
+    /// Store `position_ms` as the loaded voice's saved resume point in its
+    /// playlist runtime.
+    fn remember_current_position(&mut self, position_ms: u64) {
         if let Some(cur) = self.current.clone() {
             if self.playlists.iter().any(|p| p.id == cur.playlist_id) {
-                let position_ms = self.current_position_ms();
                 let rt = self.runtimes.entry(cur.playlist_id).or_default();
                 rt.saved = Some(ResumePoint {
                     track_id: cur.track_id,
@@ -649,6 +938,12 @@ impl Engine {
                 });
             }
         }
+    }
+
+    /// Remember where the loaded voice is, in its playlist's runtime `saved` slot.
+    fn save_current_to_runtime(&mut self) {
+        let position_ms = self.current_position_ms();
+        self.remember_current_position(position_ms);
     }
 
     /// Forget the active voice without telling the audio worker anything.
@@ -704,6 +999,89 @@ impl Engine {
         for (_, cancel) in self.deferred_cancels.drain(..) {
             cancel.store(true, Ordering::Release);
         }
+    }
+
+    // ------------------------------------------------------------------ sink swaps
+
+    /// Capture the active voice before a sink change (route switch or output device
+    /// change): remembers the position in the playlist runtime, cancels the old
+    /// source immediately (no fade) and returns `(was_paused, playlist/track/position)`.
+    /// The caller sends the new `SetRoute`/`SetDevice` command(s) and then calls
+    /// [`Self::restart_voice_for_sink_change`].
+    fn take_voice_for_sink_change(&mut self) -> (bool, Option<(PlaylistId, TrackId, u64)>) {
+        let paused = self.playback.state == PlayState::Paused;
+        let position_ms = self.current_position_ms();
+        self.remember_current_position(position_ms);
+        let resume = self.current.take().map(|cur| {
+            cur.cancel.store(true, Ordering::Release);
+            (cur.playlist_id, cur.track_id, position_ms)
+        });
+        // Sink changes drop every voice immediately, including any fade in flight.
+        self.cancel_deferred_cancels();
+        self.pending_source_error = None;
+        (paused, resume)
+    }
+
+    /// Restart the voice captured by [`Self::take_voice_for_sink_change`] on the new
+    /// sink at its captured position (paused stays paused, no crossfade, no
+    /// `TrackEnded`). If the playlist/track vanished meanwhile, clear the playback
+    /// track like a failed seek (playlist/scene binding kept).
+    fn restart_voice_for_sink_change(
+        &mut self,
+        paused: bool,
+        resume: Option<(PlaylistId, TrackId, u64)>,
+    ) {
+        match resume {
+            Some((pid, track_id, position_ms))
+                if self.playlists.iter().any(|p| p.id == pid)
+                    && self.library.track(track_id).is_some() =>
+            {
+                self.start_track(pid, track_id, position_ms, paused, None);
+            }
+            Some(_) => {
+                self.clear_playback_track();
+                self.playback.playlist_id = self.live_playlist_id();
+                self.playback.scene = self.live_scene.clone();
+            }
+            None => {}
+        }
+    }
+
+    /// Switch the main audio sink to `route`, restarting the active voice at its
+    /// captured position (playing or paused) without touching playlist state.
+    fn apply_audio_route(&mut self, route: AudioRoute) {
+        let (paused, resume) = self.take_voice_for_sink_change();
+        let _ = self.audio_cmd.send(AudioCommand::SetRoute(route));
+        self.restart_voice_for_sink_change(paused, resume);
+    }
+
+    fn cmd_set_audio_route(&mut self, route: AudioRoute) {
+        if route == self.settings.audio_route {
+            return;
+        }
+        self.settings.audio_route = route;
+        self.dirty.settings = true;
+        self.after_audio_route_changed(route);
+    }
+
+    fn after_audio_route_changed(&mut self, route: AudioRoute) {
+        self.obs.setup_message = None;
+        self.log("info", format!("Audio route: {}", audio_route_label(route)));
+        self.apply_audio_route(route);
+        self.warn_if_plugin_route_unhealthy(route);
+    }
+
+    fn cmd_set_obs_install_path(&mut self, path: Option<String>) {
+        let normalized = normalize_obs_install_path(path);
+        self.forward_obs_install_path(normalized);
+    }
+
+    fn forward_obs_install_path(&mut self, normalized: Option<String>) {
+        match &normalized {
+            Some(path) => self.log("info", format!("Checking OBS folder… ({path})")),
+            None => self.log("info", "Clearing OBS folder…"),
+        }
+        self.send_install(InstallCommand::SetObsPath(normalized));
     }
 
     /// Go silent: ask the mixer to fade the active voice out and forget it here.
@@ -854,6 +1232,32 @@ impl Engine {
             None => AudioCommand::SetPaused(true),
         };
         let _ = self.audio_cmd.send(cmd);
+    }
+
+    /// Pause the active voice of `pid`. A normal voice is gated/faded as before.
+    /// A voice still mid-crossfade (`Transition` pending, outgoing voice still
+    /// fading) is replaced by a fresh paused voice at the incoming track's base
+    /// offset instead: that cancels the outgoing source, drops the pending swap,
+    /// resets `frames_played` (via `Play`) and keeps the incoming track silent
+    /// behind the pause gate. Unpausing then continues from the base offset.
+    fn pause_active_voice(&mut self, pid: PlaylistId) {
+        let pending_swap = self
+            .current
+            .as_ref()
+            .is_some_and(|cur| self.swap_pending_for(cur));
+        if pending_swap {
+            if let Some((track_id, position_ms)) = self
+                .current
+                .as_ref()
+                .map(|cur| (cur.track_id, cur.base_offset_ms))
+            {
+                self.start_track(pid, track_id, position_ms, true, None);
+            }
+            return;
+        }
+        self.refresh_position();
+        self.send_pause_voice();
+        self.playback.state = PlayState::Paused;
     }
 
     /// Resume the live voice: ramp back from silence when the pause fade is enabled,
@@ -1344,13 +1748,34 @@ impl Engine {
                 let _ = self.obs_cmd.send(ObsCommand::RefreshScenes);
             }
             Command::SetupObsSource => {
-                let _ = self.obs_cmd.send(ObsCommand::SetupSource);
-                self.log("info", "Setting up OBS audio source…");
+                let route = self.settings.audio_route;
+                let _ = self.obs_cmd.send(ObsCommand::SetupSource { route });
+                self.log(
+                    "info",
+                    format!(
+                        "Setting up OBS audio source ({})…",
+                        audio_route_label(route)
+                    ),
+                );
             }
             Command::ReconnectObs => {
                 let cfg = self.build_obs_config();
                 let _ = self.obs_cmd.send(ObsCommand::Connect(cfg));
                 self.log("info", "Reconnecting to OBS…");
+            }
+            Command::SetAudioRoute(route) => self.cmd_set_audio_route(route),
+            Command::SetObsInstallPath(path) => self.cmd_set_obs_install_path(path),
+            Command::InstallOrUpdatePlugin => {
+                self.log("info", "Installing or updating the OBS plugin…");
+                self.send_install(InstallCommand::InstallOrUpdate);
+            }
+            Command::UninstallPlugin => {
+                self.log("info", "Uninstalling the OBS plugin…");
+                self.send_install(InstallCommand::Uninstall);
+            }
+            Command::RestartObsForPlugin => {
+                self.log("info", "Restarting OBS for the plugin update…");
+                self.send_install(InstallCommand::RestartObs);
             }
 
             // ----- Extras -----
@@ -1950,9 +2375,7 @@ impl Engine {
             if is_live {
                 let has_voice = self.current.as_ref().is_some_and(|c| c.playlist_id == id);
                 if has_voice && self.playback.state == PlayState::Playing {
-                    self.refresh_position();
-                    self.send_pause_voice();
-                    self.playback.state = PlayState::Paused;
+                    self.pause_active_voice(id);
                 }
             }
         } else {
@@ -2167,9 +2590,7 @@ impl Engine {
             }
             self.dirty.playlists = true;
             if going_to_pause {
-                self.refresh_position();
-                self.send_pause_voice();
-                self.playback.state = PlayState::Paused;
+                self.pause_active_voice(pid);
                 let title = self.playback.title.clone();
                 self.log("info", format!("Paused \"{title}\""));
             } else {
@@ -2249,11 +2670,7 @@ impl Engine {
         let tx = if let Some(inject) = &self.preview_audio_inject {
             inject.clone()
         } else {
-            let AudioHandle {
-                cmd_tx,
-                frames_played: _,
-                events,
-            } = audio::spawn();
+            let AudioHandle { cmd_tx, events, .. } = audio::spawn();
             let ev_tx = self.ev_tx.clone();
             let spawned = std::thread::Builder::new()
                 .name("omm-preview-ev".into())
@@ -2425,6 +2842,16 @@ impl Engine {
             || old.obs_password != new.obs_password
             || old.obs_source_name != new.obs_source_name;
         let device_changed = old.output_device != new.output_device;
+        let route_changed = old.audio_route != new.audio_route;
+        // The OBS folder is validated by the installer worker; never persist the raw
+        // candidate here. Keep our value and forward it; `PathAccepted` persists it.
+        let install_path_candidate = if old.obs_install_path != new.obs_install_path {
+            let candidate = new.obs_install_path.clone();
+            new.obs_install_path = old.obs_install_path.clone();
+            Some(candidate)
+        } else {
+            None
+        };
         if device_changed {
             // Choosing a device (including Windows default = None) is an explicit
             // user choice that must persist across restarts.
@@ -2469,70 +2896,81 @@ impl Engine {
             };
             self.log("info", format!("Preview output device: {shown}"));
         }
-        if device_changed {
-            // `SetDevice` drops an active voice silently (no `TrackEnded`) and clears
-            // the pause gate, so forget the voice here and remember what to resume.
-            let paused = self.playback.state == PlayState::Paused;
-            self.save_current_to_runtime();
-            let resume = self.current.take().map(|cur| {
-                cur.cancel.store(true, Ordering::Release);
-                let position_ms = cur.base_offset_ms.saturating_add(self.frames_ms());
-                (cur.playlist_id, cur.track_id, position_ms)
-            });
-            // `SetDevice` drops every voice immediately, including any fade in flight.
-            self.cancel_deferred_cancels();
-            self.pending_source_error = None;
-
-            let _ = self
-                .audio_cmd
-                .send(AudioCommand::SetDevice(self.settings.output_device.clone()));
-            // Resolve the new endpoint's friendly name off the engine thread; the
-            // result arrives as `InternalEvent::OutputDeviceResolved` and is applied
-            // only if the selection has not changed again.
-            let device_id = self.settings.output_device.clone();
-            let tx = self.ev_tx.clone();
-            let spawned = std::thread::Builder::new()
-                .name("omm-devices".into())
-                .spawn(move || {
-                    let name = match audio::list_output_devices() {
-                        Ok(devices) => match device_id.as_deref() {
-                            Some(id) => devices.iter().find(|d| d.id == id).map(|d| d.name.clone()),
-                            None => devices
-                                .iter()
-                                .find(|d| d.is_default)
-                                .map(|d| d.name.clone()),
-                        },
-                        Err(_) => None,
-                    };
-                    let _ = tx.send(InternalEvent::OutputDeviceResolved { device_id, name });
-                });
-            if spawned.is_err() {
-                self.log("warn", "Could not start the audio device lookup");
-            }
-            let shown = if self.settings.output_device_name.is_empty() {
-                "system default".to_string()
+        if device_changed || route_changed {
+            // On the OBS plugin route a device-only change only updates the cable
+            // endpoint remembered by the mixer (`SetDevice` leaves the active plugin
+            // voice untouched), so the voice must not be taken/restarted there.
+            let device_only_on_plugin = device_changed
+                && !route_changed
+                && self.settings.audio_route == AudioRoute::ObsPlugin;
+            let restart_voice = !device_only_on_plugin;
+            let (paused, resume) = if restart_voice {
+                // `SetDevice`/`SetRoute` on the cable route (or a route switch) drop
+                // an active voice silently (no `TrackEnded`) and clear the pause
+                // gate, so forget the voice here and remember what to resume.
+                self.take_voice_for_sink_change()
             } else {
-                self.settings.output_device_name.clone()
+                (false, None)
             };
-            self.log("info", format!("Audio output device: {shown}"));
 
-            // Keep the music going on the new endpoint: restart the same track at
-            // the same offset (still paused if it was paused). A failed open will
-            // report DeviceError and was handled as a stop, never a retry loop.
-            match resume {
-                Some((pid, track_id, position_ms))
-                    if self.playlists.iter().any(|p| p.id == pid)
-                        && self.library.track(track_id).is_some() =>
-                {
-                    self.start_track(pid, track_id, position_ms, paused, None);
+            if device_changed {
+                let _ = self
+                    .audio_cmd
+                    .send(AudioCommand::SetDevice(self.settings.output_device.clone()));
+                // Resolve the new endpoint's friendly name off the engine thread; the
+                // result arrives as `InternalEvent::OutputDeviceResolved` and is applied
+                // only if the selection has not changed again.
+                let device_id = self.settings.output_device.clone();
+                let tx = self.ev_tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("omm-devices".into())
+                    .spawn(move || {
+                        let name = match audio::list_output_devices() {
+                            Ok(devices) => match device_id.as_deref() {
+                                Some(id) => {
+                                    devices.iter().find(|d| d.id == id).map(|d| d.name.clone())
+                                }
+                                None => devices
+                                    .iter()
+                                    .find(|d| d.is_default)
+                                    .map(|d| d.name.clone()),
+                            },
+                            Err(_) => None,
+                        };
+                        let _ = tx.send(InternalEvent::OutputDeviceResolved { device_id, name });
+                    });
+                if spawned.is_err() {
+                    self.log("warn", "Could not start the audio device lookup");
                 }
-                Some(_) => {
-                    self.clear_playback_track();
-                    self.playback.playlist_id = self.live_playlist_id();
-                    self.playback.scene = self.live_scene.clone();
-                }
-                None => {}
+                let shown = if self.settings.output_device_name.is_empty() {
+                    "system default".to_string()
+                } else {
+                    self.settings.output_device_name.clone()
+                };
+                self.log("info", format!("Audio output device: {shown}"));
             }
+
+            if route_changed {
+                let route = self.settings.audio_route;
+                self.obs.setup_message = None;
+                let _ = self.audio_cmd.send(AudioCommand::SetRoute(route));
+                self.log("info", format!("Audio route: {}", audio_route_label(route)));
+            }
+
+            if restart_voice {
+                // Keep the music going on the new endpoint/route: restart the same
+                // track at the same offset (still paused if it was paused). A failed
+                // open will report DeviceError and be handled as a stop, never a retry
+                // loop.
+                self.restart_voice_for_sink_change(paused, resume);
+            }
+        }
+        if route_changed {
+            let route = self.settings.audio_route;
+            self.warn_if_plugin_route_unhealthy(route);
+        }
+        if let Some(candidate) = install_path_candidate {
+            self.forward_obs_install_path(candidate);
         }
         if obs_changed {
             let cfg = self.build_obs_config();
@@ -2558,6 +2996,8 @@ impl Engine {
                 self.handle_preview_source_event(generation, event)
             }
             InternalEvent::Obs(e) => self.handle_obs_event(e),
+            InternalEvent::Plugin(ev) => self.handle_plugin_event(ev),
+            InternalEvent::PluginInstall(ev) => self.handle_install_event(ev),
             InternalEvent::YoutubeResolved { url, result } => {
                 self.handle_youtube_resolved(url, result)
             }
@@ -2874,7 +3314,9 @@ impl Engine {
                 self.obs.connected = true;
                 self.obs.version = version.clone();
                 self.obs.error = None;
+                self.obs.setup_message = None;
                 self.log("info", format!("Connected to OBS (WebSocket {version})"));
+                self.sync_install_context();
             }
             ObsEvent::Disconnected { reason } => {
                 // While OBS is unreachable the worker retries with backoff and
@@ -2888,12 +3330,16 @@ impl Engine {
                 // old cards or a false LIVE scene while disconnected.
                 self.obs.scenes.clear();
                 self.obs.current_scene = None;
+                self.obs.setup_message = None;
+                self.obs.streaming = false;
+                self.obs.recording = false;
                 if was_connected || reason_changed {
                     self.obs.error = Some(reason.clone());
                     // Keep playing and keep `live_scene`: a reconnect that reports
                     // the same program scene must not restart or stop playback.
                     self.log("warn", format!("OBS disconnected: {reason}"));
                 }
+                self.sync_install_context();
             }
             ObsEvent::Scenes { scenes, current } => {
                 // Every OBS scene gets its own playlist as soon as it is learned
@@ -2932,6 +3378,44 @@ impl Engine {
                 } else {
                     self.log("warn", format!("OBS setup failed: {message}"));
                 }
+                self.set_notice(
+                    if ok {
+                        NoticeLevel::Success
+                    } else {
+                        NoticeLevel::Warning
+                    },
+                    message,
+                );
+            }
+            ObsEvent::Activity {
+                streaming,
+                recording,
+            } => {
+                let was_streaming = self.obs.streaming;
+                let was_recording = self.obs.recording;
+                self.obs.streaming = streaming;
+                self.obs.recording = recording;
+                if streaming != was_streaming {
+                    self.log(
+                        "info",
+                        if streaming {
+                            "OBS started streaming"
+                        } else {
+                            "OBS stopped streaming"
+                        },
+                    );
+                }
+                if recording != was_recording {
+                    self.log(
+                        "info",
+                        if recording {
+                            "OBS started recording"
+                        } else {
+                            "OBS stopped recording"
+                        },
+                    );
+                }
+                self.sync_install_context();
             }
             ObsEvent::Log { message } => self.log("info", message),
         }
@@ -2944,6 +3428,9 @@ impl Drop for Engine {
         self.cancel_deferred_cancels();
         // Ensure no preview audio worker/device lingers when the engine goes away.
         self.stop_preview_internal();
+        if let Some(link) = &self.plugin_link_handle {
+            link.shutdown();
+        }
         // Best-effort final save (e.g. when the engine thread unwinds).
         if self.dirty.settings {
             let _ = storage::save_settings(&self.dir, &self.settings);
@@ -2960,6 +3447,50 @@ impl Drop for Engine {
 /// Simple English count phrase: `1 track`, `2 tracks`.
 fn plural(count: usize, singular: &str) -> String {
     format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
+}
+
+/// Display label for the main playback audio route (log/status text).
+fn audio_route_label(route: AudioRoute) -> &'static str {
+    match route {
+        AudioRoute::Cable => "VB-Cable",
+        AudioRoute::ObsPlugin => "OBS plugin (direct)",
+    }
+}
+
+/// True for link states in which OBS is not receiving plugin audio.
+fn is_unhealthy_link_state(state: PluginLinkState) -> bool {
+    matches!(
+        state,
+        PluginLinkState::Listening | PluginLinkState::Incompatible | PluginLinkState::Error
+    )
+}
+
+/// User-facing Warning text for an unhealthy plugin link while audio is routed
+/// through the plugin.
+fn plugin_unhealthy_notice(state: PluginLinkState, detail: Option<&str>) -> String {
+    let detail = detail.filter(|d| !d.is_empty());
+    match state {
+        PluginLinkState::Listening => {
+            "OBS plugin link lost — OBS is not receiving audio".to_string()
+        }
+        PluginLinkState::Incompatible => match detail {
+            Some(detail) => {
+                format!("OBS plugin link incompatible — OBS is not receiving audio: {detail}")
+            }
+            None => "OBS plugin link incompatible — OBS is not receiving audio".to_string(),
+        },
+        _ => match detail {
+            Some(detail) => {
+                format!("OBS plugin link error — OBS is not receiving audio: {detail}")
+            }
+            None => "OBS plugin link error — OBS is not receiving audio".to_string(),
+        },
+    }
+}
+
+/// Normalize a user-supplied OBS folder path: trimmed; blank becomes `None`.
+fn normalize_obs_install_path(path: Option<String>) -> Option<String> {
+    path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
 }
 
 /// Human-readable skip-count parts for an import outcome log/notice line.
@@ -3003,6 +3534,7 @@ pub(crate) mod test_support {
         pub audio_rx: Receiver<AudioCommand>,
         pub preview_rx: Receiver<AudioCommand>,
         pub obs_rx: Receiver<ObsCommand>,
+        pub install_rx: Receiver<InstallCommand>,
     }
 
     impl TestWiring {
@@ -3014,6 +3546,9 @@ pub(crate) mod test_support {
         }
         pub fn obs_cmds(&self) -> Vec<ObsCommand> {
             self.obs_rx.try_iter().collect()
+        }
+        pub fn install_cmds(&self) -> Vec<InstallCommand> {
+            self.install_rx.try_iter().collect()
         }
     }
 
@@ -3058,6 +3593,7 @@ pub(crate) mod test_support {
             let (audio_cmd, audio_rx) = crossbeam_channel::unbounded::<AudioCommand>();
             let (preview_cmd, preview_rx) = crossbeam_channel::unbounded::<AudioCommand>();
             let (obs_cmd, obs_rx) = crossbeam_channel::unbounded::<ObsCommand>();
+            let (install_cmd, install_rx) = crossbeam_channel::unbounded::<InstallCommand>();
             let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
             let snap_slot: SnapSlot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
             let engine = Engine {
@@ -3074,6 +3610,9 @@ pub(crate) mod test_support {
                 covers: BTreeMap::new(),
                 ytdlp_install: None,
                 custom_themes: Vec::new(),
+                plugin_link: PluginLinkView::default(),
+                plugin_install: PluginInstallView::default(),
+                plugin_link_loss_warned: false,
                 notice: None,
                 recent_notices: VecDeque::new(),
                 notice_seq: 1,
@@ -3105,9 +3644,13 @@ pub(crate) mod test_support {
                 cmd_rx,
                 audio_cmd,
                 frames_played: Arc::new(AtomicU64::new(0)),
+                mixer_voice_token: Arc::new(AtomicU64::new(0)),
                 preview_audio: None,
                 preview_audio_inject: Some(preview_cmd),
                 obs_cmd,
+                plugin_link_handle: None,
+                install: None,
+                install_inject: Some(install_cmd),
                 snap_slot,
             };
             (
@@ -3116,6 +3659,7 @@ pub(crate) mod test_support {
                     audio_rx,
                     preview_rx,
                     obs_rx,
+                    install_rx,
                 },
             )
         }

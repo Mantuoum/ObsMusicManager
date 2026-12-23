@@ -26,6 +26,18 @@ jobs:
           if ($version -ne $cargoVersion) { throw "Tag $tag does not match Cargo.toml version $cargoVersion" }
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Verify plugin version constants match
+        shell: pwsh
+        run: |
+          $appMatch = Select-String -Path "src\plugin\protocol.rs" -Pattern 'pub const PLUGIN_VERSION:\s*&str\s*=\s*"([^"]+)"'
+          if (-not $appMatch) { throw "PLUGIN_VERSION not found in src\plugin\protocol.rs" }
+          $pluginMatch = Select-String -Path "plugin\src\plugin.cpp" -Pattern 'constexpr const char \*PLUGIN_VERSION\s*=\s*"([^"]+)"'
+          if (-not $pluginMatch) { throw "PLUGIN_VERSION not found in plugin\src\plugin.cpp" }
+          $appVersion = $appMatch.Matches[0].Groups[1].Value
+          $pluginVersion = $pluginMatch.Matches[0].Groups[1].Value
+          if ($appVersion -ne $pluginVersion) { throw "Plugin version mismatch: app expects $appVersion, plugin reports $pluginVersion" }
+          "Plugin version constants match: $appVersion"
+
       - name: Build release executable
         run: cargo build --release --locked
 
@@ -40,15 +52,28 @@ jobs:
           if ($subsystem -ne 2) { throw "Expected Windows GUI subsystem (2), got $subsystem" }
           "Release executable: $((Get-Item $exe).Length) bytes, PE subsystem $subsystem (Windows GUI)"
 
-      - name: Package release zip
+      - name: Build OBS plugin DLL (OBS 33 headers + stub obs.lib, CTest)
         shell: pwsh
         run: |
-          $stage = "dist\stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\release\obs-music-manager.exe", "README.md", "THIRD_PARTY_NOTICES.md" -Destination $stage
+          powershell -ExecutionPolicy Bypass -File plugin\build.ps1 -StubObsImportLib -BuildDir "$env:RUNNER_TEMP\omm-plugin-build"
+          if ($LASTEXITCODE -ne 0) { throw "Plugin build failed" }
+          $dll = Join-Path $env:RUNNER_TEMP "omm-plugin-build\cmake-build\layout\obs-music-manager\obs-music-manager.dll"
+          if (-not (Test-Path $dll)) { throw "Plugin DLL not found at $dll" }
+          "Plugin DLL: $((Get-Item $dll).Length) bytes"
+
+      - name: Package release and plugin zips
+        shell: pwsh
+        run: |
+          $dll = Join-Path $env:RUNNER_TEMP "omm-plugin-build\cmake-build\layout\obs-music-manager\obs-music-manager.dll"
+          & powershell -ExecutionPolicy Bypass -File scripts\package-release.ps1 -Version $env:VERSION -ExePath "target\release\obs-music-manager.exe" -PluginDll $dll -DistDir "dist"
+          if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
           $zip = "dist\obs-music-manager-$env:VERSION-windows-x64.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $pluginZip = "dist\obs-music-manager-plugin-$env:VERSION.zip"
+          foreach ($asset in @($zip, $pluginZip)) {
+            if (-not (Test-Path $asset)) { throw "Missing packaged asset $asset" }
+          }
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PLUGIN_ZIP=$pluginZip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Create GitHub Release
         shell: pwsh
@@ -56,4 +81,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $title = "Obs Music Manager $env:VERSION"
-          gh release create $env:GITHUB_REF_NAME $env:ZIP --title $title --generate-notes
+          gh release create $env:GITHUB_REF_NAME $env:ZIP $env:PLUGIN_ZIP --title $title --generate-notes

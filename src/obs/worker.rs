@@ -22,8 +22,10 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
+use crate::api::AudioRoute;
+
 use super::protocol::{self, Incoming, Response};
-use super::{ObsCommand, ObsConfig, ObsEvent};
+use super::{is_plugin_input_kind, ObsCommand, ObsConfig, ObsEvent, INPUT_KIND_OBS_PLUGIN};
 
 /// Socket read timeout while connected: also the worst-case command latency.
 const READ_POLL: Duration = Duration::from_millis(100);
@@ -33,9 +35,17 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a single request may wait for its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often streaming/recording state is refreshed while connected. Kept short
+/// (500 ms) so the installer streaming/recording guard never lags long.
+const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Per-request timeout for those best-effort status polls, so a server that does
+/// not answer them cannot stall commands or scene events for long.
+const ACTIVITY_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
 const BACKOFF_START_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 8_000;
 const NOT_CONNECTED: &str = "Not connected to OBS";
+/// Actionable error when OBS does not list the direct source plugin input kind.
+const PLUGIN_MISSING_ERROR: &str = "OBS does not list the Obs Music Manager source plugin. Install/update the bundled plugin (Settings \u{2192} OBS) or copy obs-music-manager.dll for OBS 33+ to C:\\ProgramData\\obs-studio\\plugins\\obs-music-manager\\ (portable: <OBS folder>\\plugins\\obs-music-manager\\) and restart OBS.";
 
 pub(crate) fn run(cmd_rx: Receiver<ObsCommand>, ev_tx: Sender<ObsEvent>) {
     let mut worker = Worker {
@@ -80,6 +90,32 @@ enum CallResult {
 struct SessionFlags {
     /// Set by `SceneListChanged` / `CurrentSceneCollectionChanged`; acted on by the session loop.
     refresh_scenes: bool,
+}
+
+/// Last known streaming/recording state for one session.
+struct ActivityPoll {
+    streaming: bool,
+    recording: bool,
+    /// Values last emitted to the engine; `None` until the first poll emits them.
+    last_emitted: Option<(bool, bool)>,
+    next_poll: Instant,
+    /// Set after the server answers `UnknownRequestType`; avoids polling it forever.
+    stream_unsupported: bool,
+    record_unsupported: bool,
+}
+
+impl ActivityPoll {
+    fn new() -> Self {
+        ActivityPoll {
+            streaming: false,
+            recording: false,
+            last_emitted: None,
+            // The first poll runs during session startup and schedules the next one.
+            next_poll: Instant::now(),
+            stream_unsupported: false,
+            record_unsupported: false,
+        }
+    }
 }
 
 struct Session {
@@ -273,7 +309,7 @@ impl Worker {
                 IdleResult::Continue
             }
             ObsCommand::Shutdown => IdleResult::Exit,
-            ObsCommand::SetupSource => {
+            ObsCommand::SetupSource { .. } => {
                 self.emit(ObsEvent::SetupResult {
                     ok: false,
                     message: NOT_CONNECTED.to_owned(),
@@ -296,7 +332,7 @@ impl Worker {
                 Ok(ObsCommand::Connect(cfg)) => return WaitResult::Reconnect(cfg),
                 Ok(ObsCommand::Disconnect) => return WaitResult::Disconnected,
                 Ok(ObsCommand::Shutdown) => return WaitResult::Shutdown,
-                Ok(ObsCommand::SetupSource) => self.emit(ObsEvent::SetupResult {
+                Ok(ObsCommand::SetupSource { .. }) => self.emit(ObsEvent::SetupResult {
                     ok: false,
                     message: NOT_CONNECTED.to_owned(),
                 }),
@@ -310,14 +346,22 @@ impl Worker {
     /// Runs an identified session until it ends. Returns the exit reason and
     /// whether the session ever got a working snapshot (used to reset backoff).
     fn run_session(&mut self, session: &mut Session, config: &ObsConfig) -> (SessionExit, bool) {
+        let mut flags = SessionFlags::default();
+        let mut healthy = false;
+
+        // Streaming/recording state: query and emit the real Activity BEFORE Connected,
+        // so the core's Connected handler (installer streaming/recording guards) already
+        // has the real flags and never sees a stale idle state after connect/reconnect.
+        let mut activity = ActivityPoll::new();
+        if let Err(exit) = self.poll_activity(session, &mut flags, &mut activity) {
+            return (exit, healthy);
+        }
+
         // `hello_version` is the obs-websocket protocol version from Hello, not the
         // OBS Studio version; the core/UI label it accordingly.
         self.emit(ObsEvent::Connected {
             version: session.hello_version.clone(),
         });
-
-        let mut flags = SessionFlags::default();
-        let mut healthy = false;
 
         // Initial scene snapshot.
         match self.fetch_scenes(session, &mut flags) {
@@ -335,6 +379,11 @@ impl Worker {
                     Err(exit) => return (exit, healthy),
                 }
                 continue;
+            }
+            if Instant::now() >= activity.next_poll {
+                if let Err(exit) = self.poll_activity(session, &mut flags, &mut activity) {
+                    return (exit, healthy);
+                }
             }
 
             // Short read timeout: commands are polled ~10 times a second while idle.
@@ -380,8 +429,8 @@ impl Worker {
                         return Some(exit);
                     }
                 }
-                ObsCommand::SetupSource => {
-                    if let Err(exit) = self.setup_source(session, config, flags) {
+                ObsCommand::SetupSource { route } => {
+                    if let Err(exit) = self.setup_source(session, config, flags, route) {
                         return Some(exit);
                     }
                 }
@@ -401,6 +450,9 @@ impl Worker {
             Ok(Incoming::Response(response)) => {
                 if awaited == Some(response.request_id.as_str()) {
                     Some(response)
+                } else if is_activity_request(&response.request_type) {
+                    // Best-effort status polls time out silently; drop late answers too.
+                    None
                 } else {
                     // Answer to a request that already timed out; nothing waits for it.
                     self.log(format!(
@@ -445,12 +497,15 @@ impl Worker {
     /// While waiting: events are processed as usual, `RefreshScenes` /
     /// `SetupSource` are deferred until this request finishes, and
     /// `Connect` / `Disconnect` / `Shutdown` abort the wait immediately.
-    fn request(
+    /// `timeout` bounds how long the response may take (normal requests use
+    /// `REQUEST_TIMEOUT`, best-effort activity polls use `ACTIVITY_REQUEST_TIMEOUT`).
+    fn request_with_timeout(
         &mut self,
         session: &mut Session,
         flags: &mut SessionFlags,
         request_type: &str,
         data: Option<Value>,
+        timeout: Duration,
     ) -> RequestOutcome {
         let request_id = session.next_request_id.to_string();
         session.next_request_id += 1;
@@ -463,7 +518,7 @@ impl Worker {
             )));
         }
 
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             // Commands keep flowing while we wait.
             loop {
@@ -526,12 +581,91 @@ impl Worker {
         request_type: &str,
         data: Option<Value>,
     ) -> CallResult {
-        match self.request(session, flags, request_type, data) {
+        self.call_with_timeout(session, flags, request_type, data, REQUEST_TIMEOUT)
+    }
+
+    fn call_with_timeout(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+        request_type: &str,
+        data: Option<Value>,
+        timeout: Duration,
+    ) -> CallResult {
+        match self.request_with_timeout(session, flags, request_type, data, timeout) {
             RequestOutcome::Ok(response) => CallResult::Ok(response),
             RequestOutcome::Failed(response) => CallResult::Failed(response),
             RequestOutcome::Timeout => CallResult::Timeout,
             RequestOutcome::Exit(exit) => CallResult::Exit(exit),
         }
+    }
+
+    /// Refreshes `GetStreamStatus` / `GetRecordStatus` (`outputActive`) best effort.
+    ///
+    /// - A successful answer updates the known value.
+    /// - `UnknownRequestType` disables that request for this session and forces its
+    ///   value to `false`.
+    /// - A timeout or other failure keeps the last known value, so a streaming or
+    ///   recording OBS never briefly looks idle because one poll failed.
+    /// - Emits `Activity` after the first poll and whenever either value changes.
+    ///   Failures never end the session.
+    fn poll_activity(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+        activity: &mut ActivityPoll,
+    ) -> Result<(), SessionExit> {
+        if !activity.stream_unsupported {
+            match self.call_with_timeout(
+                session,
+                flags,
+                "GetStreamStatus",
+                None,
+                ACTIVITY_REQUEST_TIMEOUT,
+            ) {
+                CallResult::Ok(response) => activity.streaming = output_active(&response.data),
+                CallResult::Failed(response)
+                    if response.status.code == protocol::REQUEST_UNKNOWN_TYPE =>
+                {
+                    activity.stream_unsupported = true;
+                    activity.streaming = false;
+                }
+                CallResult::Failed(_) | CallResult::Timeout => {}
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        }
+
+        if !activity.record_unsupported {
+            match self.call_with_timeout(
+                session,
+                flags,
+                "GetRecordStatus",
+                None,
+                ACTIVITY_REQUEST_TIMEOUT,
+            ) {
+                CallResult::Ok(response) => activity.recording = output_active(&response.data),
+                CallResult::Failed(response)
+                    if response.status.code == protocol::REQUEST_UNKNOWN_TYPE =>
+                {
+                    activity.record_unsupported = true;
+                    activity.recording = false;
+                }
+                CallResult::Failed(_) | CallResult::Timeout => {}
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        }
+
+        activity.next_poll = Instant::now() + ACTIVITY_POLL_INTERVAL;
+
+        let current = (activity.streaming, activity.recording);
+        if activity.last_emitted != Some(current) {
+            activity.last_emitted = Some(current);
+            self.emit(ObsEvent::Activity {
+                streaming: current.0,
+                recording: current.1,
+            });
+        }
+        Ok(())
     }
 
     /// `GetSceneList` + `GetCurrentProgramScene` → `ObsEvent::Scenes`.
@@ -599,8 +733,13 @@ impl Worker {
         session: &mut Session,
         config: &ObsConfig,
         flags: &mut SessionFlags,
+        route: AudioRoute,
     ) -> Result<(), SessionExit> {
-        match self.setup_steps(session, config, flags) {
+        let outcome = match route {
+            AudioRoute::Cable => self.setup_steps(session, config, flags),
+            AudioRoute::ObsPlugin => self.setup_plugin_steps(session, config, flags),
+        };
+        match outcome {
             Ok(Ok(message)) => {
                 self.emit(ObsEvent::SetupResult { ok: true, message });
                 Ok(())
@@ -777,7 +916,224 @@ impl Worker {
         }
 
         // --- 4. Monitor type NONE, so the source never plays back into the stream mix ---
-        // Best effort: failures (older/newer servers) are ignored.
+        self.set_monitor_none(session, flags, name)?;
+
+        // --- 5. Make sure the source is an enabled scene item in every scene ---
+        let coverage =
+            self.cover_scenes(session, flags, name, &scenes, created_scene.as_deref())?;
+
+        // --- 6. One-line summary ---
+        let total = scenes.len();
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(if created {
+            if want_device.is_some() {
+                format!("Created '{name}' on the selected capture device")
+            } else {
+                format!("Created '{name}'")
+            }
+        } else if device_updated {
+            format!("Updated '{name}' on the selected capture device")
+        } else {
+            format!("'{name}' already exists")
+        });
+        if let Some(error) = &device_error {
+            parts.push(format!("could not set the capture device ({error})"));
+        }
+        let (scene_parts, scenes_ok) = scene_coverage_parts(&coverage, total, created);
+        parts.extend(scene_parts);
+        if want_device.is_none() {
+            parts.push(format!(
+                "select \"CABLE Output\" as the device for '{name}' in OBS (Source Properties) if it is not set yet"
+            ));
+        }
+
+        let ok = scenes_ok && device_error.is_none();
+        let message = format!("{}.", parts.join("; "));
+        Ok(if ok { Ok(message) } else { Err(message) })
+    }
+
+    /// `SetupSource` for `AudioRoute::ObsPlugin`: the direct OBS source plugin input.
+    /// Never touches the cable `wasapi_input_capture` input or its scene items.
+    fn setup_plugin_steps(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+    ) -> Result<Result<String, String>, SessionExit> {
+        let source_name = config.source_name.trim();
+        let cable_name = if source_name.is_empty() {
+            "Scene Music"
+        } else {
+            source_name
+        };
+        let derived_name = format!("{cable_name} (Direct)");
+
+        // --- 1. Is the plugin source kind available in OBS? ---
+        // If the server does not know GetInputKindList at all, fall through and let
+        // CreateInput surface its own error instead.
+        match self.call(session, flags, "GetInputKindList", None) {
+            CallResult::Ok(response) => {
+                let kinds = parse_input_kinds(&response.data);
+                if !kinds.iter().any(|kind| is_plugin_input_kind(kind)) {
+                    return Ok(Err(PLUGIN_MISSING_ERROR.to_owned()));
+                }
+            }
+            CallResult::Failed(response)
+                if response.status.code == protocol::REQUEST_UNKNOWN_TYPE => {}
+            CallResult::Failed(response) => {
+                return Ok(Err(format!(
+                    "Could not read the OBS input kind list: {}",
+                    response.error_text()
+                )));
+            }
+            CallResult::Timeout => {
+                return Ok(Err("OBS did not answer GetInputKindList in time".to_owned()));
+            }
+            CallResult::Exit(exit) => return Err(exit),
+        }
+
+        // --- 2. Collision on the derived name, else reuse an existing plugin input ---
+        let inputs = match self.call(session, flags, "GetInputList", None) {
+            CallResult::Ok(response) => protocol::parse_input_list(&response.data),
+            CallResult::Failed(response) => {
+                return Ok(Err(format!(
+                    "Could not read the OBS input list: {}",
+                    response.error_text()
+                )));
+            }
+            CallResult::Timeout => {
+                return Ok(Err("OBS did not answer GetInputList in time".into()));
+            }
+            CallResult::Exit(exit) => return Err(exit),
+        };
+        if let Some(input) = inputs.iter().find(|input| input.name == derived_name) {
+            if !input_is_plugin_kind(input) {
+                let kind = input.unversioned_kind.as_deref().unwrap_or({
+                    if input.kind.is_empty() {
+                        "unknown kind"
+                    } else {
+                        &input.kind
+                    }
+                });
+                return Ok(Err(format!(
+                    "'{derived_name}' already exists in OBS but is not an Obs Music Manager direct source ({kind}). Rename or remove it, or choose another source name in Settings."
+                )));
+            }
+        }
+        let mut plugin_inputs: Vec<_> = inputs
+            .iter()
+            .filter(|input| input_is_plugin_kind(input))
+            .collect();
+        plugin_inputs.sort_by(|a, b| a.name.cmp(&b.name));
+        let existing = plugin_inputs
+            .iter()
+            .find(|input| input.name == derived_name)
+            .or_else(|| plugin_inputs.first())
+            .copied()
+            .cloned();
+        let name = existing
+            .as_ref()
+            .map(|input| input.name.clone())
+            .unwrap_or_else(|| derived_name.clone());
+
+        // --- 3. Scene list: needed both for the target scene and to cover every scene ---
+        let scene_list = match self.call(session, flags, "GetSceneList", None) {
+            CallResult::Ok(response) => response,
+            CallResult::Failed(response) => {
+                return Ok(Err(format!(
+                    "Could not read the OBS scene list: {}",
+                    response.error_text()
+                )));
+            }
+            CallResult::Timeout => {
+                return Ok(Err("OBS did not answer GetSceneList in time".into()));
+            }
+            CallResult::Exit(exit) => return Err(exit),
+        };
+        let scenes = protocol::parse_scene_names(&scene_list.data);
+        if scenes.is_empty() {
+            return Ok(Err(format!("OBS has no scenes to put '{name}' in.")));
+        }
+        let list_current = scene_list
+            .data
+            .get("currentProgramSceneName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        // --- 4. Create the plugin input, or reuse the existing one as-is ---
+        let mut created = false;
+        let mut created_scene: Option<String> = None;
+        if existing.is_none() {
+            let current = match self.call(session, flags, "GetCurrentProgramScene", None) {
+                CallResult::Ok(response) => protocol::parse_current_scene(&response.data),
+                CallResult::Failed(_) | CallResult::Timeout => None,
+                CallResult::Exit(exit) => return Err(exit),
+            };
+            let target = current
+                .or(list_current)
+                .filter(|scene| scenes.iter().any(|known| known == scene))
+                .unwrap_or_else(|| scenes[0].clone());
+
+            let data = json!({
+                "inputName": name,
+                "inputKind": INPUT_KIND_OBS_PLUGIN,
+                "sceneName": target,
+                "sceneItemEnabled": true,
+            });
+            match self.call(session, flags, "CreateInput", Some(data)) {
+                CallResult::Ok(_) => {
+                    created = true;
+                    created_scene = Some(target);
+                }
+                // Raced with someone else creating it; treat as existing.
+                CallResult::Failed(response) if response.is_already_exists() => {}
+                CallResult::Failed(response) => {
+                    return Ok(Err(format!(
+                        "Could not create '{name}' in OBS: {}",
+                        response.error_text()
+                    )));
+                }
+                CallResult::Timeout => {
+                    return Ok(Err(format!(
+                        "OBS did not answer CreateInput for '{name}' in time"
+                    )));
+                }
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        }
+
+        // --- 5. Monitor type NONE, best effort (plugin input has no device settings) ---
+        self.set_monitor_none(session, flags, &name)?;
+
+        // --- 6. Make sure the plugin input is an enabled scene item in every scene ---
+        let coverage =
+            self.cover_scenes(session, flags, &name, &scenes, created_scene.as_deref())?;
+
+        // --- 7. One-line summary ---
+        let total = scenes.len();
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(if created {
+            format!("Created plugin source '{name}'")
+        } else {
+            format!("Plugin source '{name}' already exists")
+        });
+        let (scene_parts, scenes_ok) = scene_coverage_parts(&coverage, total, created);
+        parts.extend(scene_parts);
+        parts.push(format!(
+            "the VB-Cable source '{cable_name}' is left in place"
+        ));
+        let message = format!("{}.", parts.join("; "));
+        Ok(if scenes_ok { Ok(message) } else { Err(message) })
+    }
+
+    /// Monitor type NONE, so the source never plays back into the stream mix.
+    /// Best effort: failures (older/newer servers) are ignored.
+    fn set_monitor_none(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+        name: &str,
+    ) -> Result<(), SessionExit> {
         match self.call(
             session,
             flags,
@@ -800,23 +1156,30 @@ impl Worker {
             CallResult::Exit(exit) => return Err(exit),
             _ => {}
         }
+        Ok(())
+    }
 
-        // --- 5. Make sure the source is an enabled scene item in every scene ---
-        // Real OBS does NOT refuse duplicate scene items, so check GetSceneItemList
-        // first; "already exists" errors are still tolerated for other servers.
-        // An existing item can be disabled (the user unchecked it in OBS), in which
-        // case it produces no audio in that scene: re-enable every disabled copy with
-        // SetSceneItemEnabled before counting the scene as covered.
-        let mut added = 0usize;
-        let mut present = 0usize;
-        let mut reenabled = 0usize;
-        let mut failed: Vec<String> = Vec::new();
-        let mut reenable_failed: Vec<String> = Vec::new();
+    /// Makes sure `name` is an enabled scene item in every scene.
+    ///
+    /// Real OBS does NOT refuse duplicate scene items, so check GetSceneItemList
+    /// first; "already exists" errors are still tolerated for other servers.
+    /// An existing item can be disabled (the user unchecked it in OBS), in which
+    /// case it produces no audio in that scene: re-enable every disabled copy with
+    /// SetSceneItemEnabled before counting the scene as covered.
+    fn cover_scenes(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+        name: &str,
+        scenes: &[String],
+        created_scene: Option<&str>,
+    ) -> Result<SceneCoverage, SessionExit> {
+        let mut coverage = SceneCoverage::default();
 
-        for scene in &scenes {
-            if created_scene.as_deref() == Some(scene.as_str()) {
+        for scene in scenes {
+            if created_scene == Some(scene.as_str()) {
                 // CreateInput already added it as an enabled item in this scene.
-                present += 1;
+                coverage.present += 1;
                 continue;
             }
             let items = match self.call(
@@ -834,7 +1197,7 @@ impl Worker {
                 .filter(|item| item.source_name == name)
                 .collect();
             if !matching.is_empty() {
-                present += 1;
+                coverage.present += 1;
                 let mut scene_reenabled = false;
                 let mut scene_error: Option<String> = None;
                 for item in matching.iter().filter(|item| !item.enabled) {
@@ -864,10 +1227,10 @@ impl Worker {
                     }
                 }
                 if scene_reenabled {
-                    reenabled += 1;
+                    coverage.reenabled += 1;
                 }
                 if let Some(reason) = scene_error {
-                    reenable_failed.push(format!("{scene} ({reason})"));
+                    coverage.reenable_failed.push(format!("{scene} ({reason})"));
                 }
                 continue;
             }
@@ -879,91 +1242,142 @@ impl Worker {
             });
             match self.call(session, flags, "CreateSceneItem", Some(data)) {
                 CallResult::Ok(_) => {
-                    added += 1;
-                    present += 1;
+                    coverage.added += 1;
+                    coverage.present += 1;
                 }
-                CallResult::Failed(response) if response.is_already_exists() => present += 1,
+                CallResult::Failed(response) if response.is_already_exists() => {
+                    coverage.present += 1;
+                }
                 CallResult::Failed(response)
                     if response.status.code == protocol::REQUEST_UNKNOWN_TYPE =>
                 {
-                    failed.push(format!(
+                    coverage.failed.push(format!(
                         "{scene} (this OBS WebSocket version lacks CreateSceneItem)"
                     ));
                 }
                 CallResult::Failed(response) => {
-                    failed.push(format!("{scene} ({})", response.error_text()));
+                    coverage
+                        .failed
+                        .push(format!("{scene} ({})", response.error_text()));
                 }
-                CallResult::Timeout => failed.push(format!("{scene} (no answer from OBS)")),
+                CallResult::Timeout => coverage
+                    .failed
+                    .push(format!("{scene} (no answer from OBS)")),
                 CallResult::Exit(exit) => return Err(exit),
             }
         }
+        Ok(coverage)
+    }
+}
 
-        // --- 6. One-line summary ---
-        let total = scenes.len();
-        let mut parts: Vec<String> = Vec::new();
-        parts.push(if created {
-            if want_device.is_some() {
-                format!("Created '{name}' on the selected capture device")
-            } else {
-                format!("Created '{name}'")
-            }
-        } else if device_updated {
-            format!("Updated '{name}' on the selected capture device")
+#[derive(Default)]
+struct SceneCoverage {
+    added: usize,
+    present: usize,
+    reenabled: usize,
+    failed: Vec<String>,
+    reenable_failed: Vec<String>,
+}
+
+impl SceneCoverage {
+    fn ok(&self) -> bool {
+        self.failed.is_empty() && self.reenable_failed.is_empty()
+    }
+}
+
+/// Scene-coverage wording shared by both setup routes: added / already in /
+/// in X of Y scenes, re-enable counts and per-scene failures. Returns the
+/// message parts and whether every scene succeeded.
+fn scene_coverage_parts(
+    coverage: &SceneCoverage,
+    total: usize,
+    created: bool,
+) -> (Vec<String>, bool) {
+    let mut parts = Vec::new();
+    let ok = coverage.ok();
+    if ok {
+        let reenabled_note = if coverage.reenabled > 0 {
+            Some(format!(
+                "re-enabled it in {}",
+                scene_count(coverage.reenabled)
+            ))
         } else {
-            format!("'{name}' already exists")
-        });
-        if let Some(error) = &device_error {
-            parts.push(format!("could not set the capture device ({error})"));
-        }
-        if failed.is_empty() && reenable_failed.is_empty() {
-            let reenabled_note = if reenabled > 0 {
-                Some(format!("re-enabled it in {}", scene_count(reenabled)))
+            None
+        };
+        if created || coverage.added == total {
+            parts.push(format!("added it to {}", scene_count(total)));
+        } else if coverage.added == 0 {
+            if let Some(note) = reenabled_note {
+                parts.push(format!("it is already in {}; {note}", scene_count(total)));
             } else {
-                None
+                parts.push(format!("it is already in {}", scene_count(total)));
+            }
+        } else {
+            let unit = if coverage.added == 1 {
+                "scene"
+            } else {
+                "scenes"
             };
-            if created || added == total {
-                parts.push(format!("added it to {}", scene_count(total)));
-            } else if added == 0 {
-                if let Some(note) = reenabled_note {
-                    parts.push(format!("it is already in {}; {note}", scene_count(total)));
-                } else {
-                    parts.push(format!("it is already in {}", scene_count(total)));
-                }
-            } else {
-                let unit = if added == 1 { "scene" } else { "scenes" };
-                let base = format!("added it to {added} more {unit} (now in all {total})");
-                match reenabled_note {
-                    Some(note) => parts.push(format!("{base}; {note}")),
-                    None => parts.push(base),
-                }
-            }
-        } else {
-            parts.push(format!("it is in {present} of {total} scenes"));
-            if !failed.is_empty() {
-                parts.push(format!(
-                    "could not add it to {}: {}",
-                    failed.len(),
-                    failed.join(", ")
-                ));
-            }
-            if !reenable_failed.is_empty() {
-                parts.push(format!(
-                    "could not re-enable it in {}: {}",
-                    scene_count(reenable_failed.len()),
-                    reenable_failed.join(", ")
-                ));
+            let base = format!(
+                "added it to {} more {unit} (now in all {total})",
+                coverage.added
+            );
+            match reenabled_note {
+                Some(note) => parts.push(format!("{base}; {note}")),
+                None => parts.push(base),
             }
         }
-        if want_device.is_none() {
+    } else {
+        parts.push(format!("it is in {} of {total} scenes", coverage.present));
+        if !coverage.failed.is_empty() {
             parts.push(format!(
-                "select \"CABLE Output\" as the device for '{name}' in OBS (Source Properties) if it is not set yet"
+                "could not add it to {}: {}",
+                coverage.failed.len(),
+                coverage.failed.join(", ")
             ));
         }
-
-        let ok = failed.is_empty() && reenable_failed.is_empty() && device_error.is_none();
-        let message = format!("{}.", parts.join("; "));
-        Ok(if ok { Ok(message) } else { Err(message) })
+        if !coverage.reenable_failed.is_empty() {
+            parts.push(format!(
+                "could not re-enable it in {}: {}",
+                scene_count(coverage.reenable_failed.len()),
+                coverage.reenable_failed.join(", ")
+            ));
+        }
     }
+    (parts, ok)
+}
+
+/// OBS input kinds from `GetInputKindList`'s `responseData`.
+fn parse_input_kinds(data: &Value) -> Vec<String> {
+    data.get("inputKinds")
+        .and_then(Value::as_array)
+        .map(|kinds| {
+            kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when an OBS input is of the direct source plugin kind, versioned or not.
+fn input_is_plugin_kind(input: &protocol::InputInfo) -> bool {
+    is_plugin_input_kind(&input.kind)
+        || input
+            .unversioned_kind
+            .as_deref()
+            .is_some_and(is_plugin_input_kind)
+}
+
+fn output_active(data: &Value) -> bool {
+    data.get("outputActive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn is_activity_request(request_type: &str) -> bool {
+    matches!(request_type, "GetStreamStatus" | "GetRecordStatus")
 }
 
 fn scene_count(count: usize) -> String {

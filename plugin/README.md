@@ -1,18 +1,173 @@
-# Obs Music Manager OBS plugin (Phase 0)
+# Obs Music Manager OBS plugin
 
-An OBS Studio 33+ source plugin for **direct** audio from Obs Music Manager into OBS,
-without VB-Audio Virtual Cable.
+An OBS Studio 33+ audio-only source plugin for **direct** audio from Obs Music Manager
+into OBS, without VB-Audio Virtual Cable. It is a separate **GPL-2.0-or-later**
+component in `plugin/` (not linked into the MIT app); spec: `docs/BACKLOG.md` §5.
 
-This is the Phase 0 proof of concept specified in `docs/BACKLOG.md` §5:
+F-01 Phases 1–4 landed on 2026-12-23: the app sends its playback through the named pipe
+(`src/plugin/`, `PluginSink`) and manages install/upgrade/uninstall from Settings → OBS.
+**VB-Cable remains the default route**; the plugin route is an explicit choice.
+
+## How the app uses it
+
+- **Route:** `settings.audio_route` (`cable` default / `obs_plugin`, schema v7). Settings → OBS
+  has the Audio route choice and the plugin link handshake status/stats. Switching routes
+  while playing restarts the active voice at its crossfade-safe position on the new sink,
+  keeping playlist cursor/mode/paused state (no `TrackEnded`, no crossfade). Pausing during an
+  in-flight crossfade drops the pending swap and starts a fresh paused voice of the incoming
+  track at its base offset, so pause/unpause position is correct even with pause fade off.
+  Position uses voice-token truth: mixer `AudioHandle.current_voice_token` publishes the
+  token of the voice owning `frames_played` (`Play` sets new token incl. paused load;
+  `Transition` keeps old token during fade then switches at actual swap; drop/stop/end/device
+  error clears to 0; paused retains token); engine `swap_pending_for(cur)` = mixer token !=
+  current voice token, elapsed 0 while differing else `frames_ms()` (wall-clock deadline
+  heuristic removed), so pausing just after swap keeps real base+frames. Changing the
+  cable-only output device while on the plugin route only remembers the endpoint and does not
+  restart/interrupt the active plugin voice. The app never falls back automatically to cable
+  or speakers; a lost plugin link never stops playback. On the plugin route the main screen
+  shows a compact transport chip only for non-Connected links (`Plugin link: waiting` /
+  `incompatible` / `error`; no no-audio-flow/idle arm — `stats.streaming` is app-state echo)
+  with hit height ≥24 px (`Heights::BUTTON_SM` 26 px), detail + single click instruction in
+  its tooltip, click → Settings → OBS; the status-bar audio indicator/text reflects plugin
+  link state. During active plugin-route playback the engine posts one Warning notice per
+  Connected→unhealthy drop (`OBS plugin link lost — OBS is not receiving audio` or
+  incompatible/error variants with detail) and also when switching the route onto the plugin
+  while a voice is active and the link is already unhealthy; Info `OBS plugin reconnected —
+  OBS is receiving audio` on reconnect; same-route/idle/cable emits none.
+- **Pipe server:** the app listens for its whole lifetime on
+  `\\.\pipe\obs-music-manager-audio-v1` (`src/plugin/server.rs`, protocol v1, current-user
+  ACL, one active client); `PluginSink` pumps 48 kHz stereo f32 480-frame packets (100 Hz)
+  through `LinkHandle::offer_audio` with bounded credits. If server pipe creation/thread spawn
+  fails the link degrades to an `Error` view with a safe no-op handle (no panic);
+  rejected-handshake states (`Incompatible`/`Error`/identity rejection) return to `Listening`
+  only after a quiet period with no rejected handshake (default 1.5 s,
+  `ServerConfig::reject_quiet_period`) since the last rejection, so a plugin retrying every
+  1 s keeps the actionable view sticky without `Listening` flicker/log spam (a valid
+  handshake overrides during the hold).
+- **Source setup:** Settings → OBS → **Set up OBS source** with the plugin route checks
+  `GetInputKindList` for source kind `obs_music_manager_source`, reuses an existing plugin
+  input (preferring the exact derived name), or creates `"<cable source name> (Direct)"`
+  (default **Scene Music (Direct)**). It is added as an enabled scene item in every scene
+  with monitoring NONE best effort; the VB-Cable input is never modified or removed.
+  `SetupResult` goes through the engine notice/toast path (Success on ok, Warning on
+  failure) in addition to `obs.setup_message`/log; Settings → OBS shows `obs.setup_message`
+  in the top status card under quick actions and disables **Set up OBS source** while OBS
+  is offline (`OBS is offline — reconnect first`). `obs.setup_message` is cleared on route
+  change, OBS disconnect and fresh connect/session (SetupResult notices remain
+  Success/Warning).
+- **Version & compatibility:** app and plugin are **version 0.1.0, protocol 1**. The plugin's
+  spoken `HELLO` version is the version truth; there are no SHA-256/manifest/hash checks.
+  Equal version = current; older spoken version/protocol = outdated (AUDIO refused); newer
+  protocol-1 plugin = compatible and kept (never downgraded); other protocol = incompatible
+  (AUDIO refused, app update advised). UI messages: protocol mismatch `Plugin protocol {p}
+  is incompatible — update Obs Music Manager.` (or `Plugin protocol unknown is incompatible
+  — update Obs Music Manager.`); unrecognised/empty protocol-1 version `Plugin reports an
+  unrecognised version — reinstall or update the plugin.` UI reuses
+  `crate::plugin::PROTOCOL_VERSION` and `compare_spoken_version`.
+- **Manual trigger only (no auto-install/auto-upgrade):** discovery, install, upgrade and
+  uninstall start only from a click in Settings → OBS:
+  - **Install / Upgrade plugin for OBS** — discovery (running OBS, registry, default
+    `%ProgramFiles%\obs-studio`, saved folder), validate OBS 33+ and bundled payload, clean
+    legacy owned copies, stage/apply/rollback. With OBS running connected and idle it may
+    gracefully close (WM_CLOSE, wait ≤15 s; never force-killed) and relaunch OBS; while OBS is
+    streaming/recording the update is deferred until an explicit **Restart OBS now** click.
+  - **Choose OBS folder…** — pick a portable/custom OBS folder (validated; persisted as
+    `settings.obs_install_path`). An invalid/rejected folder stays visible in
+    `selected_obs_path` with `state = Error` and `detail = "Invalid OBS folder: <path> —
+    <reason>"` across scans/context until changed or cleared; the UI marks it `(not valid)`
+    and offers **Use automatic discovery** (`SetObsInstallPath(None)`). A valid/cleared folder
+    resets automatic-apply blocking. In the invalid state Install is disabled with
+    use-automatic/choose-valid guidance; an explicit Install / Upgrade after clearing uses the
+    discovered/previous valid target (clears the stale path-error override and does not keep
+    showing `Invalid OBS folder`).
+  - **Uninstall plugin** — asks for confirmation; removes only owned plugin files, staging
+    and legacy copies; OBS scenes/sources/config are untouched. The regular ProgramData
+    target is always included in `PluginInstallView.targets` when its DLL exists (even with
+    no supported OBS discovered), so leftover ProgramData files can be cleaned up and
+    Uninstall is enabled for a present target even with an empty OBS list.
+  Nothing installs or upgrades because OBS is detected, the app starts, the route changes or
+  an old handshake appears. Staged/deferred actions are recorded in
+  `<config>/plugin-pending.json` (`{ "action": "install"|"upgrade"|"uninstall", "version":
+  "0.1.0" }`, written atomically; `version` is required and must equal `0.1.0`; a corrupt,
+  version-mismatched or unknown-action marker is ignored, removed once and logged; scheduling
+  a pending Uninstall clears staging so a superseded install cannot apply later). At app
+  startup, when OBS exits, or via **Restart OBS now** the worker only auto-applies the action
+  recorded in that marker, and only directly **when no elevation is needed** (staged
+  install/upgrade, or pending uninstall cleanup — even when no supported OBS install is
+  found); it never triggers a UAC prompt automatically — if access is denied the pending
+  state, marker and staging stay in place with `NeedsElevation` until you click **Install /
+  Upgrade plugin for OBS** or **Restart OBS now**. `NeedsElevation` guidance is action-aware:
+  pending Uninstall → **Uninstall plugin** (or **Restart OBS now** if enabled); pending
+  Install/Upgrade → Install/Upgrade wording; pending None → generic retry the action you
+  clicked (never auto-finishes). **Restart OBS now** is enabled for a pending action even
+  while OBS is offline (worker applies/completes the pending change, elevation if needed),
+  blocked while `Working` or while OBS is connected and streaming/recording, and hidden while
+  `Working` (including `Working`+pending). Duplicate queued explicit action commands
+  (Install/Upgrade/Restart/Uninstall) are coalesced after an explicit action (no double OBS
+  close/relaunch or spurious toasts). There is no `plugin_auto_install` setting.
+  A files-present install awaiting the handshake shows the exact detail `Plugin files are
+  installed — click Set up OBS source to add it (or restart OBS to load the plugin).`
+  (NoHandshake suppresses the inline note; link/detail already guide to Set up OBS source.)
+- **Install locations:**
+  - Regular OBS 33+: `C:\ProgramData\obs-studio\plugins\obs-music-manager\`
+    (`obs-music-manager.dll`, `LICENSE`, `README.txt`).
+  - Portable OBS: `<OBS folder>\plugins\obs-music-manager\`.
+  - Staging: `config/plugin-staging/0.1.0/`; backups during apply/upgrade:
+    `config/plugin-backup/`; pending-action marker `config/plugin-pending.json`; helper log
+    `config/plugin-helper.log`; staging, backups, marker and log are app-owned runtime data
+    under the app's config dir.
+  - Legacy owned locations (`<OBS folder>\obs-plugins\64bit\obs-music-manager.dll`,
+    `<OBS folder>\data\obs-plugins\obs-music-manager\`, and the OBS 28–33 legacy ProgramData
+    paths) are cleaned only by exact owned names.
+- **UAC helper:** writing into ProgramData/Program Files may launch the app elevated as
+  `obs-music-manager.exe --plugin-helper <install|upgrade|uninstall> <obs-folder> <payload-dir>
+  [config-dir]`, dispatched at the very start of `main` before core/UI/single-instance. The app
+  always passes its config dir as the optional 4th argument so the elevated helper's log,
+  backups and staging validation use the app's config dir even when `OMM_CONFIG_DIR` is
+  custom; a relative `OMM_CONFIG_DIR` (and helper default config dir) is absolutized/
+  normalized so the elevated helper gets an absolute path; the manual 3-argument form still
+  works using the default config dir. The config dir
+  is validated (absolute, no `..`, no reparse) like the other paths. The helper re-validates
+  the fixed operation, OBS 33+ folder, payload folder and allowed targets itself (no hash
+  checks). Windows argument quoting doubles trailing backslashes in paths/roots (e.g. config
+  dir `C:\cfg\`). Elevated `uninstall` ignores and does not require the bundled payload folder
+  (root/target/reparse validation is kept). Only a cancelled UAC prompt is `NeedsElevation`;
+  helper validation or I/O failures surface as `Error` with the helper log path
+  (`config/plugin-helper.log`).
+- **Payload:** the app release zip ships the payload in a `plugin\` folder beside the exe
+  containing exactly `obs-music-manager.dll`, `LICENSE` and `README.txt` (golden copy:
+  `plugin/README.md` → `plugin\README.txt`). The app refuses extra/missing/empty files.
+
+## Release payload layouts
+
+- App release zip `obs-music-manager-<version>-windows-x64.zip`:
+  - `obs-music-manager.exe`
+  - `README.md`
+  - `THIRD_PARTY_NOTICES.md`
+  - `plugin\obs-music-manager.dll`
+  - `plugin\LICENSE`
+  - `plugin\README.txt`
+- Standalone plugin zip `obs-music-manager-plugin-<version>.zip`:
+  - `obs-music-manager\obs-music-manager.dll`
+  - `obs-music-manager\LICENSE`
+  - `obs-music-manager\README.txt`
+
+  Extract that zip into `C:\ProgramData\obs-studio\plugins\` (regular OBS) or
+  `<OBS folder>\plugins\` (portable OBS) to get the installed layout above. The release
+  workflow builds the DLL, runs CTest and creates both assets;
+  `scripts\package-release.ps1` does the packaging (also runnable locally).
+
+## Plugin behavior (Phase 0 core, still current)
 
 - Registers the audio-only input source **Obs Music Manager (Direct)**
   (id `obs_music_manager_source`).
 - Connects as a named-pipe client to `\\.\pipe\obs-music-manager-audio-v1`.
-- Speaks protocol v1: `HELLO` (including its own `plugin_version` `0.1.0` and
-  `protocol 1`), `STATE`, `AUDIO`, `CREDIT`, `STATUS`, `PING`/`PONG`.
-- Receives 48 kHz stereo f32 interleaved 480-frame packets (10 ms) into an 8-packet
-  ring and outputs 48 kHz stereo f32 **planar** audio to OBS at a 100 Hz grid
-  via `obs_source_output_audio`. Prefill is 2 packets (20 ms); underrun outputs silence.
+- Speaks protocol v1: `HELLO` (its own `plugin_version` `0.1.0` and `protocol 1`), `STATE`,
+  `AUDIO`, `CREDIT`, `STATUS`, `PING`/`PONG`.
+- `AUDIO` payload is **3860 bytes** (20-byte header + 960 f32 interleaved stereo samples =
+  480 frames, 10 ms). The plugin buffers packets into an 8-packet ring and outputs 48 kHz
+  stereo f32 **planar** audio to OBS at a 100 Hz grid via `obs_source_output_audio`. Prefill
+  is 2 packets (20 ms); underrun outputs silence.
 - Playout timestamps come from a resynchronizable 100 Hz `next_tick` clock fed by a fresh
   monotonic reading after each wait: a stall over 20 ms resyncs the grid to real time so
   later timestamps do not lag permanently. The playout wait uses a high-resolution
@@ -23,21 +178,22 @@ This is the Phase 0 proof of concept specified in `docs/BACKLOG.md` §5:
 - Reconnects every 500 ms / 1 s when the app/pipe is absent.
 - Shows version, connection, buffer, underrun/overflow status in source Properties.
 - Uses overlapped Windows named-pipe I/O so reading and writing run concurrently.
+- Logs connect/disconnect transitions, mismatches and protocol errors via `blog` (once per
+  reason; never logs audio samples). Refuses/warns on OBS major < 33.
 
-`plugin-tone.exe` is a Phase 0 host-side test client (no OBS headers): it opens the
-named-pipe server, performs the app side of the handshake (sends app `HELLO` first,
-then requires the plugin `HELLO`), and streams a 440 Hz stereo tone at 100 packets/s
-for the requested number of seconds (default 15, up to 300). A concurrent reader
-drains and validates the plugin's `HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR` frames;
-`CREDIT` frames provide flow control so long runs do not fill the plugin's outbound
-pipe buffer. It sends one `PING` and requires at least one `PONG` with the matching
-nonce: a missing `PONG` or a nonce mismatch fails with a non-zero exit. It also
-fails clearly on a missing or invalid `HELLO`, plugin `ERROR`, malformed frame,
-flow-control timeout, or write failure, and prints credit/status/PONG counts at the
-end. Shutdown cancels and drains the pending overlapped read, joins the reader,
-then closes the pipe handle.
+`plugin-tone.exe` remains a Phase 0 host-side test client (no OBS headers): it opens the
+named-pipe server, performs the app side of the handshake (sends app `HELLO` first, then
+requires the plugin `HELLO`), and streams a 440 Hz stereo tone at 100 packets/s for the
+requested number of seconds (default 15, up to 300). A concurrent reader drains and
+validates the plugin's `HELLO`/`CREDIT`/`STATUS`/`PONG`/`ERROR` frames; `CREDIT` frames
+provide flow control so long runs do not fill the plugin's outbound pipe buffer. It sends
+one `PING` and requires at least one `PONG` with the matching nonce: a missing `PONG` or a
+nonce mismatch fails with a non-zero exit. It also fails clearly on a missing or invalid
+`HELLO`, plugin `ERROR`, malformed frame, flow-control timeout, or write failure, and
+prints credit/status/PONG counts at the end. Shutdown cancels and drains the pending
+overlapped read, joins the reader, then closes the pipe handle.
 
-## Handshake order (required for Phase 1)
+## Handshake order (app-first)
 
 The app owns the pipe and the plugin connects to it, so the handshake is strictly
 app-first:
@@ -75,13 +231,13 @@ accepted the app `HELLO`).
   app-first `HELLO` handshake, plugin `HELLO`/`CREDIT`, `STATE`, `PING`/`PONG` and
   per-packet credit flow (valid run exits 0), and that a missing `PONG`, a wrong
   `PONG` nonce or a plugin `ERROR` makes `plugin-tone.exe` exit non-zero.
-- `tools/tone_client.cpp` — `plugin-tone.exe`, the Phase 0 flow-controlled test client.
+- `tools/tone_client.cpp` — `plugin-tone.exe`, the flow-controlled test client.
 
 ## Build
 
 Prerequisites for the full plugin: OBS Studio 33+ installed (default
 `C:\Program Files\obs-studio`), Visual Studio 2022 with the C++ desktop workload, CMake
-(bundled with VS), Git, Python.
+(bundled with VS), Git.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File plugin\build.ps1
@@ -89,7 +245,7 @@ powershell -ExecutionPolicy Bypass -File plugin\build.ps1
 
 `build.ps1` sparse-clones the OBS 33.0.3 `libobs` headers, generates `obs.lib` from the
 installed `obs.dll`, builds with CMake into a temporary folder (default
-`%TEMP%\omm-plugin-build`) and runs the host tests with CTest. Override with:
+`%TEMP%\omm-plugin-build\cmake-build`) and runs the host tests with CTest. Override with:
 
 ```powershell
 plugin\build.ps1 -ObsDir "C:\Program Files\obs-studio" -BuildDir "C:\temp\omm-plugin-build"
@@ -102,16 +258,19 @@ Host-only build (no OBS install/headers; builds `plugin-tests`, `plugin-pipe-tes
 plugin\build.ps1 -HostTestsOnly -BuildDir "C:\temp\omm-plugin-host"
 ```
 
-CI compile/link check without OBS: `-StubObsImportLib` sparse-clones the OBS 33.0.3
-headers and generates a stub `obs.lib` from the libobs symbols the plugin imports, then
-builds the DLL, tone client and tests and runs CTest. Release builds should still use the
-real installed `obs.dll` path.
+CI and release builds use the compile/link check without an OBS install:
+`-StubObsImportLib` sparse-clones the OBS 33.0.3 headers and generates a stub `obs.lib`
+from the libobs symbols the plugin imports, then builds the DLL, tone client and tests
+and runs CTest. Local release-build verification can still use the installed `obs.dll`
+(default invocation).
 
-Outputs:
+Outputs (inside `<BuildDir>\cmake-build`):
 
-- `layout\obs-music-manager\obs-music-manager.dll` — OBS 33 plugin payload
+- `layout\obs-music-manager\obs-music-manager.dll` — OBS 33 plugin payload used by the
+  release packaging (the release workflow also checks `PLUGIN_VERSION` matches
+  `src/plugin/protocol.rs`)
 - `bin\Release\obs-music-manager.dll` — the same plugin DLL
-- `bin\Release\plugin-tone.exe` — Phase 0 test tone client
+- `bin\Release\plugin-tone.exe` — test tone client
 - `bin\Release\plugin-tests.exe` — host protocol/ring/playout tests
 - `bin\Release\plugin-pipe-tests.exe` — Windows named-pipe integration test for `plugin-tone`
 
@@ -119,39 +278,48 @@ Manual CMake build after preparing `OBS_INCLUDE_DIR` (OBS 33 `libobs` headers in
 `obs.h`/`obs-module.h`) and `OBS_IMPORT_LIB` (import library generated from `obs.dll`):
 
 ```powershell
-cmake -S plugin -B $env:TEMP\omm-plugin-build -G "Visual Studio 17 2022" -A x64 `
+cmake -S plugin -B $env:TEMP\omm-plugin-build\cmake-build -G "Visual Studio 17 2022" -A x64 `
   -DOBS_INCLUDE_DIR=C:\path\to\obs-studio\libobs `
   -DOBS_IMPORT_LIB=C:\path\to\obs.lib
-cmake --build $env:TEMP\omm-plugin-build --config Release
-ctest --test-dir $env:TEMP\omm-plugin-build -C Release --output-on-failure
+cmake --build $env:TEMP\omm-plugin-build\cmake-build --config Release
+ctest --test-dir $env:TEMP\omm-plugin-build\cmake-build -C Release --output-on-failure
 ```
 
 Pass `-DOMM_BUILD_OBS_PLUGIN=OFF` to build only `plugin-tone`, `plugin-tests` and
 `plugin-pipe-tests` without OBS headers/import library. CI runs the host tests, the
 pipe integration test and the full plugin compile/link check in a separate `plugin`
-job in `.github/workflows/ci.yml`.
+job in `.github/workflows/ci.yml`; the release workflow builds the same DLL and packages
+both release zips.
 
 The pipe integration test sets `OMM_PIPE_NAME` for its child `plugin-tone.exe` so it
 uses a private per-run pipe name and can run alongside a live OBS instance. Manual
 `plugin-tone.exe` runs keep the default pipe
 `\\.\pipe\obs-music-manager-audio-v1` unless `OMM_PIPE_NAME` is set.
 
-## Install (Phase 0 manual; later phases make this app-managed)
+## Install
 
-- **Installed OBS (OBS 33+ layout):**
-  copy `layout\obs-music-manager\` to
-  `C:\ProgramData\obs-studio\plugins\obs-music-manager\`
-  so that `obs-music-manager.dll` sits directly in that folder.
-- **Portable OBS:**
-  copy `layout\obs-music-manager\` to `<OBS portable folder>\plugins\obs-music-manager\`.
+Prefer the app-managed flow: **Settings → OBS → Install / Upgrade plugin for OBS**
+(explicit click only), with **Choose OBS folder…** for portable/custom OBS and
+**Uninstall plugin** (confirmed) to remove it. Keep OBS 33+ x64.
 
-This PC was tested with a portable OBS 33.0.3 copy and the layout above.
+Manual fallback (close OBS first so the DLL is not loaded):
+
+- **Regular OBS 33+:** copy `obs-music-manager.dll`, `LICENSE` and `README.txt` into
+  `C:\ProgramData\obs-studio\plugins\obs-music-manager\` (or extract
+  `obs-music-manager-plugin-<version>.zip` into
+  `C:\ProgramData\obs-studio\plugins\`).
+- **Portable OBS:** copy the same three files into
+  `<OBS portable folder>\plugins\obs-music-manager\` (or extract the standalone zip into
+  `<OBS portable folder>\plugins\`).
+
+Do not copy the DLL into legacy `obs-plugins\64bit` or ProgramData `bin\64bit` paths;
+OBS 33+ loads plugins from the `plugins\<module>` layout. Restart OBS after copying.
 
 ## Test end-to-end
 
 1. Restart OBS so it loads the plugin.
-2. Add source **Obs Music Manager (Direct)** to a scene (the source is under
-   *Audio* / *Deprecated* input list; plugin source names show in Add Source).
+2. Add source **Obs Music Manager (Direct)** to a scene (or let the app's
+   **Set up OBS source** create/reuse it on the plugin route).
 3. Run the test client:
    ```powershell
    plugin-tone.exe 10
@@ -162,23 +330,68 @@ This PC was tested with a portable OBS 33.0.3 copy and the layout above.
    must receive a matching `PONG` for its `PING` or it exits non-zero. Long
    durations (`plugin-tone.exe 60` … `300`) are supported.
 4. In OBS, record or use *Monitor and Output*; verify the source meter moves / the
-   recording contains the 440 Hz tone.
+   recording contains the 440 Hz tone. With the app on the plugin route, use OBS's
+   Audio Mixer/recording with the app playing (no cable/default-device signal).
 
-Phase 0 verification on this PC (OBS 33.0.3 portable, 6 s OBS recording): plugin loaded
-and registered the source; test client handshake reported `plugin 0.1.0, protocol 1,
-OBS 33.0.3`; recording contained a 440 Hz tone (mean −15.1 dB / max −11.4 dB, peak
-~0.27 full-scale). No WASAPI render endpoint or VB-Cable path is used by the plugin or
-test client.
+## Verification history
 
-## Current Phase 0 limitations
+**Phase 0 (2026-12-22):** on portable OBS 33.0.3, the plugin loaded and registered the
+source; the test client handshake reported `plugin 0.1.0, protocol 1, OBS 33.0.3`; a 6 s
+OBS recording contained a 440 Hz tone (mean −15.1 dB / max −11.4 dB, peak ~0.27
+full-scale). No WASAPI render endpoint or VB-Cable path was used by the plugin or test
+client. Plugin-internal handshake→first-output latency measured 26 ms.
 
-- The app itself does not yet route its playback into the pipe; that is Phase 1
-  (`AudioSink`/`ObsPluginSink`).
-- No installer/upgrade/uninstaller yet; that is Phase 3 (see `docs/BACKLOG.md` §5).
-- Windows x64 and OBS 33+ only.
-- Source name/id and protocol are experimental until Phase 1 lands.
+**Phase 0 hardening:** pure `protocol.h`/`ring.h`/`playout.h` helpers, 1175-check host
+tests (`plugin_tests`) and 4-scenario pipe integration test (`plugin_pipe_tests`), CTest
+runs 2 tests; app-first handshake; `plugin-tone` requires a matching `PONG`; stub-OBS CI
+build verified.
+
+**Phases 1–4 (2026-12-23):** app-side named-pipe server/link, `PluginSink`, route
+switching, OBS plugin source setup, manual-trigger installer worker (`plugin-pending.json`
+marker, payload exception on elevated uninstall, helper log) + UAC helper, Settings → OBS
+UI (invalid-folder `(not valid)` + **Use automatic discovery**) and Help, schema v7 fields,
+release workflow packaging both zips. Local stub-OBS plugin build verified with CTest 2/2
+(`plugin_tests`, `plugin_pipe_tests`); UI smoke current 35 scenes / 70 runs
+(`scripts/ui-smoke.ps1`; latest verified run in `plan.md`), including the plugin/OBS demo
+scenes. Critic rounds 3–5 fixes: optional helper `[config-dir]` (app passes its config dir;
+relative `OMM_CONFIG_DIR` absolutized), pending-marker version/action validation and
+one-time cleanup logging, `RestartObs` can finish a pending uninstall without a supported
+OBS install, initial OBS activity query before `Connected` with 500 ms polling,
+pause-during-crossfade base-offset restart, device-change no-op on plugin route, server
+degrade-to-Error, quiet-period rejected-handshake reset (1.5 s default, valid handshake
+overrides), main-screen plugin link chip/status only for non-Connected links (no
+no-audio-flow/idle arm; hit height ≥24 px, single click instruction) + link
+loss/reconnect/route-switch notices, `SetupResult` toasts + setup message in status card
+cleared on route change/disconnect/fresh session, disconnected field order/invalid-folder
+inline first-viewport remediation, `Bundled plugin v0.1.0` copy, `PROTOCOL_VERSION` reuse +
+exact protocol/unrecognised-version messages, coalesced explicit commands and
+trailing-backslash helper quoting, action-aware NeedsElevation + Restart OBS now enabled
+offline for pending (hidden while Working), ProgramData target always in install targets
+(Uninstall works with empty OBS list), fixture accuracy (`demo-settings` clean first-run,
+`demo-setup-message` coherent plugin route, `demo-plugin-working` pending Upgrade hides
+Restart OBS now), voice-token position root fix (mixer current_voice_token replaces
+deadline heuristic). Real portable OBS 33.0.3 E2E: plugin 0.1.0/protocol 1 handshake, 440 Hz
+tone recorded (mean −31.0 dB, 440.0 Hz, no silence), VB-Cable capture silent, and helper
+install/idempotent re-run/uninstall/reconnect passed. Remaining manual checks (~1 h soak,
+release-build budget measurements, latency p95, real UAC prompt, SetupSource real-UI click)
+are tracked in `docs/BACKLOG.md` §5.12 Phase 4.
+
+## Limitations
+
+- Windows x64 and OBS Studio 33+ only (one active OBS connection/client; plugin protocol 1).
+- No auto-install/auto-upgrade: only the Settings → OBS button (or a manual copy) starts an
+  install/upgrade; nothing changes because OBS is detected, the app starts, the route
+  switches or an old plugin speaks. A staged/deferred action is remembered in
+  `config/plugin-pending.json` and may complete at startup/OBS exit only directly without
+  elevation (never auto-UAC); denied access stays pending/`NeedsElevation` until an explicit
+  click.
+- VB-Cable stays the default and explicit fallback; there is no silent fallback between
+  routes, and UAC prompts are only shown when needed for ProgramData/Program Files.
+- Audio only (PCM, no video/telemetry); legacy/duplicate cleanup removes only exact
+  app-owned plugin names, never other plugins or OBS scenes/config.
 
 ## License
 
 GPL-2.0-or-later (same license family as OBS Studio/libobs). See `LICENSE`.
-The rest of Obs Music Manager remains MIT.
+The rest of Obs Music Manager remains MIT. Shipped as a separate `plugin\` payload folder
+beside the MIT app exe and as a standalone plugin zip, never linked into the app exe.

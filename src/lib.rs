@@ -4,6 +4,7 @@ pub mod core;
 pub mod covers;
 pub mod icon;
 pub mod obs;
+pub mod plugin;
 pub mod source;
 pub mod storage;
 pub mod ui;

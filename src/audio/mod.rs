@@ -10,6 +10,10 @@
 //! - `frames_played` counts frames consumed from the current voice since it
 //!   became active (reset on `Play` and when a `Transition`'s new voice starts);
 //!   `AudioHandle::position_ms()` converts it to milliseconds.
+//! - `AudioHandle::current_voice_token` holds the token of the voice currently
+//!   owning `frames_played` (`0` when no voice is active/dropped; a loaded voice
+//!   held paused keeps its token; during a `Transition` it stays on the fading
+//!   voice until the pending stream actually starts).
 //! - Nothing is ever buffered beyond the bounded decoder channel + ring.
 //!
 //! Threading:
@@ -126,8 +130,12 @@
 
 mod format;
 mod mixer;
+mod plugin_sink;
 mod resample;
 mod ring;
+#[cfg(test)]
+mod route_tests;
+mod sink;
 mod wasapi;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -184,6 +192,10 @@ pub enum AudioCommand {
     /// Open the given render endpoint id (None = Windows default). Applies to
     /// subsequent playback; may be called while idle.
     SetDevice(Option<String>),
+    /// Switch the output sink route. Same route is a no-op; a real switch stops
+    /// and joins the old sink, clears the ring and silently drops active/pending
+    /// voices (no `TrackEnded`, no `DeviceError`), then starts the new sink.
+    SetRoute(crate::api::AudioRoute),
     /// Fade the active voice out over `duration_ms` (0 = immediate), then emit
     /// `AudioEvent::TrackEnded` once.
     FadeOut {
@@ -222,6 +234,11 @@ pub enum AudioEvent {
 pub struct AudioHandle {
     pub cmd_tx: Sender<AudioCommand>,
     pub frames_played: Arc<AtomicU64>,
+    /// Token of the voice the mixer is currently rendering/counting in
+    /// `frames_played` (0 when idle; a loaded frozen paused voice keeps its
+    /// token). During a `Transition` it stays on the fading audible voice until
+    /// the pending stream actually becomes active.
+    pub current_voice_token: Arc<AtomicU64>,
     pub events: Receiver<AudioEvent>,
 }
 
@@ -240,15 +257,28 @@ impl AudioHandle {
 /// (emitting `DeviceStarted` or `DeviceError`) and waits for commands. Dropping
 /// every `AudioHandle` or sending `AudioCommand::Shutdown` stops the threads.
 pub fn spawn() -> AudioHandle {
+    spawn_mixer(None)
+}
+
+/// Spawns the main mixer thread with the direct OBS plugin link available for
+/// `AudioRoute::ObsPlugin`. It starts on the default `AudioRoute::Cable` (the
+/// Windows default output opens immediately, like [`spawn`]).
+pub fn spawn_with_link(link: crate::plugin::LinkHandle) -> AudioHandle {
+    spawn_mixer(Some(link))
+}
+
+fn spawn_mixer(link: Option<crate::plugin::LinkHandle>) -> AudioHandle {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<AudioCommand>();
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<AudioEvent>();
     let frames_played = Arc::new(AtomicU64::new(0));
+    let current_voice_token = Arc::new(AtomicU64::new(0));
     let thread_frames = Arc::clone(&frames_played);
+    let thread_token = Arc::clone(&current_voice_token);
     let thread_events = ev_tx.clone();
 
     match std::thread::Builder::new()
         .name("obsmm-mixer".into())
-        .spawn(move || mixer::run(cmd_rx, thread_events, thread_frames))
+        .spawn(move || mixer::run(cmd_rx, thread_events, thread_frames, thread_token, link))
     {
         Ok(_) => {}
         Err(err) => {
@@ -263,6 +293,7 @@ pub fn spawn() -> AudioHandle {
     AudioHandle {
         cmd_tx,
         frames_played,
+        current_voice_token,
         events: ev_rx,
     }
 }
@@ -390,6 +421,7 @@ mod tests {
         let handle = AudioHandle {
             cmd_tx: tx,
             frames_played: Arc::clone(&frames),
+            current_voice_token: Arc::new(AtomicU64::new(0)),
             events: ev_rx,
         };
         assert_eq!(handle.position_ms(), 0);

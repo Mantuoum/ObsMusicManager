@@ -1,0 +1,2015 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Obs Music Manager — Planned Features Overview</title>
+<style>
+  :root {
+    --bg: #f2f4f8;
+    --surface: #ffffff;
+    --surface-2: #eef2f8;
+    --text: #182033;
+    --muted: #4c5a70;
+    --border: #c9d3e2;
+    --border-soft: #e1e7f0;
+    --accent: #1f56c7;
+    --accent-dark: #143d8a;
+    --focus: #1a56db;
+    --header-bg: #13213c;
+    --header-bg-2: #1d3866;
+    --header-text: #ffffff;
+    --header-muted: #d7e2f7;
+    --t1: #1d5bd8;
+    --t2: #946000;
+    --t3: #586377;
+    --radius: 12px;
+    --shadow: 0 2px 8px rgba(19, 33, 60, 0.08);
+    --font: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  h1, h2, h3, h4 { line-height: 1.25; margin: 0; }
+  p { margin: 0; }
+  button, select, input { font: inherit; }
+  button, select { min-height: 38px; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .site-header :focus-visible { outline-color: #ffd166; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .skip-link {
+    position: absolute; left: 12px; top: -60px; z-index: 100;
+    background: #ffffff; color: #13213c; padding: 10px 14px; border-radius: 8px;
+    font-weight: 700; text-decoration: none; border: 2px solid #13213c;
+  }
+  .skip-link:focus { top: 12px; }
+
+  /* Header */
+  .site-header {
+    background: linear-gradient(135deg, var(--header-bg), var(--header-bg-2));
+    color: var(--header-text);
+    border-bottom: 4px solid #4d8dff;
+  }
+  .header-inner {
+    max-width: 1320px; margin: 0 auto; padding: 28px 20px 24px;
+    display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; justify-content: space-between;
+  }
+  .header-copy { flex: 1 1 560px; min-width: 0; }
+  .eyebrow {
+    text-transform: uppercase; letter-spacing: 0.08em; font-size: 0.78rem; font-weight: 700;
+    color: #a9c9ff; margin-bottom: 6px;
+  }
+  .site-header h1 { font-size: clamp(1.55rem, 1.1rem + 1.8vw, 2.2rem); margin-bottom: 10px; }
+  .lede { color: #eef4ff; max-width: 78ch; font-size: 1.02rem; margin-bottom: 10px; }
+  .meta { color: var(--header-muted); font-size: 0.86rem; max-width: 86ch; }
+  .meta strong { color: #ffffff; }
+  .header-actions {
+    flex: 0 1 360px; display: flex; flex-wrap: wrap; gap: 8px; align-content: flex-start;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 14px; padding: 12px;
+  }
+  .header-actions button {
+    flex: 1 1 150px; border: 0; border-radius: 9px; padding: 9px 12px; cursor: pointer;
+    background: #ffffff; color: #13213c; font-weight: 700; font-size: 0.88rem;
+    box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
+  }
+  .header-actions button:hover { background: #e7efff; }
+  .header-actions button.btn-danger { background: #ffe9e9; color: #7f1d1d; }
+  .header-actions button.btn-danger:hover { background: #ffd9d9; }
+  .header-actions .action-note { flex: 1 1 100%; color: var(--header-muted); font-size: 0.78rem; margin: 2px 2px 0; }
+
+  /* Layout */
+  main { max-width: 1320px; margin: 0 auto; padding: 22px 20px 48px; }
+  .section { margin-bottom: 30px; }
+  .section > h2 { font-size: 1.45rem; margin-bottom: 8px; }
+  .section-intro { color: var(--muted); max-width: 96ch; margin-bottom: 14px; }
+  .subsection-title { font-size: 1.1rem; margin: 22px 0 8px; }
+  .callout {
+    border-radius: 12px; padding: 13px 16px; border: 1px solid var(--border);
+    background: var(--surface); margin: 12px 0; font-size: 0.92rem;
+  }
+  .callout-info { background: #edf4ff; border-color: #b9d0fb; color: #17345f; }
+  .callout-warn { background: #fff6e0; border-color: #edcd85; color: #543800; }
+  .callout strong { color: inherit; }
+
+  /* Summary */
+  .summary-grid {
+    display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    margin: 14px 0;
+  }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; box-shadow: var(--shadow); border-top: 4px solid var(--accent);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .stat-card.tier-t1 { border-top-color: var(--t1); }
+  .stat-card.tier-t2 { border-top-color: var(--t2); }
+  .stat-card.tier-t3 { border-top-color: var(--t3); }
+  .stat-card.tier-done { border-top-color: #0f6b45; }
+  .stat-label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700; color: var(--muted); }
+  .stat-number { font-size: 2rem; font-weight: 800; line-height: 1.1; color: var(--text); }
+  .stat-hint { font-size: 0.84rem; color: var(--muted); }
+  .status-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 4px; }
+  .status-chip {
+    display: inline-flex; align-items: center; gap: 6px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px 3px 5px;
+    font-size: 0.82rem; color: var(--text);
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 8px; font-size: 0.86rem; color: var(--muted); }
+
+  /* Badges */
+  .badge {
+    display: inline-flex; align-items: center; white-space: nowrap; border-radius: 999px;
+    padding: 3px 9px; font-size: 0.76rem; font-weight: 700; border: 1px solid transparent;
+    line-height: 1.35;
+  }
+  .st-next { background: #dbe7ff; color: #123c8c; border-color: #a9c4ff; }
+  .st-deferred { background: #ffedc7; color: #654000; border-color: #eac36d; }
+  .st-parked { background: #e3e8ef; color: #2f3b4f; border-color: #b6c2d3; }
+  .st-scrapped { background: #fde2e2; color: #841b1b; border-color: #efb1b1; }
+  .st-done { background: #d7f2e2; color: #0d5132; border-color: #9fd9ba; }
+  .st-superseded { background: #ebe5f9; color: #46307a; border-color: #c9baea; }
+  .id-chip {
+    display: inline-block; background: #182033; color: #ffffff; border-radius: 6px;
+    padding: 2px 8px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
+  }
+  .effort-chip {
+    display: inline-flex; align-items: center; background: #f1f4fa; color: #24324a;
+    border: 1px solid #c9d3e3; border-radius: 8px; padding: 3px 8px; font-size: 0.78rem; font-weight: 600;
+  }
+
+  /* Toolbar / filters */
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 14px; margin: 10px 0 12px;
+  }
+  .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .field label { font-size: 0.8rem; font-weight: 700; color: var(--muted); }
+  .field input, .field select {
+    border: 1px solid #8fa0b8; border-radius: 8px; padding: 7px 10px; background: #ffffff;
+    color: var(--text); min-height: 38px; min-width: 200px; max-width: 100%;
+  }
+  .field input { min-width: min(320px, 100%); }
+  .toolbar .btn-secondary { padding: 7px 12px; }
+  .btn-secondary {
+    border: 1px solid #8fa0b8; border-radius: 8px; background: #ffffff; color: var(--text);
+    cursor: pointer; font-weight: 600; padding: 8px 12px; min-height: 38px;
+  }
+  .btn-secondary:hover { background: #eef3ff; }
+  .filter-count { margin-left: auto; font-size: 0.86rem; color: var(--muted); padding-bottom: 8px; }
+
+  /* Table */
+  .table-wrap {
+    overflow-x: auto; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+  }
+  table { width: 100%; border-collapse: collapse; min-width: 820px; font-size: 0.9rem; }
+  th, td { padding: 10px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border-soft); }
+  th {
+    background: #e9eef7; color: #17253f; font-size: 0.82rem; text-transform: uppercase;
+    letter-spacing: 0.04em; border-bottom: 2px solid #c4d0e4; white-space: nowrap;
+  }
+  tbody tr:nth-child(even) { background: #f8faff; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.priority-cell { white-space: nowrap; font-weight: 800; color: var(--accent-dark); }
+  .table-feature { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .table-feature strong { font-weight: 700; }
+  .table-empty { text-align: center; color: var(--muted); padding: 22px; }
+
+  /* Priority board */
+  .board-note { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; font-size: 0.88rem; color: var(--muted); margin: 4px 0 14px; }
+  .save-status { font-weight: 600; color: #0f5b3a; }
+  .save-status.warn { color: #8a1c1c; }
+  .board { display: flex; flex-direction: column; gap: 20px; }
+  .tier-section {
+    border: 1px solid var(--border); border-radius: 16px; background: #f9fbff;
+    overflow: hidden; border-left: 6px solid var(--tier-color, var(--accent));
+    --tier-color: var(--accent);
+  }
+  .tier-section[data-tier="t1"] { --tier-color: var(--t1); background: #f4f8ff; border-color: #c5d6fa; }
+  .tier-section[data-tier="t2"] { --tier-color: var(--t2); background: #fffaf0; border-color: #eed8ac; }
+  .tier-section[data-tier="t3"] { --tier-color: var(--t3); background: #f7f9fc; border-color: #d2dae6; }
+  .tier-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+    padding: 13px 16px; border-bottom: 1px solid var(--border-soft); background: rgba(255, 255, 255, 0.62);
+  }
+  .tier-head h3 { font-size: 1.16rem; color: #14213a; }
+  .tier-count { font-size: 0.84rem; font-weight: 700; color: #24324a; background: #ffffff; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; }
+  .tier-sub { flex: 1 1 100%; font-size: 0.9rem; color: #35445d; }
+  .tier-list {
+    display: grid; gap: 14px; padding: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr));
+    align-items: start; min-height: 84px;
+  }
+  .tier-list.drag-over { background: rgba(77, 141, 255, 0.07); }
+  .drop-placeholder {
+    grid-column: 1 / -1; border: 2px dashed #4d7edb; border-radius: 12px; padding: 16px;
+    text-align: center; color: #17428f; font-weight: 700; background: #edf4ff; font-size: 0.9rem;
+  }
+
+  /* Feature card */
+  .feature-card {
+    background: var(--surface); border: 1px solid var(--border); border-left: 5px solid var(--tier-color, var(--accent));
+    border-radius: 12px; padding: 14px; box-shadow: var(--shadow); min-width: 0;
+  }
+  .feature-card[data-status="scrapped"] { border-style: dashed; border-left-style: solid; background: #fffafa; }
+  .feature-card.dragging { opacity: 0.45; }
+  .feature-card:focus { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .card-head { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+  .card-topline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .rank {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 38px;
+    background: var(--tier-color, var(--accent)); color: #ffffff; border-radius: 8px;
+    font-weight: 800; font-size: 0.86rem; padding: 2px 7px; line-height: 1.5;
+  }
+  .drag-handle {
+    cursor: grab; font-size: 1.05rem; line-height: 1; color: #4b5d78; padding: 2px 3px;
+    border-radius: 4px; user-select: none;
+  }
+  .drag-handle:hover { background: #e8eef8; color: #14213a; }
+  .feature-card h4 { font-size: 1.06rem; color: #14213a; }
+  .kind-line { font-size: 0.8rem; color: #45556e; font-weight: 600; }
+  .card-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; background: #f4f7fc; border: 1px solid #d9e2ef; border-radius: 10px; }
+  .control-label { font-size: 0.78rem; font-weight: 700; color: #3b4c66; }
+  .card-controls select {
+    border: 1px solid #8fa0b8; border-radius: 8px; background: #ffffff; color: var(--text);
+    padding: 5px 8px; min-height: 36px; font-size: 0.84rem; max-width: 100%;
+  }
+  .card-controls button {
+    border: 1px solid #8fa0b8; border-radius: 8px; background: #ffffff; color: #17253f;
+    padding: 5px 9px; min-height: 36px; min-width: 36px; font-size: 0.82rem; font-weight: 600; cursor: pointer;
+  }
+  .card-controls button:hover:not(:disabled) { background: #e7efff; border-color: #5a82cf; }
+  .card-controls button:disabled { opacity: 0.42; cursor: not-allowed; }
+  .facts { margin: 4px 0 0; }
+  .fact { margin-top: 9px; }
+  .fact dt {
+    font-size: 0.77rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.045em;
+    color: #34445e; margin-bottom: 1px;
+  }
+  .fact dd { margin: 0; font-size: 0.92rem; color: #1b2537; }
+  .source-line { margin-top: 11px; padding-top: 8px; border-top: 1px dashed #cdd7e6; font-size: 0.8rem; color: #42516a; overflow-wrap: anywhere; }
+  .source-line strong { color: #2a3a54; }
+  .impl-note { margin-top: 7px; font-size: 0.87rem; color: #573a00; background: #fff6e0; border: 1px solid #edcd85; border-radius: 8px; padding: 8px 10px; }
+
+  /* Critic + implemented + glossary */
+  .placeholder {
+    border: 2px dashed #8ea3c4; border-radius: 14px; padding: 18px; background: #f8faff;
+    color: #2c3a52; font-size: 0.92rem;
+  }
+  .placeholder p + p { margin-top: 8px; }
+  .qol-summary-note {
+    margin: 9px 0 0; font-size: 0.88rem; color: #1c3d42; background: #f1fbfa;
+    border: 1px solid #b9dede; border-left: 4px solid #0f6b6b; border-radius: 8px; padding: 8px 11px;
+  }
+  .qol-summary-note strong { color: #0b4a4a; }
+  .qol-summary-note a { color: #0b4f4f; font-weight: 700; }
+  .qol-panel {
+    border: 1px solid #9ed6d6; border-left: 6px solid #0f6b6b; border-radius: 16px;
+    background: #f3fbfb; padding: 16px;
+  }
+  .qol-panel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 8px; }
+  .qol-intro { font-size: 0.93rem; color: #1b363d; max-width: 100ch; }
+  .qol-intro + .qol-intro { margin-top: 6px; }
+  .st-proposed { background: #d9f3f1; color: #084c4c; border-color: #8fd3cf; }
+  .qol-count-pill {
+    display: inline-flex; align-items: center; background: #ffffff; color: #134e4e;
+    border: 1px solid #9ed6d6; border-radius: 999px; padding: 3px 10px; font-size: 0.8rem; font-weight: 700;
+  }
+  .qol-grid {
+    display: grid; gap: 12px; margin-top: 14px; align-items: start;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  }
+  .qol-card {
+    background: #ffffff; border: 1px solid #b9dede; border-left: 5px solid #0f6b6b;
+    border-radius: 12px; padding: 13px 14px; box-shadow: var(--shadow); min-width: 0;
+  }
+  .qol-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; }
+  .qol-number {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 38px;
+    background: #0f6b6b; color: #ffffff; border-radius: 8px; padding: 2px 8px;
+    font-weight: 800; font-size: 0.8rem; line-height: 1.5;
+  }
+  .qol-card h3 { flex: 1 1 190px; font-size: 1.01rem; color: #12333a; }
+  .qol-card .facts { margin-top: 4px; }
+  .qol-card .fact dt { color: #2b4b52; }
+  .qol-card .fact dd { font-size: 0.91rem; }
+  .qol-source {
+    margin-top: 11px; padding-top: 8px; border-top: 1px dashed #c5e2e2;
+    font-size: 0.79rem; color: #36525a; overflow-wrap: anywhere;
+  }
+  .qol-note {
+    margin-top: 14px; padding: 11px 13px; border-radius: 10px; background: #ffffff;
+    border: 1px solid #b9dede; font-size: 0.89rem; color: #1c3b40;
+  }
+  .qol-note strong { color: #0b4a4a; }
+  .details-panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow); overflow: hidden;
+  }
+  .details-panel > summary {
+    cursor: pointer; padding: 14px 16px; font-weight: 800; font-size: 1.05rem; color: #14213a;
+    background: #eef3fb; list-style-position: inside;
+  }
+  .details-panel > summary:hover { background: #e3ecfa; }
+  .details-body { padding: 14px 16px 18px; }
+  .impl-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); }
+  .impl-card { border: 1px solid var(--border); border-left: 5px solid #0f6b45; border-radius: 10px; padding: 12px 14px; background: #f9fdfb; }
+  .impl-card.is-superseded { border-left-color: #6b4fa3; background: #fbf9ff; }
+  .impl-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; }
+  .impl-card h3 { font-size: 1rem; color: #14213a; }
+  .impl-card p { font-size: 0.88rem; color: #223048; }
+  .impl-card p + p { margin-top: 6px; }
+  .impl-card.featured { grid-column: 1 / -1; }
+  .shipped-list { margin: 12px 0 0; padding-left: 20px; font-size: 0.92rem; color: #223048; }
+  .shipped-list li { margin-bottom: 5px; }
+  .glossary-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+  .glossary-item { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 0.9rem; }
+  .glossary-item dt { font-weight: 800; color: #14213a; }
+  .glossary-item dd { margin: 3px 0 0; color: #223048; }
+  .notes-list { margin: 8px 0 0; padding-left: 20px; font-size: 0.91rem; color: #223048; }
+  .notes-list li { margin-bottom: 7px; }
+
+  /* Toast */
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; z-index: 200; max-width: min(380px, calc(100vw - 36px));
+    background: #13213c; color: #ffffff; border-left: 5px solid #4d8dff; border-radius: 10px;
+    padding: 12px 15px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); font-size: 0.9rem; font-weight: 600;
+  }
+  .toast[hidden] { display: none; }
+  footer.page-footer { max-width: 1320px; margin: 0 auto; padding: 0 20px 36px; color: var(--muted); font-size: 0.84rem; }
+  code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 0.88em; background: #eef2f8; border-radius: 4px; padding: 1px 4px; }
+
+  @media (max-width: 720px) {
+    .header-inner { padding: 20px 14px 18px; }
+    main { padding: 16px 12px 36px; }
+    .header-actions { flex-basis: 100%; }
+    .field, .field input, .field select { width: 100%; min-width: 0; }
+    .filter-count { margin-left: 0; padding-bottom: 0; }
+    .tier-list { padding: 10px; }
+    .feature-card { padding: 12px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    * { transition: none !important; animation: none !important; }
+  }
+  @media print {
+    body { background: #ffffff; font-size: 11pt; }
+    .skip-link, .header-actions, .toolbar, .card-controls, .drag-handle, .toast, .no-print { display: none !important; }
+    .site-header { background: #ffffff !important; color: #000000 !important; border-bottom: 2px solid #000000; }
+    .site-header h1, .site-header p, .meta, .meta strong, .eyebrow { color: #000000 !important; }
+    main, footer.page-footer { max-width: none; padding: 0 6mm; }
+    .section { margin-bottom: 14px; }
+    .feature-card, .stat-card, .qol-card, .impl-card, .details-panel, .table-wrap { box-shadow: none; break-inside: avoid; }
+    .tier-list { display: block; }
+    .feature-card { margin-bottom: 10px; }
+    .badge, .id-chip, .effort-chip, .rank, .qol-number, .stat-card, .qol-panel, .callout, .impl-note {
+      -webkit-print-color-adjust: exact; print-color-adjust: exact;
+    }
+    .table-wrap { overflow: visible; }
+    table { min-width: 0; font-size: 9pt; }
+    a { color: inherit; }
+  }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="header-inner">
+    <div class="header-copy">
+      <p class="eyebrow">Obs Music Manager · Planning overview</p>
+      <h1>Planned features — what could come next and what can wait</h1>
+      <p class="lede">A plain-language map of everything in the backlog that is not built yet, with a starting priority order you can rearrange. Nothing here is implemented until you approve it.</p>
+      <p class="meta"><strong>Prepared 23 December 2026.</strong> Built from docs/BACKLOG.md (§1–§5) and docs/PLANNED_FEATURES_SPEC.md (DRAFT v2, user answers dated 2026-12-22), with context from SPEC.md, docs/AUDIO_ROUTING.md, plugin/README.md, F01_WORK.md, plan.md and context.md. F-01 (direct OBS plugin) is treated as implemented — see “Already implemented” below. Works offline; no external fonts, images or network calls.</p>
+    </div>
+    <div class="header-actions" role="group" aria-label="Plan actions">
+      <button type="button" id="btn-copy">Copy priority plan</button>
+      <button type="button" id="btn-export">Export JSON</button>
+      <button type="button" id="btn-print">Print / Save as PDF</button>
+      <button type="button" id="btn-reset" class="btn-danger">Reset to suggested</button>
+      <p class="action-note">Drag cards by the ⠿ handle, or use each card’s Tier / ↑ Up / ↓ Down / ⤒ Top controls. Your order saves automatically in this browser only.</p>
+    </div>
+  </div>
+</header>
+
+<div id="live-region" class="sr-only" role="status" aria-live="polite"></div>
+
+<main id="main">
+  <section id="overview" class="section" aria-labelledby="overview-title">
+    <h2 id="overview-title">At a glance</h2>
+    <p class="section-intro">The starting hierarchy below is a suggestion from the docs, not a final decision: Tier 1 is the batch you already selected (subject to your priority order and a couple of confirmations), Tier 2 is planned for later, and Tier 3 is parked or optional. Drag cards between tiers or reorder them — the counts, table and priority numbers update live.</p>
+
+    <div id="summary-cards" class="summary-grid" aria-live="polite"></div>
+    <div id="status-chips" class="status-chips" aria-label="Item counts by status"></div>
+    <p class="qol-summary-note" id="qol-summary-note"><strong>Plus 25 Critic QOL suggestions</strong> — advisory ideas awaiting your review. They are not on the priority board, not counted in the tier totals above, and not part of the 25 backlog IDs. <a href="#critic-qol">Jump to the QOL suggestions</a>.</p>
+
+    <div class="callout callout-info">
+      <strong>How to read the labels.</strong> Status badges show where an item stands today (Next batch, Deferred, Parked, Scrapped, Implemented, Superseded). “Backlog + spec” means a detailed proposal exists; “Future idea noted” means only a direction is recorded, with no spec or estimate. Effort sizes are the docs’ rough sizes: <strong>S</strong> = up to a day, <strong>M</strong> = a few days, <strong>L</strong> = a week or more. Separately, teal <strong>Proposed — awaiting your review</strong> cards in the Critic QOL section are advisory ideas only: they are not backlog items and are not part of your priority board.
+    </div>
+
+    <h3 class="subsection-title" id="compare-title">Quick comparison</h3>
+    <p class="section-intro">Search or filter this table to explore all features, including the ones already done. Filters affect this table only; the priority board below always shows every planned card.</p>
+    <div class="toolbar" role="search" aria-label="Filter the comparison table">
+      <div class="field">
+        <label for="filter-search">Search</label>
+        <input type="search" id="filter-search" placeholder="Title, ID, status, keyword…" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="filter-status">Status</label>
+        <select id="filter-status">
+          <option value="all">All statuses</option>
+          <option value="next">Next batch (confirm)</option>
+          <option value="deferred">Deferred / later</option>
+          <option value="parked">Parked / optional</option>
+          <option value="scrapped">Scrapped</option>
+          <option value="implemented">Implemented</option>
+          <option value="superseded">Superseded</option>
+        </select>
+      </div>
+      <button type="button" id="clear-filters" class="btn-secondary">Clear filters</button>
+      <span id="filter-count" class="filter-count" role="status" aria-live="polite">Showing all rows</span>
+    </div>
+    <div class="table-wrap">
+      <table id="comparison-table" aria-labelledby="compare-title">
+        <thead>
+          <tr>
+            <th scope="col">Priority</th>
+            <th scope="col">Feature</th>
+            <th scope="col">Tier</th>
+            <th scope="col">Status</th>
+            <th scope="col">Effort</th>
+            <th scope="col">Why it matters</th>
+          </tr>
+        </thead>
+        <tbody id="comparison-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="priority-board" class="section" aria-labelledby="board-title">
+    <h2 id="board-title">Your priority order</h2>
+    <p class="section-intro">Move a card to another tier or change its position. Priority numbers run continuously from Tier 1 into Tier 2 and Tier 3. Dragging needs a mouse; the Tier dropdown, ↑ Up, ↓ Down and ⤒ Top buttons work everywhere, including touch and keyboard.</p>
+    <div class="board-note">
+      <span>Starting suggestion comes from the docs’ selection and statuses.</span>
+      <span id="save-status" class="save-status" role="status" aria-live="polite"></span>
+    </div>
+    <div id="board" class="board"></div>
+  </section>
+
+  <section id="critic-qol" class="section" aria-labelledby="critic-title">
+    <h2 id="critic-title">Critic QOL suggestions — proposed (awaiting your review)</h2>
+    <p class="section-intro">Twenty-five small quality-of-life (QOL) ideas collected across Critic rounds 3, 4 and 5 (the App/UX and Codebase reviewers), with overlapping suggestions merged into one card each. Q1–Q12 are from round 3, Q13–Q20 are from round 4, and Q21–Q25 are new from round 5. They are advisory only: not backlog items, not implemented, and not part of the priority board or your saved priority order. The reviewers were asked not to re-suggest anything already planned or parked on this page; these are extras for you to review.</p>
+    <div class="qol-panel">
+      <div class="qol-panel-head">
+        <span class="badge st-proposed">Proposed — awaiting your review</span>
+        <span class="qol-count-pill">25 suggestions · advisory only</span>
+        <span class="qol-count-pill">Q1–Q12 round 3 · Q13–Q20 round 4 · Q21–Q25 round 5</span>
+        <span class="qol-count-pill">Separate from the 25 backlog IDs</span>
+      </div>
+      <p class="qol-intro"><strong>Status:</strong> Critic QOL suggestions are advisory only. Nothing is implemented without your approval, and nothing here is in the Tier 1–3 priority board, the comparison-table counts, or the exported priority plan.</p>
+      <!-- CRITIC_QOL_START: Critic rounds 3–5 QOL suggestions (App/UX + Codebase), deduplicated. Advisory only. -->
+      <div id="critic-qol-list" class="qol-grid" aria-label="Critic rounds 3–5 QOL suggestions — advisory only">
+        <article class="qol-card" aria-labelledby="qol-1-title">
+          <header class="qol-head">
+            <span class="qol-number">Q1</span>
+            <h3 id="qol-1-title">Copy playlist to other scenes</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A quick way to copy one scene playlist’s contents to other OBS scenes’ playlists — optionally including the on-enter rule and Shuffle/Ordered mode — instead of adding tracks one by one to each scene.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Setting up the same (or nearly the same) music for several scenes or a new scene collection is repetitive, especially with many scenes.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A “Copy playlist to scenes…” action on the Scene Playlist panel opens a checklist of scenes (or “All other scenes”). Show a confirmation summarizing what will be copied (items, on-enter, optionally mode) and whether each target will be replaced or appended; report what changed.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 App/UX #1.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-2-title">
+          <header class="qol-head">
+            <span class="qol-number">Q2</span>
+            <h3 id="qol-2-title">Undo for playlist and library edits</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>An Undo command for recent editing actions — removing a track from the Scene Playlist, reordering items, removing tracks from the library (audio files are never deleted), and deleting a group. A small bounded history of roughly the last 10 shell-level edits.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Misclicks happen. Today a wrong remove, reorder or group deletion has to be rebuilt by hand; an undo makes editing less risky without touching files.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Ctrl+Z (or an Undo button on the toast) reverses the last reversible edit; optionally show a brief “Undo” action on the confirmation toast. Bounded stack; playlist items and library entries restore in place. One-level “undo last removed” would be a simpler first version.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (App/UX #2 + Codebase #1).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-3-title">
+          <header class="qol-head">
+            <span class="qol-number">Q3</span>
+            <h3 id="qol-3-title">Search/filter inside Scene Playlist</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A small search box in the Scene Playlist header that filters which items are displayed by matching title, channel/artist or source, so you can find one track in a long playlist quickly.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Long scene playlists are hard to scan when you only want to find, remove or reorder one item; there is no filter in the playlist view today.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Type in the header search box to hide non-matching rows/cards; Esc clears the filter. Reordering and removing still act on the real playlist items (filtering only affects what is displayed), and a clear “filtered” state shows when a filter is active.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 App/UX #3.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-4-title">
+          <header class="qol-head">
+            <span class="qol-number">Q4</span>
+            <h3 id="qol-4-title">Playlist total runtime</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A compact summary of the active scene playlist’s total length, for example “12 tracks · 47:05”, using the track durations the app already knows. Tracks with unknown duration are marked with “+”.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>You often want to know how much music a scene has before going live or between segments; adding lengths up by hand is annoying.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Show “N tracks · H:MM:SS” in the Scene Playlist footer or header, updating live as items are added, removed or reordered. If any track’s duration is unknown, show the known total plus “+” rather than claiming an exact total.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (App/UX #4 + Codebase #8).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-5-title">
+          <header class="qol-head">
+            <span class="qol-number">Q5</span>
+            <h3 id="qol-5-title">Remember window size, position, monitor and maximized state</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>The app remembers its normal window size, position, which monitor it was on, and whether it was maximized, and restores that on the next launch alongside the existing dock layout.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>An app that opens at the wrong size or on the wrong monitor each time is annoying, especially on multi-monitor streaming setups; dock layout is saved, but window bounds are not.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Save normal (non-maximized) bounds and the maximized state in config beside the layout; on startup restore them if that monitor still exists, otherwise clamp or reset to a visible default. Keep the save synchronous and atomic like today.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (App/UX #5 + Codebase #6).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-6-title">
+          <header class="qol-head">
+            <span class="qol-number">Q6</span>
+            <h3 id="qol-6-title">Tray now-playing line and quick controls</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>The system tray menu/tooltip shows what is playing (for example “Title — Scene”) and offers Previous, Next and Stop next to the existing Play/Pause, using the same core commands the window already uses.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>When the window is hidden to the tray, you cannot see what is playing or quickly skip or stop without opening the window.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>First line of the tray menu/tooltip shows the current now-playing title and scene; add Previous, Next, Stop and keep Play/Pause. No new local API or server — it only mirrors existing playback commands.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (App/UX #6 + Codebase #7).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-7-title">
+          <header class="qol-head">
+            <span class="qol-number">Q7</span>
+            <h3 id="qol-7-title">Play a short test tone through the active audio route</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A “Play test tone” button near the audio route card in Settings → OBS that plays a short (~2 second) 440 Hz test tone through the currently selected main route — VB-Cable or the OBS plugin — so you can check that OBS receives audio.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Checking that OBS hears the app usually means loading music and watching meters; a built-in test tone makes audio-route troubleshooting much quicker.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>The button plays ~2 seconds of 440 Hz through the active route/sink only, is disabled while a track is playing, and a short status/toast names the route used. It should never fall back to speakers or the other route.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 App/UX #7.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-8-title">
+          <header class="qol-head">
+            <span class="qol-number">Q8</span>
+            <h3 id="qol-8-title">Recently played history</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A small History popover opened from the transport now-playing area that lists roughly the last 50 played tracks (title, scene, time played).</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>You may want to replay or find a track that played earlier (a request, a great song, or something that failed), and there is no quick list of what has played.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A compact scrollable popover from the transport now-playing label; clicking an entry previews it (using the existing Library preview path) and/or offers “Add to current Scene Playlist”. Bounded to ~50 recent tracks.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 App/UX #8.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-9-title">
+          <header class="qol-head">
+            <span class="qol-number">Q9</span>
+            <h3 id="qol-9-title">Quick mute / temporary duck global hotkey</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A second optional global shortcut that quickly quiets the music — either toggling the mixer output gate to silence (mute) or temporarily ducking it — then restores the previous volume when pressed again. It is separate from the planned F-24 per-track/per-scene volume.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Streamers need to silence or lower music fast during talking or an alert without alt-tabbing to the app or OBS.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>An optional second global binding configured in File → Keyboard shortcuts (unbound/off by default) toggles mute or a duck level; a “Muted” or “Ducked” pill appears in the transport bar. It does not alter F-24’s saved volume values.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 Codebase #2.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-10-title">
+          <header class="qol-head">
+            <span class="qol-number">Q10</span>
+            <h3 id="qol-10-title">Remember resume position across app restarts</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>Each playlist remembers its last resume position (track plus position inside the track) across app restarts, so a scene playlist set to on-enter “Resume” picks up where it left off even after the app was closed.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Today “Resume” keeps the place while the app is running, but restarting the app loses where each scene’s music was; for long mixes or ambient sets that is frustrating.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Persist each playlist’s last track id and position (new saved field, schema bump and migration defaults); on startup with the same scene/playlist, “Resume” uses the saved point if the track still exists; missing tracks fall back to normal fresh behavior.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 Codebase #3.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-11-title">
+          <header class="qol-head">
+            <span class="qol-number">Q11</span>
+            <h3 id="qol-11-title">Per-scene transition override</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">M — a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>An optional per-playlist setting in the Scene Playlist header that can override the global scene-transition choice (Cut or Crossfade, plus duration) for that scene, falling back to the global setting when not set.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Different scenes may want different transitions (an instant cut into a hype scene, a long fade into a chill scene), but today there is only one global scene-switch transition setting.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A compact “Transition: Use global / Cut / Crossfade + ms” control in the Scene Playlist header, stored per playlist; new playlists default to “Use global”, with reset-to-global and the same 0–2000 ms bounds as today.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 Codebase #4.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-12-title">
+          <header class="qol-head">
+            <span class="qol-number">Q12</span>
+            <h3 id="qol-12-title">“Up next” peek in the transport bar</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A read-only popover from the transport bar showing the next 3–5 tracks the player plans to play (title and duration), using the existing shuffle/ordered planner. It adds no queue and changes no playback — that is distinct from the planned F-08 manual Play next queue.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>With Shuffle on you do not know what is coming next; a quick peek helps you decide whether to skip or leave it alone, without changing the playlist.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A small “Up next” control near the transport now-playing area opens a short list of planned upcoming tracks; Esc or clicking outside closes it. Display only — no manual reordering or play-next; if F-08 is built later the two could sit side by side.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 3 Codebase #5.</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-13-title">
+          <header class="qol-head">
+            <span class="qol-number">Q13</span>
+            <h3 id="qol-13-title">Hear-in-OBS monitor toggle</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A compact “Monitor locally” switch for the active OBS music source that changes its Audio Monitoring between Monitor Off (stream/recording only) and Monitor and Output (you also hear it in your headphones or speakers). It uses OBS’s existing obs-websocket monitor-type requests on the source for the active route — “Scene Music” on VB-Cable or “Scene Music (Direct)” on the plugin route.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Help currently tells you to right-click the source → Advanced Audio Properties → Audio Monitoring to hear your own music; switching between stream-only and local listening is buried several clicks deep in OBS.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A compact switch near the audio route in Settings → OBS (or in the transport bar/tray) that reads and sets only the active route’s source via GetInputAudioMonitorType / SetInputAudioMonitorType. Default stays Monitor Off; disabled while OBS is offline; never touches the other route’s source or any other input.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 4 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-14-title">
+          <header class="qol-head">
+            <span class="qol-number">Q14</span>
+            <h3 id="qol-14-title">Live-only playback guard</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">M — a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>An optional Settings → Playback switch, “Play only while OBS is streaming or recording”. When enabled, music plays only while OBS reports streaming or recording active, using the streaming/recording state the app already polls over obs-websocket.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Otherwise music can keep playing before you go live or after you end the stream (while a scene playlist is live), which is not always what you want.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>When OBS goes idle, hold or pause the current playback through the existing pause/fade gate path (no TrackEnded, playlist cursor kept) and resume when streaming or recording starts. Off by default. Distinct from F-20 Streamer.bot event-driven switching — this relies on OBS’s own streaming/recording status.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 4 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-15-title">
+          <header class="qol-head">
+            <span class="qol-number">Q15</span>
+            <h3 id="qol-15-title">“In this scene” indicator and filter in Library</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A subtle pill or check mark on Library rows/cards that are already in the live scene’s playlist, plus a Library toolbar filter to show only tracks in the scene, hide tracks in it, or show tracks not yet in this playlist.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>While building a scene playlist from the Library, it is easy to lose track of what is already added and waste time re-adding duplicates.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A read-only “In this scene” indicator plus a toolbar filter with options such as “Only in scene”, “Hide in scene” and “Not in this playlist”. Read-only — it does not change playlists or playback.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (Critic round 4 App/UX + Codebase).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-16-title">
+          <header class="qol-head">
+            <span class="qol-number">Q16</span>
+            <h3 id="qol-16-title">Track actions: Show in folder, Copy YouTube URL, Copy title</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>Read-only actions in a track’s context or row menu: “Show in folder” (opens Explorer with the local audio file selected), “Copy YouTube URL” for YouTube tracks, and “Copy title” (copies the displayed title).</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Common small tasks — finding the source file for a track, opening or sharing its YouTube link, or pasting its title elsewhere — currently require digging around outside the app.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Add these items to the existing track menus/actions where they apply (Show in folder for local files; Copy YouTube URL for YouTube tracks; Copy title everywhere). They never edit files, tags or metadata and complement the planned F-06 relink feature.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (Critic round 4 App/UX + Codebase).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-17-title">
+          <header class="qol-head">
+            <span class="qol-number">Q17</span>
+            <h3 id="qol-17-title">“Stop after…” timer</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A small timer in the transport bar that stops playback after a set time — for example 5, 15, 30 or 60 minutes — with a Cancel option.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Timed breaks or segments need a manual reminder to stop the music; there is no built-in stop timer.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A small clock menu in the transport bar with 5 / 15 / 30 / 60 minutes and Cancel. While active, a pill shows the remaining time (for example “Stop in 12:34”); when it expires, playback stops or pauses through the existing stop/fade path. It never sleeps the PC or touches OBS.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 4 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-18-title">
+          <header class="qol-head">
+            <span class="qol-number">Q18</span>
+            <h3 id="qol-18-title">Jump to now-playing in Scene Playlist</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A small “Now playing” button in the Scene Playlist header that scrolls the currently playing item into view and briefly highlights it (optionally auto-revealing when a new track starts while that panel is visible).</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>With Shuffle on or in long playlists, the playing row or card scrolls out of view, so finding it means scrolling manually.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A header button scrolls the playing item into view with a brief highlight; an optional auto-reveal can follow track changes while the panel is visible. Read-only — it does not change playback or selection.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 4 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-19-title">
+          <header class="qol-head">
+            <span class="qol-number">Q19</span>
+            <h3 id="qol-19-title">±5 s seek nudge and seek-bar hover time</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>Small rewind/forward 5 second buttons next to the seek bar (and optionally configurable shortcuts for them), plus a timestamp tooltip showing the target time while hovering over the seek bar.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Precisely jumping back or ahead a few seconds near scene cuts or intros is fiddly with the current seek bar alone.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Add −5 s and +5 s buttons beside the seek bar and a hover tooltip with the target time; both reuse the existing Seek behavior. Shortcuts are optional.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 4 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-20-title">
+          <header class="qol-head">
+            <span class="qol-number">Q20</span>
+            <h3 id="qol-20-title">Clear the active scene playlist</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A confirmed “Clear playlist” action that removes all items from the live scene’s playlist while keeping the scene name, mode, on-enter rule and paused flag.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Repurposing a scene’s music means removing old tracks one by one, which is slow.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Place “Clear playlist” in the Scene Playlist footer or menu, ask for confirmation first, then show a toast with the number removed. The Library, groups, audio files and other scenes’ playlists are untouched.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 4 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-21-title">
+          <header class="qol-head">
+            <span class="qol-number">Q21</span>
+            <h3 id="qol-21-title">Start with Windows (minimized to tray)</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A Settings → Appearance toggle, “Start Obs Music Manager when I sign in”, that registers the app to launch automatically when you sign into Windows and start minimized to the system tray.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Today the app only starts when you launch it manually, so after a reboot or signing in you have to remember to open it before streaming.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>A per-user Windows Run entry (HKCU) written or removed by the core code and pointing at the current exe path; the toggle reflects whether the entry is currently enabled, and unticking removes it. It works with the existing start-minimized behavior and needs no administrator rights.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 5 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-22-title">
+          <header class="qol-head">
+            <span class="qol-number">Q22</span>
+            <h3 id="qol-22-title">“Add shown (N)” to active scene playlist</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>When a Library search or group filter is active, the Library footer offers an “Add shown (N) to {Scene}” button that adds every currently displayed track to the live scene’s playlist in display order.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Adding many filtered tracks currently means selecting them by hand, scrolling, or dragging each one into the playlist.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>The button appears in the Library footer while a filter is active and shows the number of displayed tracks. Clicking it adds those tracks in display order, skips tracks already in that playlist, and reports how many were added or skipped using the existing notice toast.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 5 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-23-title">
+          <header class="qol-head">
+            <span class="qol-number">Q23</span>
+            <h3 id="qol-23-title">Sort / one-shot reorder tools for Library and Scene Playlist</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A small “Sort” / “Organize…” menu with one-shot sorting commands for the Scene Playlist (Title A–Z, Duration, Source, Reverse and Shuffle order once) and optionally the Library (Title, Channel/Artist, Duration, Added).</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Manually dragging tracks into a sensible order is slow, especially after importing a batch; sometimes you just want a playlist sorted once without changing how playback picks tracks.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>The commands rewrite only the Scene Playlist’s item order (playlist.items); the Shuffle/Ordered mode and on-enter rule are left untouched. Ask for confirmation before “Shuffle order once”. Optional Library sort uses the same menu. Until you sort, the existing manual order remains the default.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: both critics, merged (Critic round 5).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-24-title">
+          <header class="qol-head">
+            <span class="qol-number">Q24</span>
+            <h3 id="qol-24-title">Hold / repeat current track (repeat-one)</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S — up to a day</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>A “Repeat this track” (repeat-one) toggle in the transport bar or playlist menu that loops the currently playing item in place without changing the playlist’s items or shuffle/ordered mode.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>BRB, intro or waiting scenes often want one song looping while the real playlist stays ready for when you return; manually seeking or replaying it is awkward.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>Off by default; when on, the current item repeats until you turn it off, with a clear repeat-one indicator in the transport. Switching track or changing scene returns to normal playlist order. Playlist items and mode are never rewritten.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 5 (Codebase + App/UX suggestions).</p>
+        </article>
+
+        <article class="qol-card" aria-labelledby="qol-25-title">
+          <header class="qol-head">
+            <span class="qol-number">Q25</span>
+            <h3 id="qol-25-title">Pause playback while the OBS plugin link is down (opt-in)</h3>
+            <span class="badge st-proposed">Proposed — awaiting your review</span>
+            <span class="effort-chip">S–M — up to a few days</span>
+          </header>
+          <dl class="facts">
+            <div class="fact"><dt>What it is</dt><dd>An optional Settings → OBS toggle for the OBS plugin (direct) audio route: if active playback on that route loses its link to the plugin, pause playback through the existing FadePause/FadeResume gate instead of continuing silently; resume when the link comes back.</dd></div>
+            <div class="fact"><dt>Problem it solves</dt><dd>Closing or restarting OBS while on the plugin route lets the playlist keep playing silently in the app and advance or resume mid-track when OBS returns; pausing keeps your place cleanly.</dd></div>
+            <div class="fact"><dt>Proposed simple behavior / UI</dt><dd>An off-by-default toggle in Settings → OBS; the cable route is unaffected. On link loss during active plugin-route playback, fade/pause with no TrackEnded and keep the playlist cursor and position; on reconnect, fade/resume where it left off. Uses the existing FadePause/FadeResume gate; current default behavior (link loss never stops playback) stays unless you turn this on.</dd></div>
+          </dl>
+          <p class="qol-source"><strong>Critic QOL suggestion — advisory, not implemented; user review pending.</strong> Origin: Critic round 5 (Codebase + App/UX suggestions).</p>
+        </article>
+      </div>
+      <!-- CRITIC_QOL_END -->
+      <p class="qol-note"><strong>How to use this list:</strong> treat these as optional extras, not commitments. You can ignore them, ask for a small subset, or ask to promote any of them into the Tier 1–3 priority board later (it would then become a separate planning item with its own priority number). <strong>Nothing in this section is approved for implementation yet.</strong></p>
+    </div>
+  </section>
+
+  <section id="implemented" class="section" aria-labelledby="impl-title">
+    <h2 id="impl-title">Already implemented — done, not waiting on you</h2>
+    <p class="section-intro">These items are already in the app (or superseded/replaced) and are <strong>not</strong> part of your priority list. Expand the panel to check what is done, including the verification notes for F-01.</p>
+    <details id="implemented-details" class="details-panel">
+      <summary>Show implemented, superseded and shipped features (collapsed by default)</summary>
+      <div class="details-body">
+        <div id="implemented-list" class="impl-grid"></div>
+        <h3 class="subsection-title">Other features already in the app</h3>
+        <ul class="shipped-list">
+          <li><strong>Scene-following playlists:</strong> one auto-created playlist per OBS scene, following the OBS <em>program</em> scene over obs-websocket (OBS’s built-in remote-control connection).</li>
+          <li><strong>Playback rules:</strong> Shuffle (never repeats the last track first across cycles) and Ordered modes; per-playlist on-enter behavior Fresh / Resume / Restart; paused playlists stay paused across scene switches; Next / Prev / Seek / Stop.</li>
+          <li><strong>Local library:</strong> import files or folders, drag-and-drop onto the window, stream-only decoding (MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF and MP4/MKV audio; no Opus), real duration probing for seeking, library groups and multi-select.</li>
+          <li><strong>YouTube:</strong> single videos and playlist URLs expand on add; AAC/MP4-only streaming via external yt-dlp with one-click install from Settings → YouTube; duplicate / already-resolving / zero-new notices; timeout-bounded resolve.</li>
+          <li><strong>Library preview:</strong> plain click (or Enter/Space) on a Library track toggles a preview through an independent audio path with its own device (default Windows system default) and volume (default 50%); Esc stops it; it never uses the OBS cable/plugin and never interrupts main playback.</li>
+          <li><strong>Covers:</strong> lazy cover art from embedded tags, folder art or YouTube thumbnails, cached on disk; deterministic “showcase” gradient covers when no real art exists.</li>
+          <li><strong>UI and themes:</strong> List and Box views for Library and Scene Playlist; dock panels with saved layout; built-in palettes plus custom themes; Small / Mid / Large item scale; toast notices; Log; status ticker; Keyboard shortcuts screen; Help guide; tray icon and close-to-tray / start minimized.</li>
+          <li><strong>Config and reliability:</strong> versioned JSON config (schema v7) with atomic saves and quarantine of corrupt/future files; deterministic save-on-exit handshake; explicit output-device selection persisted across restarts; stale OBS scenes cleared on disconnect while playback continues; showcase covers and failure notices for missing/unplayable files.</li>
+        </ul>
+      </div>
+    </details>
+  </section>
+
+  <section id="status-notes" class="section" aria-labelledby="notes-title">
+    <h2 id="notes-title">Status notes and document differences</h2>
+    <details class="details-panel">
+      <summary>Show places where the docs disagree or are out of date</summary>
+      <div class="details-body">
+        <ul class="notes-list">
+          <li><strong>F-01 is landed in the docs/code, but two local handoff files are stale.</strong> docs/BACKLOG.md, SPEC.md, plugin/README.md and F01_WORK.md describe F-01 Phases 1–4 as landed on 2026-12-23 (in the uncommitted working tree), while local plan.md and context.md still describe F-01 as not started and the 0.1.0 release as app-only. docs/PLANNED_FEATURES_SPEC.md (DRAFT v2, dated 2026-12-22) also still lists F-01 in the selected batch. This page treats F-01 as implemented and not part of your priority list.</li>
+          <li><strong>Schema version numbers are stale.</strong> PLANNED_FEATURES_SPEC.md has a v6 baseline and proposes one consolidated schema v7 for all selected features. F-01 has since used schema v7 (adding settings audio_route and obs_install_path). Remaining selected features that add saved fields (F-24, F-06, F-07, F-17, F-19, F-22) will therefore need the next bump (likely v8, or another agreed number) and old-file load tests.</li>
+          <li><strong>“Confirm inclusion” flags.</strong> F-06 and F-22 are marked “confirm inclusion” in PLANNED_FEATURES_SPEC.md §1 and §11. They are shown in Tier 1 here as selected, with the confirmation still noted on each card.</li>
+          <li><strong>F-21 appears twice.</strong> The spec lists Accessibility audit both under deferred/planned and under excluded/parked. This page places it in Tier 2 as parked until after the first public release / once the app matures.</li>
+          <li><strong>F-02 is split.</strong> Crossfades (scene switch, pause and track changes) are delivered; only gapless/pre-open chaining remains pending, shown as its own Tier 2 card.</li>
+          <li><strong>F-09 and F-10 are not pending work.</strong> F-09 is superseded by F-24 (not built separately); replay-gain analysis is still noted as a future idea. F-10 (now-playing text file) is scrapped and replaced by the future OBS now-playing widget idea.</li>
+          <li><strong>F-06 scope changed.</strong> The backlog row is titled “Duplicate detection / relink”; the selected spec narrows it to relinking moved local files, with duplicate merge when the chosen file already belongs to another library track (import duplicate skipping already exists).</li>
+          <li><strong>F-01 verification is partial.</strong> Code, tests, UI and release packaging are landed, but manual Phase 4 checks are still open per docs/BACKLOG.md §5.12: ~1 hour soak, release-build memory/CPU measurements, full E2E matrix and latency p95, a real UAC prompt test, and a real-UI SetupSource click.</li>
+          <li><strong>F-01 local plan wording:</strong> F01_WORK.md and BACKLOG.md agree on the user-confirmed decision that there is no auto-install and no plugin_auto_install setting; older sections of BACKLOG.md (§5.6, §5.11) keep the original automatic design record, marked as superseded.</li>
+        </ul>
+      </div>
+    </details>
+  </section>
+
+  <section id="glossary" class="section" aria-labelledby="glossary-title">
+    <h2 id="glossary-title">Key terms in plain language</h2>
+    <dl class="glossary-grid">
+      <div class="glossary-item"><dt>OBS scene and source</dt><dd>OBS shows one scene at a time. A source is an item inside a scene that produces audio or video (for example, the app’s music input). The app follows your OBS program scene.</dd></div>
+      <div class="glossary-item"><dt>Scene playlist</dt><dd>The list of tracks the app plays while a particular OBS scene is live. The app creates one automatically per OBS scene.</dd></div>
+      <div class="glossary-item"><dt>Crossfade / Cut / Gapless</dt><dd>Crossfade fades the old track out and the new one in; Cut switches instantly; gapless means starting the next track with no silence or gap at all (not implemented yet).</dd></div>
+      <div class="glossary-item"><dt>VB-Cable / audio route</dt><dd>VB-Audio Virtual Cable is a free virtual audio driver. The app’s default route plays into the virtual cable, which OBS listens to. The newer optional route sends audio straight to a small OBS source plugin instead.</dd></div>
+      <div class="glossary-item"><dt>OBS plugin (direct route)</dt><dd>A separate helper program (DLL) loaded inside OBS 33+ that receives music from the app over a local Windows named pipe — no virtual cable needed. Built and landed as F-01; VB-Cable remains the default.</dd></div>
+      <div class="glossary-item"><dt>Named pipe</dt><dd>A Windows communication channel that only programs on the same PC can use. The app and its OBS plugin use one to pass audio.</dd></div>
+      <div class="glossary-item"><dt>obs-websocket</dt><dd>The remote-control connection built into modern OBS. The app uses it to know which scene is live and to create or enable OBS sources. It cannot carry audio.</dd></div>
+      <div class="glossary-item"><dt>Streamer.bot</dt><dd>A separate stream-automation tool that reacts to events (subs, follows, channel-point redemptions, etc.) and runs user-defined actions. Not integrated today.</dd></div>
+      <div class="glossary-item"><dt>Browser Source / Text Source</dt><dd>OBS source types. A Browser Source renders a local web page (HTML/CSS/JS) as an overlay on stream; a Text Source shows plain text read from a file.</dd></div>
+      <div class="glossary-item"><dt>Schema version</dt><dd>The number stored in the app’s JSON settings/library/playlist files. Raising it means adding new saved fields while still loading older files with safe defaults.</dd></div>
+      <div class="glossary-item"><dt>ReplayGain / loudness normalization</dt><dd>Measuring how loud tracks are and automatically evening out their volume. Different from F-24’s manual sliders; not implemented.</dd></div>
+      <div class="glossary-item"><dt>M3U / M3U8</dt><dd>Common playlist text formats that reference audio files or stream URLs; useful for importing/exporting playlists between players.</dd></div>
+      <div class="glossary-item"><dt>Loopback / local control API</dt><dd>“Loopback” means network traffic that stays on your own PC (127.0.0.1) and never leaves it. An API here is a small local web address scripts can call.</dd></div>
+      <div class="glossary-item"><dt>Semver</dt><dd>Version numbers in the form major.minor.patch (for example 0.1.0), used to tell whether a newer release exists.</dd></div>
+    </dl>
+  </section>
+</main>
+
+<footer class="page-footer">
+  <p>Self-contained planning aid · no network, no telemetry · Sources: docs/BACKLOG.md, docs/PLANNED_FEATURES_SPEC.md, SPEC.md, docs/AUDIO_ROUTING.md, plugin/README.md, F01_WORK.md, plan.md, context.md. If docs and this page disagree, the docs win — and tell the maintainer so this overview can be updated.</p>
+</footer>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+'use strict';
+
+/* ============================================================
+   Data: planned / deferred / parked / scrapped features.
+   Statuses: next | deferred | parked | scrapped
+   Suggested tiers: t1 = Next up, t2 = Later / planned, t3 = Parked / optional
+   ============================================================ */
+
+const TIERS = [
+  { id: 't1', title: 'Tier 1 — Next up', short: 'Tier 1', subtitle: 'Selected next batch: awaiting your priority order and a couple of confirmations. This is where your approval matters most.' },
+  { id: 't2', title: 'Tier 2 — Later / planned', short: 'Tier 2', subtitle: 'Deferred or future ideas, not in the next batch. Good candidates to revisit once the next batch ships.' },
+  { id: 't3', title: 'Tier 3 — Parked / optional', short: 'Tier 3', subtitle: 'Extras parked for now, plus the scrapped F-10 text-file idea kept here for reference so it is not proposed again.' }
+];
+
+const TIER_LABEL = {
+  t1: 'Tier 1 — Next up',
+  t2: 'Tier 2 — Later / planned',
+  t3: 'Tier 3 — Parked / optional'
+};
+
+const STATUS_META = {
+  next: { label: 'Next batch (selected — confirm)', short: 'Next batch', cls: 'st-next' },
+  deferred: { label: 'Deferred / later', short: 'Deferred', cls: 'st-deferred' },
+  parked: { label: 'Parked / optional', short: 'Parked', cls: 'st-parked' },
+  scrapped: { label: 'Scrapped', short: 'Scrapped', cls: 'st-scrapped' },
+  implemented: { label: 'Implemented', short: 'Implemented', cls: 'st-done' },
+  superseded: { label: 'Superseded', short: 'Superseded', cls: 'st-superseded' }
+};
+
+const STORAGE_KEY = 'omm.featurePriority.v1';
+
+const FEATURES = [
+  /* ---------- Tier 1 (selected next batch) ---------- */
+  {
+    slug: 'f24', code: 'F-24', title: 'Per-track + per-scene volume',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + detailed spec · selected next batch',
+    effort: 'M — a few days',
+    value: 'Balance loud tracks and scenes with extra volume layers on top of master volume, without touching Windows or OBS faders.',
+    what: 'Adds two extra volume controls on top of the existing master volume: one for each scene’s playlist (“scene gain”) and one for each individual track in your library (“track gain”). Final loudness = master volume × scene volume × track volume. Each layer goes from 0% to 100%, defaults to 100%, and can only turn sound down (no boosting).',
+    why: 'Keeps streams evenly loud when one scene’s playlist is much louder than another or when one YouTube upload is hotter than the rest. Quiet tracks stay audible next to loud ones by lowering the louder layers. Setting a layer to 0% is valid: that track keeps advancing silently so timing and playlist order are not lost.',
+    ui: 'Proposed: a small, always-visible speaker icon + percentage button on every Library row/card and every Scene Playlist row/card (dimmed at 100% but still clickable and keyboard reachable). Clicking it or pressing Enter opens a compact popover with a 0–100% slider, numeric percentage and Reset to 100%; clicking outside or Esc closes it. The Scene Playlist header gets a scene-gain button that opens the same popover for the whole playlist. Master volume stays in the transport bar / Settings → Audio.',
+    involved: 'M (a few days). Needs saved fields Track.volume and Playlist.volume (default 1.0, clamped 0..1, non-finite ignored), core commands to update them (SetTrackVolume / SetPlaylistVolume), and a mixer change so the active voice uses master × scene × track as a per-voice gain that ramps smoothly over one ~5 ms chunk without restarting the track or firing TrackEnded. A schema bump is required; the draft assumed v7, but F-01 has since used v7, so this now needs the next bump (likely v8) and old-file load tests. No extra buffering or memory; stream-only rule unchanged. Tests: migration/clamp, gain math, mixer ramp, UI snapshots for List and Box.',
+    decisions: 'Selected for the next batch. Already confirmed by you: layered master × scene × track, each clamped 0..1, default 1, no boost; expand the old F-09 single per-playlist trim into this item (F-09 is superseded, not separate). Open confirmation (spec §11 q.3): the visible speaker + percentage button that opens a slider popover, plus Reset to 100%.',
+    risks: 'The schema version in the draft (v7) is stale because F-01 already bumped it. Three volume layers can be confusing — labels and percentages need to stay clear, and 0% deliberately means silent playback while time still advances. Changing a slider during playback must not click/pop or restart the track. Controls must not be hover-only.',
+    source: 'docs/BACKLOG.md §1 (F-24) and §4 (full spec); docs/PLANNED_FEATURES_SPEC.md §1, §3, §11 q.3'
+  },
+  {
+    slug: 'f06', code: 'F-06', title: 'Relink moved local files (merge duplicate)',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + spec · selected next batch (confirm inclusion)',
+    effort: 'S — up to a day (plus merge logic)',
+    value: 'Fix moved or renamed local files without rebuilding playlists; merge duplicates when the chosen file already belongs to another library track.',
+    what: 'Lets you point a library track at a moved, renamed or different local audio file without deleting the track or rebuilding playlists. If you pick a file that already belongs to another library track, the app merges the two instead of creating a duplicate: it keeps the existing target track and redirects the relinked track’s playlist entries to it, then removes the old duplicate entry.',
+    why: 'When you move or rename music outside the app, playlist entries break with “file not found”. Relink fixes those tracks in place so playlists, groups and track identity keep working. Merging when the file already exists avoids two library entries pointing at the same audio file.',
+    ui: 'Proposed: a Relink… action in the item menu for a local Library track (also offered from missing-file failure notice/log guidance if feasible). A native file picker lets you choose an existing supported audio file. The app validates it, updates the track path, re-probes duration and clears the old cached cover if it is not shared by another track. A clear summary toast reports the relink, or the merge when the file belonged to another track. No files are moved, copied or deleted.',
+    involved: 'S (backlog size; roughly a day, a little more with merge logic). Core updates the path, re-probes duration and invalidates the old cover cache; duplicate detection uses existing normalized-path rules; merging needs playlist-item redirect (preserving order, cleaning duplicates) and moving group membership if the target is ungrouped, then dropping the old track and its unshared cover cache. Tests: path/duration/cover update, merge updates playlists and removes old track, UI menu/snapshot.',
+    decisions: 'Selected for the next batch, marked “confirm inclusion” in the spec. You chose: if the relink target already belongs to another library track (same normalized path), merge/remove the duplicate rather than keep both. Proposed merge details still to confirm (spec §11 q.4): redirect playlist items to the target track preserving order and cleaning duplicates, move the group if the target is ungrouped, drop the old track and its unshared cover cache; show a clear summary toast. Import duplicate skipping already exists and stays.',
+    risks: 'Open: confirm inclusion and the exact merge details (playlist duplicates, group move, toast wording). Relink applies to local library tracks only, not YouTube entries. Missing files are still skipped when a playlist is picked; relink fixes the library reference so the next pick works.',
+    source: 'docs/BACKLOG.md §1 (F-06); docs/PLANNED_FEATURES_SPEC.md §1, §4, §11 q.4'
+  },
+  {
+    slug: 'f07', code: 'F-07', title: 'Track title rename (display only)',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + spec · selected next batch',
+    effort: 'S — up to a day',
+    value: 'Show clean, readable track names in the Library, playlist, transport bar and notices without editing audio files or tags.',
+    what: 'Lets you change the title the app displays for a track — only the label inside the app. It does not edit artist info, audio files or embedded file tags. The custom title is saved as an optional override; clearing it returns to the automatically derived title.',
+    why: 'Fixes messy filenames or unclear YouTube titles so everything on screen (Library, Scene Playlist, transport now-playing, notices/logs and search/filter) shows a clean name on stream, without touching your actual files.',
+    ui: 'Proposed: a Rename title… action in the Library / Scene Playlist item menu. It opens an inline or dialog editor pre-filled with the current displayed title; Save stores the override, Esc cancels, and a reset-to-auto option clears it. The override is used everywhere the title is displayed; search matches the displayed title plus the original metadata.',
+    involved: 'S (~a day). New saved field Track.title_override (optional text; trimmed, blank becomes none). Needs the next schema bump (draft assumed v7, but F-01 already used v7, so likely v8) with old files loading with no override. Display and search code switch to the override when present. No tag or audio-file writes. Tests: normalize/migration, display/search/playlist updates, editor UI snapshot and keyboard behavior.',
+    decisions: 'Selected for the next batch. You clarified: title only — no artist or other metadata editing, and no audio file or tag changes. The override is stored in library data (title_override), is display-only, and resets to automatic when cleared. Deleting a track drops the override; a duplicate or re-added track starts fresh.',
+    risks: 'Schema number is stale as with F-24 (v7 already used by F-01). Long renamed titles may still truncate in narrow rows/cards. No bulk edit, artist field or tag writing in scope — keep it clearly display-only so expectations are right.',
+    source: 'docs/BACKLOG.md §1 (F-07); docs/PLANNED_FEATURES_SPEC.md §1, §5'
+  },
+  {
+    slug: 'f15', code: 'F-15', title: 'OBS source self-check',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + spec · selected next batch',
+    effort: 'S — up to a day',
+    value: 'Catch a missing, detached or disabled OBS music source before your stream goes silent.',
+    what: 'A built-in check that looks at your active audio route and warns you clearly if the OBS source carrying the music is missing, removed from one or more scenes, disabled, or (for VB-Cable) not pointing at the cable. It only reports; it never edits your OBS scenes automatically.',
+    why: 'The usual reasons for “why is there no music on stream?” are a source deleted from a scene, a disabled source, a switched scene collection, or a missing plugin/cable source. This turns that into an obvious warning and a one-click path to fix it, instead of finding out from viewers.',
+    ui: 'Proposed: a clear warning indicator in the app (status chip or banner with tooltip and an action to open Settings → OBS or run Set up OBS source), plus a deduplicated Warning notice/log line when the state changes and a clear/OK when fixed. No false warning while OBS is offline or before the source has been configured.',
+    involved: 'S (~a day). Event-driven re-check on OBS connect/reconnect, scene list and current scene changes, scene-collection changes, source setup results, and settings source-name/route changes — no polling loop. Per route: cable checks that the OBS input named in settings (default “Scene Music”) of kind wasapi_input_capture exists, points at the expected CABLE Output endpoint where known, and is enabled in every scene; plugin checks that the obs_music_manager_source input exists and is enabled in every scene. Exposed as snapshot source_check (ok / missing / detached / disabled, affected scenes, detail). Tests with mock OBS for missing/disabled/detached/ok, notice dedup, UI warning and clear.',
+    decisions: 'Selected for the next batch. Scope confirmed: obvious warnings when the active route’s source is missing/detached/disabled; event-driven re-check; never edits scenes automatically. The backlog row names the cable source; the spec extends the same idea to the plugin route and every scene.',
+    risks: 'Must not raise false warnings while OBS is offline, during a scene-collection switch, or before OBS has been set up. Endpoint matching for VB-Cable works “where known” and may be tricky on unusual audio setups. Keep notices deduplicated so it does not spam on every reconnect; warnings must clear themselves once fixed.',
+    source: 'docs/BACKLOG.md §1 (F-15); docs/PLANNED_FEATURES_SPEC.md §1, §6'
+  },
+  {
+    slug: 'f17', code: 'F-17', title: 'YouTube network / buffer tuning',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + spec · selected next batch (values to confirm)',
+    effort: 'S — up to a day',
+    value: 'Choose faster YouTube starts or steadier playback with three simple presets; advanced numbers if you want them.',
+    what: 'Controls the trade-off between YouTube tracks starting quickly and playback staying reliable: how much audio is buffered over HTTP, how many chunks the stream channel holds, how long yt-dlp waits on the network, and how many retries it makes. A Simple mode offers three presets; Advanced mode reveals the individual numbers.',
+    why: 'If YouTube tracks start slowly on your connection, pick a lower-latency preset; if they stutter or drop during busy streaming hours, pick a more tolerant one — without editing command-line tools or freeform yt-dlp arguments.',
+    ui: 'Proposed: a Network tuning section in Settings → YouTube with a Simple / Advanced toggle. Simple is the default and shows three presets: Low latency, Balanced (default) and Stable. Advanced reveals bounded controls: HTTP media buffer (KB), bounded stream channel chunks, yt-dlp socket timeout (seconds) and yt-dlp retries. Values persist automatically and apply to new stream/source starts; the currently playing track does not need to restart.',
+    involved: 'S (~a day). Adds saved settings (draft schema v7, now likely the next version after F-01) with normalization and clamping, and wires them into the HTTP Range reader, bounded stream channel capacity and yt-dlp arguments. Proposed values from spec §11 q.6: Low latency 32 KB / channel 4 / 10 s / retries 1; Balanced 64 KB / 8 / 20 s / default retries (matches today’s behaviour); Stable 256 KB / 16 / 30 s / retries 5. Advanced ranges: buffer 16–1024 KB, channel 2–32, timeout 5–120 s, retries 0–10. Tests: clamp/normalize, yt-dlp args, HTTP/channel wiring, bounded memory.',
+    decisions: 'Selected for the next batch. You chose: Simple mode as the default with three presets (Low latency / Balanced / Stable); an Advanced toggle reveals all advanced controls, hidden in Simple; no arbitrary freeform yt-dlp arguments. Open: confirm the exact proposed preset values and Advanced ranges (spec §11 q.6).',
+    risks: 'Exact numbers and ranges are proposals, not confirmed. Larger buffers trade a little memory and start delay for stability (still bounded and stream-only). Changes apply to new streams, so the current track may keep old settings. “Balanced” must reproduce today’s behaviour. More retries/timeouts mean a slower failure before the “track failed” notice.',
+    source: 'docs/BACKLOG.md §1 (F-17); docs/PLANNED_FEATURES_SPEC.md §1, §7, §11 q.6'
+  },
+  {
+    slug: 'f19', code: 'F-19', title: 'Backup / restore bundle',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + spec · selected next batch',
+    effort: 'S–M — up to a day, more with merge rules',
+    value: 'One portable JSON file to move or recover settings, library references, playlists and custom themes; Replace or Merge on restore.',
+    what: 'Exports your setup — settings, music library references, scene playlists and custom themes — into one portable JSON file, and restores it later or on another PC. Audio files and YouTube URLs are not copied; they stay where they are and are referenced. Restoring offers Replace (use the bundle instead of current data) or Merge (combine the bundle with what you already have).',
+    why: 'Moving to a new PC, recovering after a mistake, or taking a safe snapshot before big changes. One file instead of hunting through several config files, and it includes custom themes (which the older backlog row did not list).',
+    ui: 'Proposed: Export backup… and Restore backup… in Settings → About (or a General/Data area), using native file dialogs. Restore validates the bundle, shows a preview/summary and asks for confirmation before changing anything. Replace and Merge modes are offered; missing local files are reported after restore.',
+    involved: 'S–M (backlog sizes it S; a day or more with merge rules). Bundle JSON carries a version and the saved schema. Export includes current auto-saved state: settings, library, playlists and custom themes. Restore normalizes/migrates to the current schema and writes atomically with rollback; corrupt, invalid or future bundles are rejected without changing current state. Merge rules: merge library (dedupe by normalized path/URL, add missing, preserve existing ids where possible), merge groups/overrides/volumes, merge playlists per scene/order rules, merge custom themes by id. Tests: round-trip export/import for Replace and Merge, corrupt/future rejection, unresolved-file warning, themes/groups/playlists merge, atomic rollback.',
+    decisions: 'Selected for the next batch. Confirmed by you: includes custom themes; restore supports Replace and Merge. Open questions (spec §11 q.5): should the backup include the OBS password (recommended yes for a truly portable backup, with a clear plain-text warning; Streamer.bot/API tokens are excluded because F-12/F-13 are not built)? When merging, keep current settings or apply bundle settings? On a custom-theme id conflict, keep the existing theme or overwrite it?',
+    risks: 'A backup can contain secrets (for example the OBS password) in readable text — needs a clear warning and careful handling. Merge semantics for settings and theme conflicts are still undecided. Restoring references to files that do not exist on the new PC reports missing files but cannot copy audio. Schema number in the draft (v7) is stale after F-01.',
+    source: 'docs/BACKLOG.md §1 (F-19); docs/PLANNED_FEATURES_SPEC.md §1, §8, §11 q.5'
+  },
+  {
+    slug: 'f22', code: 'F-22', title: 'Optional update check',
+    status: 'next', suggestedTier: 't1',
+    kind: 'Backlog + spec · selected next batch (confirm inclusion)',
+    effort: 'S — up to a day',
+    value: 'Off-by-default notice when a newer GitHub release exists; no auto-download, no telemetry.',
+    what: 'An opt-in check that tells you when a newer Obs Music Manager version exists on GitHub Releases. It is off by default. If you turn it on, the app checks GitHub’s public release API at startup, and you can also press Check for updates in Settings → About. If a newer version is found, it shows the version and an Open release page button; it never downloads or installs anything by itself.',
+    why: 'Lets you hear about fixes and new features without manually visiting GitHub, while keeping the app completely offline unless you opt in.',
+    ui: 'Proposed: an off-by-default toggle in Settings → About, a Check for updates / Check now button, and a status or notice when a newer version is found with a link that opens the release page in your browser. Failures are logged quietly without nagging toasts; when disabled, no network request is made.',
+    involved: 'S (~a day or less). Saved setting auto_update_check default false (draft schema v7; now after F-01 so likely the next bump). Bounded HTTPS request to the GitHub Releases latest API for Mantuoum/ObsMusicManager, version (semver) comparison, UI state for up to date / newer available / check failed. No auto-download, no telemetry. Tests: semver comparison, mocked release JSON, disabled means no request, UI states/snapshot.',
+    decisions: 'Selected for the next batch, marked “confirm inclusion” in the spec. You chose the recommended model: off by default; startup check only when enabled plus a manual Check now button; GitHub Releases latest API; compare app versions and show a notice with Open release page; no auto-download; failures silent/log only.',
+    risks: 'Open: confirm inclusion. The app’s other network use is music (YouTube/yt-dlp) and covers, so this would be the only non-music network call; it must stay strictly opt-in and quiet on failure. GitHub API rate limits or offline users must not produce error toasts. It only notifies — you still download manually from GitHub.',
+    source: 'docs/BACKLOG.md §1 (F-22); docs/PLANNED_FEATURES_SPEC.md §1, §9, §11 q.7'
+  },
+
+  /* ---------- Tier 2 (deferred / later) ---------- */
+  {
+    slug: 'f08', code: 'F-08', title: 'Manual “Play next” queue',
+    status: 'deferred', suggestedTier: 't2',
+    kind: 'Backlog · deferred to a later batch',
+    effort: 'M — a few days',
+    value: 'Request specific tracks to play next, then return to the normal playlist rotation.',
+    what: 'A hand-picked “play next” queue: you request tracks to play once, ahead of the normal playlist flow, then the app goes back to the usual shuffle or ordered playlist.',
+    why: 'Lets you slot in a specific song right now (a viewer request, a mood, a bit) without stopping the playlist or permanently rearranging it; after the requested track plays, normal rotation resumes.',
+    ui: 'Not designed in detail. Likely a Play next / Queue action on Library and Scene Playlist items plus a small queue indicator/count near the transport bar; the backlog calls it a per-scene queue ahead of the shuffle bag.',
+    involved: 'M (a few days). Per-scene queue stored ahead of the shuffle bag; interacts with shuffle/ordered modes, on-enter rules, pause state, crossfades, missing files, scene switches and the one-playlist-per-scene rule. No detailed spec, commands, UI or schema design yet.',
+    decisions: 'Deferred / planned for a later batch. You said: keep it planned, do not rush it into this batch.',
+    risks: 'No detailed spec yet — needs decisions on whether the queue is per scene or global, whether it survives restarts, what happens on scene switch / pause / natural end, and how queued tracks interact with the shuffle bag and Next / Prev.',
+    source: 'docs/BACKLOG.md §1 (F-08); docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'widget', code: 'Future idea', title: 'OBS now-playing widget (Browser Source overlay)',
+    status: 'deferred', suggestedTier: 't2',
+    kind: 'Future idea noted · replaces scrapped F-10',
+    effort: 'Not estimated',
+    value: 'An automatic on-stream now-playing overlay loaded by OBS as a Browser Source, instead of writing a plain text file.',
+    what: 'A planned successor to the scrapped F-10 text-file idea: the app would host a small web page or script that OBS loads as a Browser Source overlay to show the current track/title (a now-playing display) on stream. A Browser Source is an OBS source that renders a local web page (HTML/CSS/JS) as an overlay.',
+    why: 'A nicer, automatic now-playing overlay than plain text, without asking you to set up an OBS Text Source reading a file. It could show richer information than a single line of text.',
+    ui: 'Not designed. Future idea: enable/host the overlay in Settings, then point an OBS Browser Source at a local address. It is unspecified whether this would offer built-in overlay styles or an editable page.',
+    involved: 'Not estimated and not specified. Would likely need a small loopback-only local HTTP server/served page from the app (server-side work; the app currently only makes outbound HTTP requests), an HTML/CSS/JS overlay template, an update mechanism (polling or local push), OBS Browser Source instructions and probably new settings. Could reuse the now-playing data already in snapshots. Separate from the app’s own UI and audio routes.',
+    decisions: 'Future only; explicitly not in this batch — do not implement F-10 or the widget now. F-10 (write config/now_playing.txt for an OBS Text Source) is scrapped and replaced by this idea.',
+    risks: 'No spec or estimate. A Browser Source adds its own OBS/Chromium overhead and has its own rendering quirks; the local server must stay loopback-only and safe; scope (styles, refresh rate, customisation, security) is undefined. Avoid re-proposing the scrapped text file unless you ask.',
+    source: 'docs/PLANNED_FEATURES_SPEC.md §1, §10; docs/BACKLOG.md §1 (F-10 context)'
+  },
+  {
+    slug: 'f02-gapless', code: 'F-02 (leftover)', title: 'Gapless / pre-open track chaining',
+    status: 'deferred', suggestedTier: 't2',
+    kind: 'Backlog leftover · crossfades already delivered',
+    effort: 'Not estimated (remaining part of an L item)',
+    value: 'Seamless next-track handoff with no gap; the crossfade part of F-02 already ships.',
+    what: 'Plays the next track with no audible gap or silence between songs by preparing (opening/buffering) the next track just before the current one ends. This is only the unbuilt remainder of F-02 — the crossfade part of F-02 is already delivered in the app (see Already implemented).',
+    why: 'Keeps continuous mixes, DJ sets or ambient playlists seamless instead of a small pause between tracks, especially when one song flows into the next.',
+    ui: 'Not specified beyond the backlog note. Probably a Playback setting toggle, but it is not designed. The backlog says to pick it up as a new item if wanted.',
+    involved: 'Not estimated. Would need a second decoder/source started ahead of track end and a handoff in the player/mixer, with care for the stream-only memory budget (no whole-track decode and no preload cache), the existing crossfade switches, failed pre-opened tracks, shuffle/ordered/on-enter rules and cancel tokens.',
+    decisions: 'Explicitly not in this batch. The backlog says remaining gapless/pre-open chaining is future and should be picked up as a new item if wanted. Crossfades are already implemented; this does not reopen F-02’s delivered parts.',
+    risks: 'No spec. Pre-opening the next track must not break the “stream-only, no preload cache” rule or raise memory. It interacts with existing track crossfades (fade old out, new in), natural-end handling and failure fallback, and needs a clear rule for when gapless applies versus crossfade mode.',
+    source: 'docs/BACKLOG.md §1 (F-02); docs/PLANNED_FEATURES_SPEC.md §1, §10; SPEC.md §9–10'
+  },
+  {
+    slug: 'replay-gain', code: 'Future idea', title: 'ReplayGain analysis / auto-normalization',
+    status: 'deferred', suggestedTier: 't2',
+    kind: 'Future idea noted · no backlog row',
+    effort: 'Not estimated',
+    value: 'Future automatic loudness matching across tracks, beyond F-24’s manual sliders.',
+    what: 'ReplayGain-style loudness analysis: scan tracks to measure how loud they are and automatically adjust playback volume so quiet and loud tracks sound similarly loud. It is not the same as the planned manual per-track/per-scene volume (F-24); this would do the balancing for you.',
+    why: 'Automatic even loudness across a library, including hot YouTube uploads, without setting each track’s slider by hand.',
+    ui: 'Not designed. Probably a Settings → Playback switch plus a way to run analysis and show progress; no spec exists.',
+    involved: 'Not estimated and no spec. Requires decoding/analyzing audio (or reading ReplayGain tags) to compute a per-track gain, storing it, integrating with the gain chain from F-24 (master × scene × track) and deciding a clipping/boost policy. Analysis cost (CPU, disk) versus tag reading needs design. It would build on F-24 if both happen.',
+    decisions: 'Future only. F-09 originally mentioned a “replay-gain style trim” and was superseded by F-24; replay-gain analysis/auto-normalization remains future and is not in this batch.',
+    risks: 'No spec or estimate. Analysis can be slow or heavy; ReplayGain tags vary between files; automatic changes can surprise users and would need an on/off switch; boost/clipping rules are unspecified. Must respect the stream-only / no-whole-track-decode rule. Do not confuse it with F-24’s manual sliders.',
+    source: 'docs/BACKLOG.md §1 (F-09, F-24); docs/PLANNED_FEATURES_SPEC.md §1'
+  },
+  {
+    slug: 'f21', code: 'F-21', title: 'Accessibility audit',
+    status: 'deferred', suggestedTier: 't2',
+    kind: 'Backlog · parked until after first public release',
+    effort: 'M — a few days',
+    value: 'Finish screen-reader and focus-order accessibility across the app.',
+    what: 'A full accessibility pass over the app: a complete screen-reader audit (names, roles, states, announcements), a focus-order review, keyboard-only walkthroughs and any remaining contrast or readability fixes. This is follow-up work on top of the keyboard and contrast improvements already delivered.',
+    why: 'Makes the app usable for streamers who rely on screen readers or keyboard-only navigation, and improves general polish and focus reliability for everyone.',
+    ui: 'Not a new screen: improvements across existing screens (Library, Scene Playlist, Scenes, Settings tabs, dialogs, shortcut recording, transport bar) — clearer screen-reader labels and announcements, plus focus-order cleanup.',
+    involved: 'M (backlog). Remaining work named in the docs: fuller screen-reader audit and focus-order review. Earlier rounds already delivered Enter/Space keyboard activation on tabs, theme cards, playback radio rows, Library/Playlist rows and cards, scene cards, group toggles, error chip, toast close and caption buttons; arrow-key navigation on Settings tabs and Playback rows; Alt+↑ / Alt+↓ reorder of a focused Scene Playlist item; WCAG AA contrast for muted/faint text on all five built-in palettes and semantic light inks; and labels on custom controls. Might surface fixes across UI widgets; no schema change expected.',
+    decisions: 'Parked until after the first public release / once the app matures. Not in this batch. (It appears under both deferred and parked lists in the spec; this page groups it in Tier 2.)',
+    risks: 'No exact checklist or scope beyond the screen-reader audit and focus-order review. Rune/rune-kit accessibility support may limit some screen-reader behaviors. Best done as a dedicated pass after the main features settle so it does not need repeating.',
+    source: 'docs/BACKLOG.md §1 (F-21); docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+
+  /* ---------- Tier 3 (parked / optional extras) ---------- */
+  {
+    slug: 'f04', code: 'F-04', title: 'Scene override (“pin” a playlist)',
+    status: 'parked', suggestedTier: 't3',
+    kind: 'Backlog · parked / optional',
+    effort: 'S — up to a day',
+    value: 'Temporarily force a chosen playlist for a while or until the next scene switch.',
+    what: 'Temporarily forces a chosen playlist to play instead of the current scene’s own playlist — either until the next OBS scene change, or for a set number of minutes. After that ends, normal scene-following resumes.',
+    why: 'Play a hype, BRB or intermission playlist on the current scene without permanently changing that scene’s playlist or your OBS scene collection.',
+    ui: 'Proposed in the backlog: a core override flag plus a transport/status indicator. The exact control is not designed — probably somewhere on the Scene Playlist panel or transport, with a clear indicator that an override is active, when it ends, and a way to cancel.',
+    involved: 'S (~a day). A core override flag with expiry timer and clear-on-scene-change rule, a transport/status indicator, and interactions with one-playlist-per-scene, paused state, on-enter rules and scene switches. If F-13 (local control API) is built, the spec already lists override_scene and clear_override commands.',
+    decisions: 'Parked / ignore for now — not in this batch.',
+    risks: 'Not specified: duration choices, what happens if the pinned playlist is empty or deleted, whether a scene switch always ends it, and how it interacts with a paused playlist and crossfades. Needs a mini-spec before building.',
+    source: 'docs/BACKLOG.md §1 (F-04), §2.2; docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'f05', code: 'F-05', title: 'Playlist import / export (M3U/M3U8 + JSON)',
+    status: 'parked', suggestedTier: 't3',
+    kind: 'Backlog · parked / optional',
+    effort: 'S — up to a day',
+    value: 'Bring in or share M3U/M3U8/JSON playlists between players or PCs.',
+    what: 'Import playlists from standard M3U/M3U8 files (and JSON) into the app, and export playlists back out. Helps move setups between PCs or bring in existing music collections. Imported file paths and URLs are matched to library tracks; entries that cannot be resolved are reported.',
+    why: 'Moving from another player or another PC with an existing .m3u playlist, or sharing a playlist setup with a friend, without rebuilding it by hand.',
+    ui: 'Proposed: Import playlist… / Export playlist… actions (likely in a playlist or File menu, or the Scene Playlist footer) with a native file picker. An import summary reports how many entries matched and counts/lists unresolved ones.',
+    involved: 'S (~a day). Parse and write M3U/M3U8 (paths/URLs) and a JSON form; map imported paths to library tracks using normalized paths and YouTube URLs; report unresolved entries. Needs design decisions on what import creates, since the app now has exactly one auto-created playlist per scene and no “unbound playlist” state. Paths from another PC often differ (drive letters/folders). Tests for parsing/writing and mapping.',
+    decisions: 'Parked / ignore for now — not in this batch.',
+    risks: 'One playlist per scene makes “import a new playlist” ambiguous: it would need to replace/merge into a scene’s playlist or only import into the library. Cross-PC absolute paths often do not match; streaming URLs or unsupported formats in an M3U need clear handling. No spec beyond the backlog row.',
+    source: 'docs/BACKLOG.md §1 (F-05); docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'f12', code: 'F-12', title: 'Streamer.bot integration',
+    status: 'parked', suggestedTier: 't3',
+    kind: 'Backlog + detailed spec in BACKLOG §2 · parked',
+    effort: 'M — a few days',
+    value: 'Two-way hooks with Streamer.bot so stream events and music playback can trigger each other.',
+    what: 'Connects the app to Streamer.bot, a separate stream-automation tool that reacts to Twitch/YouTube events (subs, follows, channel-point redemptions and so on) and runs actions. Two-way idea: the app tells Streamer.bot when playback events happen (track started/ended, paused/resumed, stopped, OBS scene switched, track failed) so its actions can fire; Streamer.bot can drive music (next, pause, play playlist/track, set mode, set volume) through event → command rules or the local control API. The two apps exchange small JSON messages only — audio stays inside this app.',
+    why: 'Automates stream interactions: for example a channel-point redemption or follow triggers Next or a specific playlist, or an alert fires when a new track starts. Streamer.bot can become a remote control for your music.',
+    ui: 'Proposed: Settings → Integrations → Streamer.bot: enable toggle, host (127.0.0.1), port (8080), password, connected/disconnected status dot, an action picker filled from Streamer.bot’s GetActions, and rows mapping app event → Streamer.bot action. Inbound rules: a list of {event, optional filter, command, args} edited in Settings. Everything is off by default and saved in settings.json (password stored in plain text like the OBS password; local config folder).',
+    involved: 'M (a few days). Outbound WebSocket client to Streamer.bot (its challenge/auth flow), GetActions/DoAction messages, event subscription for only the event categories referenced by rules, rule matching, and translation to/from existing core Commands. Lives in the existing integration worker alongside obs-websocket (no new process, no polling loops); reconnect with backoff; idle cost is one open loopback socket. Streamer.bot’s documented local WebSocket server defaults to ws://127.0.0.1:8080. Tests: unit tests against a mock WebSocket server (auth handshake, DoAction payloads, rule matching) plus a manual live check.',
+    decisions: 'Parked / ignore for now — not in this batch. Detailed spec is in docs/BACKLOG.md §2; both it and the local control API (F-13) are off by default. F-20 (event-driven playlist switching) is a follow-on on top of F-12’s rules.',
+    risks: 'Depends on Streamer.bot’s local WebSocket API details/versions; password is stored plain text in local settings; a lot of UI (action picker, mappings, rules) for an integration not every streamer uses; testing needs Streamer.bot running; idle socket cost must fit the memory budget. Not wanted yet per your answers.',
+    source: 'docs/BACKLOG.md §1 (F-12) and §2; docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'f13', code: 'F-13', title: 'Local control API (loopback HTTP)',
+    status: 'parked', suggestedTier: 't3',
+    kind: 'Backlog + detailed spec in BACKLOG §2 · parked',
+    effort: 'S — up to a day',
+    value: 'A local-only HTTP API with a token so scripts, Stream Deck, Streamer.bot or widgets can read state and send playback commands.',
+    what: 'A tiny web server inside the app that is reachable only from your own PC (loopback 127.0.0.1). Other local tools (scripts, Stream Deck, Streamer.bot, widgets) can read the current music state and send commands such as next, pause, play a playlist or track, change mode or volume. It is off by default and uses a generated access token.',
+    why: 'Lets you build custom buttons, Stream Deck actions, scripts or widgets, or connect automation tools without adding each integration to the app itself. It is also the base F-12 uses for inbound control.',
+    ui: 'Proposed: Settings → Integrations → Local control API: enable toggle, port (default 47800), a copyable token (copy/regenerate) and a copyable curl example. Off by default; persisted in settings.json.',
+    involved: 'S (a day or so). Loopback-only HTTP listener; GET /api/v1/state returns {scene, playlist, track, state, position_ms, mode}; POST /api/v1/command with Authorization: Bearer token and a JSON body supports next, prev, pause, resume, toggle_pause, stop, play_playlist {name|id}, play_track {id|title}, set_mode {shuffle|ordered}, set_volume {0..1}, override_scene {scene}, clear_override. Commands go through the same core Command channel as the UI so player rules are not bypassed. Bad token returns 401. Runs in the existing core worker; tests with a mock HTTP client per command and a manual check.',
+    decisions: 'Parked / ignore for now — not in this batch (paired with F-12).',
+    risks: 'Security surface: any local program or script with the token can control playback; the token lives in local settings; must bind loopback only and never accidentally expose to the LAN. Some commands depend on unbuilt features or undecided semantics (override_scene relates to F-04; set_volume needs to say whether it means master volume, F-24 gains or both). No spec yet for rate limiting/invalid input beyond the bad-token case.',
+    source: 'docs/BACKLOG.md §1 (F-13) and §2.2; docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'f20', code: 'F-20', title: 'Streamer.bot / OBS event-driven playlist switching',
+    status: 'parked', suggestedTier: 't3',
+    kind: 'Backlog · parked / optional',
+    effort: 'M — a few days',
+    value: 'Trigger playlist switches from stream events such as subs or redemptions (for example “sub → hype playlist”).',
+    what: 'Automatically switches to a different playlist based on stream or OBS events — for example, when a channel-point redemption or sub happens, play the hype playlist — using the event → command rules introduced with F-12 Streamer.bot integration.',
+    why: 'Hands-off themed moments (hype trains, raids, awards, BRB) triggered by real stream activity without leaving the game or OBS to click around.',
+    ui: 'Proposed: built on F-12’s Settings → Integrations event → command rule rows (event + optional filter → command like play_playlist). Possibly example presets; not separately designed beyond the backlog row and F-12’s rule format.',
+    involved: 'M (a few days). On top of F-12 rules (inbound Streamer.bot events mapped to commands); would likely also use OBS scene-switch events as triggers. Needs priority rules against normal scene-following and F-04 overrides, and a reliable way to return to normal behavior. Depends on F-12 (and likely benefits from F-04’s override semantics).',
+    decisions: 'Parked / ignore for now — not in this batch.',
+    risks: 'Depends entirely on F-12. Ambiguous priority between OBS scene changes and event-triggered playlist switches; needs safety (do not hijack music at the wrong moment) and a visible active state. No separate spec beyond the “sub → hype playlist” example.',
+    source: 'docs/BACKLOG.md §1 (F-20); docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'f18', code: 'F-18', title: 'Usage log / diagnostics export',
+    status: 'parked', suggestedTier: 't3',
+    kind: 'Backlog · parked (not wanted yet)',
+    effort: 'S — up to a day',
+    value: 'Export a privacy-safe debug log to attach to bug reports; no telemetry.',
+    what: 'A support/debug tool: keeps a bounded in-memory log of recent app activity (a ring log) and lets you export it to a file on demand so you can attach it to a bug report. No telemetry is sent anywhere.',
+    why: 'When something goes wrong (no audio, OBS disconnect, failed YouTube track), you can hand over a useful log instead of trying to describe it — easier support and bug reports.',
+    ui: 'Proposed: an Export diagnostics / Save log file action, likely in Settings → About or next to the existing Log view. The backlog says in-memory ring log → file on demand; the app already has an in-app Log for the current session.',
+    involved: 'S (~a day). Bounded in-memory ring buffer of log entries, a command and UI button to save to a file via a native dialog (the UI never touches files directly), sanitization so secrets (OBS password etc.) are not written or leaked, and tests for ring cap/export. No schema change expected.',
+    decisions: 'Not wanted yet — park. Not in this batch.',
+    risks: 'Must not include credentials, passwords, tokens or sensitive file paths without thought; the ring buffer must stay tiny for the hidden-idle memory budget. Overlaps somewhat with the existing in-app Log and status ticker; scope needs clarifying if picked up.',
+    source: 'docs/BACKLOG.md §1 (F-18); docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  },
+  {
+    slug: 'f10', code: 'F-10', title: 'Now-playing text file for OBS Text Source — scrapped',
+    status: 'scrapped', suggestedTier: 't3',
+    kind: 'Backlog · scrapped and replaced by future OBS widget',
+    effort: 'S (original estimate; no longer planned)',
+    value: 'Scrapped: plain text file for an OBS Text Source; replaced by the future OBS now-playing widget idea.',
+    what: 'Original idea: write the current track’s title into config/now_playing.txt whenever it changes, with a Settings toggle, so an OBS Text Source could display it. You scrapped this in favour of the future OBS now-playing widget (Browser Source overlay) idea.',
+    why: 'The goal (show now-playing on stream) is still wanted, but the chosen direction is the richer future widget instead of a plain text file — so this is not something to build.',
+    ui: 'None — scrapped. Do not add the toggle or the text file.',
+    involved: 'Originally S (~a day): write a text file on change plus a Settings toggle. No longer planned; the replacement future widget has no estimate yet.',
+    decisions: 'Scrapped per your decision. Replaced by the “OBS now-playing widget (Browser Source overlay)” future idea in Tier 2.',
+    risks: 'Kept on this page only so it is not proposed again. Building it would duplicate the future widget’s purpose; only revisit if you explicitly ask.',
+    source: 'docs/BACKLOG.md §1 (F-10); docs/PLANNED_FEATURES_SPEC.md §1, §10'
+  }
+];
+
+/* ============================================================
+   Implemented / settled context (not in the priority board)
+   ============================================================ */
+
+const IMPLEMENTED = [
+  {
+    code: 'F-01', title: 'Native OBS audio source plugin — direct route (landed)', status: 'implemented',
+    effort: 'Done', featured: true,
+    value: 'Direct plugin route drops the virtual cable; VB-Cable stays default. Landed — not on your priority list.',
+    summary: 'Landed 2026-12-23 (Phases 1–4 code, tests, Settings → OBS UI/Help and release packaging; currently in the uncommitted working tree per docs/BACKLOG.md, SPEC.md and plugin/README.md). A separate GPL-2.0-or-later C++17 OBS 33+ source plugin in plugin/ (obs-music-manager.dll, source kind obs_music_manager_source, display “Obs Music Manager (Direct)”, version 0.1.0, protocol 1) receives 48 kHz stereo PCM over the local named pipe obs-music-manager-audio-v1, so audio never touches a WASAPI device or the cable. The app adds an explicit Settings → OBS route “OBS plugin (direct)” alongside the default VB-Cable route, with no silent fallback between routes. Plugin install/upgrade/uninstall is manual only from Settings → OBS (Install / Upgrade plugin for OBS, Choose OBS folder…, confirmed Uninstall plugin, Restart OBS now) — no auto-install/auto-upgrade and no plugin_auto_install setting; an already-staged pending action can apply at startup or after OBS exits only when no elevation is needed. Schema v7 adds audio_route and obs_install_path. Set up OBS source creates or reuses “Scene Music (Direct)”, enabled in every scene with monitoring NONE, never touching the cable input. The release workflow packages the app zip with the plugin/ payload folder beside the exe plus a standalone plugin zip.',
+    note: 'Verification is partial: local gates, UI smoke, plugin CTest 2/2 and portable OBS 33.0.3 tone/helper/reconnect checks passed, but docs/BACKLOG.md §5.12 Phase 4 lists manual items still open: ~1 hour soak, release-build memory/CPU budget measurements, full E2E matrix + latency p95, a real UAC prompt test, and a real-UI SetupSource click.',
+    source: 'docs/BACKLOG.md §1, §5 (esp. §5.12); docs/AUDIO_ROUTING.md; plugin/README.md; SPEC.md §10; F01_WORK.md'
+  },
+  {
+    code: 'F-02', title: 'Crossfades: scene switch, pause and track changes (delivered part of F-02)', status: 'implemented',
+    effort: 'Done',
+    value: 'Scene, pause and track crossfades already in the app; gapless part still planned.',
+    summary: 'Delivered in MVP review rounds 2–3: scene-switch transition Cut or Crossfade (0–2000 ms, default 500 ms) plus pause/resume fade and track-change crossfade switches (both default on, sharing that duration). A natural track end only fades the next track in; seek, device changes and failed-track skips stay instant; fades are sequential (old fades out, then new starts and fades in). Only gapless/pre-open chaining remains pending and appears in Tier 2.',
+    note: '',
+    source: 'SPEC.md §9–10; docs/BACKLOG.md §1 (F-02)'
+  },
+  {
+    code: 'F-03', title: 'Global hotkeys + media keys', status: 'implemented',
+    effort: 'Done',
+    value: 'Configurable shortcuts including a global Play/Pause hotkey; fixed hardware media keys.',
+    summary: 'Delivered in review round 3: every non-media app shortcut is configurable in File → Keyboard shortcuts (Play/Pause, global Play/Pause with enable switch, default Ctrl+Alt+P, previous, next, stop, fullscreen ~, Settings, Help, open Keyboard shortcuts screen F2, quit), with recording (Esc cancels), invalid/conflict validation, Reset to defaults and runtime global registration. Hardware media Play/Pause/Next/Previous keys work and remain fixed.',
+    note: '',
+    source: 'SPEC.md §2, §3, §8, §10; docs/BACKLOG.md §1 (F-03)'
+  },
+  {
+    code: 'F-09', title: 'Per-playlist volume + replay-gain style trim — superseded', status: 'superseded',
+    effort: 'Not built',
+    value: 'Superseded by F-24; no separate per-playlist trim was built.',
+    summary: 'This row was originally one per-playlist volume trim; it was expanded into F-24 (per-track + per-scene volume layered on master volume) and is marked superseded. Nothing separate was built under F-09. Replay-gain analysis/auto-normalization remains a future idea in Tier 2.',
+    note: '',
+    source: 'docs/BACKLOG.md §1 (F-09), §4'
+  },
+  {
+    code: 'F-11', title: 'Library groups / collections', status: 'implemented',
+    effort: 'Done',
+    value: 'Multi-select and library groups are in the app.',
+    summary: 'Promoted into the MVP (settled 2026-12-21): multi-select and Discord-style library groups for organising tracks in the Library.',
+    note: '',
+    source: 'SPEC.md §9–10; docs/BACKLOG.md §1 (F-11)'
+  },
+  {
+    code: 'F-14', title: 'Themes: built-in palettes + custom JSON themes', status: 'implemented',
+    effort: 'Done',
+    value: 'Five built-in palettes plus importable custom themes.',
+    summary: 'Delivered in review round 3: five built-in palettes plus custom themes in config/themes/{id}.json using the same token template (optional name, light flag, 16 hex colours; SoundDeck-compatible). Import, template creation, reload and confirmed delete live in Settings → Appearance; invalid files are skipped and a missing selected theme falls back to Graphite.',
+    note: '',
+    source: 'SPEC.md §9–10; docs/BACKLOG.md §1 (F-14)'
+  },
+  {
+    code: 'F-16', title: 'YouTube playlist URLs expand on add', status: 'implemented',
+    effort: 'Done',
+    value: 'Paste a YouTube playlist URL and its tracks are added.',
+    summary: 'Promoted into the MVP (settled 2026-12-21): YouTube playlist URLs expand at add time into tracks, with duplicate / already-resolving / zero-new notices and AAC/MP4-only streaming via yt-dlp.',
+    note: '',
+    source: 'SPEC.md §6, §9–10; docs/BACKLOG.md §1 (F-16)'
+  },
+  {
+    code: 'F-23', title: 'Licenses and open-source notices', status: 'implemented',
+    effort: 'Done',
+    value: 'Transparent credits for every third-party component.',
+    summary: 'In the MVP: THIRD_PARTY_NOTICES.md is generated from Cargo.lock (222 third-party packages as of review round 5: 161 crates.io + 61 Rune git packages) and the About tab shows a grouped credits card with license pills (User interface, Audio, Networking and data, External tools not bundled). The plugin/ OBS plugin is called out separately as GPL-2.0-or-later. Kept current each release.',
+    note: '',
+    source: 'SPEC.md §9–10; docs/BACKLOG.md §1 (F-23); THIRD_PARTY_NOTICES.md'
+  },
+  {
+    code: 'F-25', title: 'Item scaling (Small / Mid / Large)', status: 'implemented',
+    effort: 'Done',
+    value: 'One universal item-size preset shared by both panels.',
+    summary: 'Delivered in review round 4: one universal settings.item_scale preset Small / Mid / Large (default Mid; factors 0.85 / 1.0 / 1.25) shared by Library and Scene Playlist, edited with one “Item scale” segmented control in Settings → Appearance and applied immediately via theme::ItemMetrics to rows, cards, covers, titles, tags, metadata and padding in List and Box views.',
+    note: '',
+    source: 'SPEC.md §9–10; docs/BACKLOG.md §1 (F-25)'
+  }
+];
+
+const FEATURE_BY_SLUG = {};
+FEATURES.forEach(function (f) { FEATURE_BY_SLUG[f.slug] = f; });
+
+let state = { t1: [], t2: [], t3: [] };
+let storageAvailable = false;
+let hasSavedState = false;
+let draggedSlug = null;
+let dragBlocked = false;
+let currentDrop = null;
+let toastTimer = null;
+
+/* ============================================================
+   Pure-ish helpers (also exercised by the offline Node check)
+   ============================================================ */
+
+function esc(value) {
+  return String(value).replace(/[&<>"']/g, function (ch) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+  });
+}
+
+function buildSuggestedState() {
+  const s = { t1: [], t2: [], t3: [] };
+  FEATURES.forEach(function (f) {
+    if (s[f.suggestedTier]) s[f.suggestedTier].push(f.slug);
+  });
+  return s;
+}
+
+function normalizeState(raw) {
+  const suggested = buildSuggestedState();
+  if (!raw || typeof raw !== 'object' || !raw.tiers || typeof raw.tiers !== 'object') return suggested;
+  const seen = {};
+  const out = { t1: [], t2: [], t3: [] };
+  TIERS.forEach(function (t) {
+    const arr = Array.isArray(raw.tiers[t.id]) ? raw.tiers[t.id] : [];
+    arr.forEach(function (slug) {
+      if (FEATURE_BY_SLUG[slug] && !seen[slug]) {
+        out[t.id].push(slug);
+        seen[slug] = true;
+      }
+    });
+  });
+  FEATURES.forEach(function (f) {
+    if (!seen[f.slug]) {
+      out[f.suggestedTier].push(f.slug);
+      seen[f.slug] = true;
+    }
+  });
+  return out;
+}
+
+function findTierOf(slug) {
+  for (let i = 0; i < TIERS.length; i++) {
+    const id = TIERS[i].id;
+    if (state[id].indexOf(slug) !== -1) return id;
+  }
+  return null;
+}
+
+function orderedSlugs() {
+  const list = [];
+  TIERS.forEach(function (t) {
+    state[t.id].forEach(function (slug) { list.push({ slug: slug, tier: t.id }); });
+  });
+  return list;
+}
+
+function labelOf(f) {
+  const hasCode = f.code && f.code !== 'Future idea';
+  return (hasCode ? f.code + ' — ' : '') + f.title;
+}
+
+function buildPlanText() {
+  const lines = [];
+  lines.push('Obs Music Manager — feature priority plan');
+  lines.push('Exported: ' + new Date().toLocaleString());
+  lines.push('Starting hierarchy suggestion from docs/BACKLOG.md and docs/PLANNED_FEATURES_SPEC.md, edited by the user.');
+  lines.push('');
+  let rank = 0;
+  TIERS.forEach(function (t) {
+    const ids = state[t.id];
+    lines.push(t.title + ' (' + ids.length + ')');
+    if (!ids.length) lines.push('  (empty)');
+    ids.forEach(function (slug) {
+      rank++;
+      const f = FEATURE_BY_SLUG[slug];
+      if (!f) return;
+      lines.push('  ' + rank + '. ' + labelOf(f) + ' [' + STATUS_META[f.status].label + '; effort: ' + f.effort + ']');
+    });
+    lines.push('');
+  });
+  lines.push('Already implemented / settled (not in the priority list):');
+  IMPLEMENTED.forEach(function (item) {
+    lines.push('  - ' + item.code + ' — ' + item.title + ' (' + STATUS_META[item.status].label + ')');
+  });
+  return lines.join('\n');
+}
+
+function buildExportPayload() {
+  let rank = 0;
+  return {
+    app: 'Obs Music Manager',
+    kind: 'feature-priority-plan',
+    exportedAt: new Date().toISOString(),
+    sourceDocs: ['docs/BACKLOG.md', 'docs/PLANNED_FEATURES_SPEC.md'],
+    note: 'Suggested starting hierarchy from the docs, edited by the user. Nothing is approved for implementation by this export.',
+    tiers: TIERS.map(function (t) {
+      return {
+        id: t.id,
+        title: t.title,
+        items: state[t.id].map(function (slug) {
+          rank++;
+          const f = FEATURE_BY_SLUG[slug];
+          return { rank: rank, tierPosition: state[t.id].indexOf(slug) + 1, slug: slug, code: f.code, title: f.title, status: f.status, effort: f.effort };
+        })
+      };
+    }),
+    implementedOrSettled: IMPLEMENTED.map(function (item) {
+      return { code: item.code, title: item.title, status: item.status };
+    })
+  };
+}
+
+/* ============================================================
+   Storage
+   ============================================================ */
+
+function loadState() {
+  let available = false;
+  try {
+    localStorage.setItem('__omm_priority_probe__', '1');
+    localStorage.removeItem('__omm_priority_probe__');
+    available = true;
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { state: buildSuggestedState(), saved: false, available: true };
+    const parsed = JSON.parse(raw);
+    return { state: normalizeState(parsed), saved: true, available: true };
+  } catch (err) {
+    if (available) {
+      try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
+      return { state: buildSuggestedState(), saved: false, available: true };
+    }
+    return { state: buildSuggestedState(), saved: false, available: false };
+  }
+}
+
+function saveState() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      tiers: state
+    }));
+    storageAvailable = true;
+    hasSavedState = true;
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+/* ============================================================
+   Rendering
+   ============================================================ */
+
+function renderSummary() {
+  const wrap = document.getElementById('summary-cards');
+  if (!wrap) return;
+  const counts = { t1: state.t1.length, t2: state.t2.length, t3: state.t3.length };
+  const doneCount = IMPLEMENTED.filter(function (i) { return i.status === 'implemented'; }).length;
+  const supersededCount = IMPLEMENTED.filter(function (i) { return i.status === 'superseded'; }).length;
+  wrap.innerHTML =
+    '<div class="stat-card tier-t1"><span class="stat-label">Tier 1 — Next up</span><span class="stat-number">' + counts.t1 + '</span><span class="stat-hint">Selected next batch; awaiting your priority order</span></div>' +
+    '<div class="stat-card tier-t2"><span class="stat-label">Tier 2 — Later / planned</span><span class="stat-number">' + counts.t2 + '</span><span class="stat-hint">Deferred or future items; not in the next batch</span></div>' +
+    '<div class="stat-card tier-t3"><span class="stat-label">Tier 3 — Parked / optional</span><span class="stat-number">' + counts.t3 + '</span><span class="stat-hint">Parked extras + the scrapped F-10 kept for reference</span></div>' +
+    '<div class="stat-card tier-done"><span class="stat-label">Already done / settled</span><span class="stat-number">' + (doneCount + supersededCount) + '</span><span class="stat-hint">' + doneCount + ' implemented + ' + supersededCount + ' superseded (F-09); all 25 backlog IDs F-01–F-25 are accounted for</span></div>';
+
+  const statusCounts = {};
+  FEATURES.forEach(function (f) { statusCounts[f.status] = (statusCounts[f.status] || 0) + 1; });
+  statusCounts.implemented = doneCount;
+  statusCounts.superseded = supersededCount;
+  const chips = document.getElementById('status-chips');
+  if (chips) {
+    const order = ['next', 'deferred', 'parked', 'scrapped', 'implemented', 'superseded'];
+    chips.innerHTML = order.filter(function (k) { return statusCounts[k]; }).map(function (k) {
+      return '<span class="status-chip"><span class="badge ' + STATUS_META[k].cls + '">' + esc(STATUS_META[k].short) + '</span><strong>' + statusCounts[k] + '</strong></span>';
+    }).join('');
+  }
+}
+
+function buildTableRows() {
+  const rows = [];
+  let rank = 0;
+  TIERS.forEach(function (t) {
+    state[t.id].forEach(function (slug) {
+      const f = FEATURE_BY_SLUG[slug];
+      if (!f) return;
+      rank++;
+      rows.push({
+        status: f.status,
+        priority: '#' + rank,
+        code: f.code,
+        title: f.title,
+        tier: t.title,
+        effort: f.effort,
+        value: f.value,
+        search: [f.code, f.title, f.status, STATUS_META[f.status].label, t.title, f.effort, f.value, f.kind].join(' ').toLowerCase()
+      });
+    });
+  });
+  IMPLEMENTED.forEach(function (item) {
+    rows.push({
+      status: item.status,
+      priority: '—',
+      code: item.code,
+      title: item.title,
+      tier: 'Already implemented',
+      effort: item.effort || 'Done',
+      value: item.value || item.summary,
+      search: [item.code, item.title, item.status, STATUS_META[item.status].label, 'already implemented', item.effort || 'Done', item.value || '', item.summary || ''].join(' ').toLowerCase()
+    });
+  });
+  return rows;
+}
+
+function renderTable() {
+  const body = document.getElementById('comparison-body');
+  if (!body) return;
+  const searchEl = document.getElementById('filter-search');
+  const statusEl = document.getElementById('filter-status');
+  const query = (searchEl && searchEl.value ? searchEl.value : '').trim().toLowerCase();
+  const statusFilter = statusEl && statusEl.value ? statusEl.value : 'all';
+  const rows = buildTableRows();
+  const visible = rows.filter(function (r) {
+    if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+    if (query && r.search.indexOf(query) === -1) return false;
+    return true;
+  });
+  if (!visible.length) {
+    body.innerHTML = '<tr><td colspan="6" class="table-empty">No features match these filters. Try a different search or clear the filters.</td></tr>';
+  } else {
+    body.innerHTML = visible.map(function (r) {
+      const meta = STATUS_META[r.status] || { short: r.status, cls: '' };
+      return '<tr>' +
+        '<td class="priority-cell">' + esc(r.priority) + '</td>' +
+        '<td><div class="table-feature"><span class="id-chip">' + esc(r.code) + '</span><strong>' + esc(r.title) + '</strong></div></td>' +
+        '<td>' + esc(r.tier) + '</td>' +
+        '<td><span class="badge ' + meta.cls + '">' + esc(meta.short) + '</span></td>' +
+        '<td>' + esc(r.effort) + '</td>' +
+        '<td>' + esc(r.value) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+  const countEl = document.getElementById('filter-count');
+  if (countEl) countEl.textContent = 'Showing ' + visible.length + ' of ' + rows.length + ' rows';
+}
+
+function renderCard(f, rank, idx, total, tierId) {
+  const st = STATUS_META[f.status];
+  const titleId = 'feat-title-' + f.slug;
+  const options = TIERS.map(function (t) {
+    return '<option value="' + t.id + '"' + (t.id === tierId ? ' selected' : '') + '>' + esc(t.title) + '</option>';
+  }).join('');
+  const facts = [
+    ['What it is', f.what],
+    ['Why you’d want it', f.why],
+    ['How it appears in the app (proposed)', f.ui],
+    ['What’s involved / rough size', f.involved],
+    ['Current status and decisions so far', f.decisions],
+    ['Risks / open questions', f.risks]
+  ].map(function (pair) {
+    return '<div class="fact"><dt>' + esc(pair[0]) + '</dt><dd>' + esc(pair[1]) + '</dd></div>';
+  }).join('');
+  return '<article class="feature-card" draggable="true" tabindex="-1" data-slug="' + esc(f.slug) + '" data-status="' + esc(f.status) + '" aria-labelledby="' + esc(titleId) + '">' +
+    '<header class="card-head">' +
+      '<div class="card-topline">' +
+        '<span class="rank" title="Priority position in your plan">#' + rank + '</span>' +
+        '<span class="drag-handle" title="Drag the card to reorder or move it to another tier" aria-hidden="true">⠿</span>' +
+        '<span class="id-chip">' + esc(f.code) + '</span>' +
+        '<span class="badge ' + st.cls + '">' + esc(st.short) + '</span>' +
+        '<span class="effort-chip">' + esc(f.effort) + '</span>' +
+      '</div>' +
+      '<h4 id="' + esc(titleId) + '">' + esc(f.title) + '</h4>' +
+      '<p class="kind-line">' + esc(f.kind) + '</p>' +
+      '<div class="card-controls" role="group" aria-label="Priority controls for ' + esc(f.title) + '">' +
+        '<label class="control-label" for="tier-' + esc(f.slug) + '">Tier</label>' +
+        '<select id="tier-' + esc(f.slug) + '" data-action="tier" aria-label="Move ' + esc(f.title) + ' to tier">' + options + '</select>' +
+        '<button type="button" data-action="up" aria-label="Move ' + esc(f.title) + ' up"' + (idx === 0 ? ' disabled' : '') + '>↑ Up</button>' +
+        '<button type="button" data-action="down" aria-label="Move ' + esc(f.title) + ' down"' + (idx === total - 1 ? ' disabled' : '') + '>↓ Down</button>' +
+        '<button type="button" data-action="top" aria-label="Move ' + esc(f.title) + ' to the top of this tier"' + (idx === 0 ? ' disabled' : '') + '>⤒ Top</button>' +
+      '</div>' +
+    '</header>' +
+    '<dl class="facts">' + facts + '</dl>' +
+    '<p class="source-line"><strong>Source:</strong> ' + esc(f.source) + '</p>' +
+    '</article>';
+}
+
+function captureFocus() {
+  if (typeof document === 'undefined' || !document.activeElement || !document.activeElement.closest) return null;
+  const el = document.activeElement;
+  const card = el.closest('.feature-card');
+  if (!card) return null;
+  return { slug: card.dataset.slug, action: el.dataset && el.dataset.action ? el.dataset.action : null };
+}
+
+function restoreFocus(snap) {
+  if (!snap) return;
+  const card = document.querySelector('.feature-card[data-slug="' + snap.slug + '"]');
+  if (!card) return;
+  let target = null;
+  if (snap.action) {
+    const el = card.querySelector('[data-action="' + snap.action + '"]');
+    if (el && !el.disabled) target = el;
+  }
+  if (!target) target = card.querySelector('select[data-action="tier"]:not(:disabled)') || card;
+  if (target && target.focus) target.focus();
+}
+
+function renderBoard() {
+  const board = document.getElementById('board');
+  if (!board) return;
+  const snap = captureFocus();
+  let rank = 0;
+  let html = '';
+  TIERS.forEach(function (tier) {
+    const ids = state[tier.id];
+    html += '<section class="tier-section" data-tier="' + tier.id + '" aria-labelledby="tier-title-' + tier.id + '">' +
+      '<div class="tier-head">' +
+        '<h3 id="tier-title-' + tier.id + '">' + esc(tier.title) + '</h3>' +
+        '<span class="tier-count">' + ids.length + (ids.length === 1 ? ' item' : ' items') + '</span>' +
+        '<p class="tier-sub">' + esc(tier.subtitle) + '</p>' +
+      '</div>' +
+      '<div class="tier-list" data-tier="' + tier.id + '">';
+    ids.forEach(function (slug, idx) {
+      const f = FEATURE_BY_SLUG[slug];
+      if (!f) return;
+      rank++;
+      html += renderCard(f, rank, idx, ids.length, tier.id);
+    });
+    html += '</div></section>';
+  });
+  board.innerHTML = html;
+  restoreFocus(snap);
+}
+
+function renderImplemented() {
+  const wrap = document.getElementById('implemented-list');
+  if (!wrap) return;
+  wrap.innerHTML = IMPLEMENTED.map(function (item) {
+    const meta = STATUS_META[item.status] || { short: item.status, cls: '' };
+    return '<article class="impl-card' + (item.featured ? ' featured' : '') + (item.status === 'superseded' ? ' is-superseded' : '') + '">' +
+      '<div class="impl-head">' +
+        '<span class="id-chip">' + esc(item.code) + '</span>' +
+        '<h3>' + esc(item.title) + '</h3>' +
+        '<span class="badge ' + meta.cls + '">' + esc(meta.short) + '</span>' +
+      '</div>' +
+      '<p>' + esc(item.summary) + '</p>' +
+      (item.note ? '<p class="impl-note"><strong>Verification note:</strong> ' + esc(item.note) + '</p>' : '') +
+      '<p class="source-line"><strong>Source:</strong> ' + esc(item.source) + '</p>' +
+      '</article>';
+  }).join('');
+}
+
+function renderAll() {
+  renderSummary();
+  renderTable();
+  renderBoard();
+}
+
+function updateSaveStatus(lastOk) {
+  const el = document.getElementById('save-status');
+  if (!el) return;
+  if (lastOk === false || !storageAvailable) {
+    el.textContent = 'This browser blocked local saving (localStorage), so changes last only until you close this tab.';
+    el.classList.add('warn');
+    return;
+  }
+  el.classList.remove('warn');
+  if (hasSavedState) {
+    el.textContent = 'Saved in this browser (localStorage).';
+  } else {
+    el.textContent = 'Showing the suggested starting order; nothing saved yet.';
+  }
+}
+
+/* ============================================================
+   Actions
+   ============================================================ */
+
+function toast(message) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(function () { el.hidden = true; }, 3400);
+}
+
+function announce(message) {
+  const lr = document.getElementById('live-region');
+  if (lr) lr.textContent = message;
+}
+
+function moveToIndex(slug, targetTier, targetIndex, direction) {
+  const fromTier = findTierOf(slug);
+  const f = FEATURE_BY_SLUG[slug];
+  if (!fromTier || !f || !state[targetTier]) return;
+  state[fromTier] = state[fromTier].filter(function (s) { return s !== slug; });
+  const arr = state[targetTier];
+  let idx = targetIndex;
+  if (typeof idx !== 'number' || isNaN(idx)) idx = arr.length;
+  idx = Math.max(0, Math.min(idx, arr.length));
+  arr.splice(idx, 0, slug);
+  const ok = saveState();
+  updateSaveStatus(ok);
+  renderAll();
+  const tierTitle = TIER_LABEL[targetTier];
+  let msg = '';
+  if (direction === 'tier' || direction === 'drag') msg = labelOf(f) + ' moved to ' + tierTitle + ' at position ' + (idx + 1) + '.';
+  else if (direction === 'up') msg = labelOf(f) + ' moved up to position ' + (idx + 1) + ' in ' + tierTitle + '.';
+  else if (direction === 'down') msg = labelOf(f) + ' moved down to position ' + (idx + 1) + ' in ' + tierTitle + '.';
+  else if (direction === 'top') msg = labelOf(f) + ' moved to the top of ' + tierTitle + '.';
+  if (msg) announce(msg);
+}
+
+function resetPlan() {
+  if (typeof window !== 'undefined' && window.confirm && !window.confirm('Reset your priority order to the suggested starting hierarchy?')) return;
+  state = buildSuggestedState();
+  const ok = saveState();
+  updateSaveStatus(ok);
+  renderAll();
+  announce('Priority order reset to the suggested starting hierarchy.');
+  toast('Priority order reset to the suggested starting hierarchy.');
+}
+
+function copyPlan() {
+  const text = buildPlanText();
+  function fallbackCopy() {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch (err) {
+      return false;
+    }
+  }
+  function finish(ok) {
+    if (ok) {
+      toast('Priority plan copied to clipboard.');
+      announce('Priority plan copied to clipboard.');
+    } else {
+      toast('Could not copy automatically — use Export JSON instead.');
+    }
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { finish(true); }, function () { finish(fallbackCopy()); });
+    } else {
+      finish(fallbackCopy());
+    }
+  } catch (err) {
+    finish(fallbackCopy());
+  }
+}
+
+function exportJson() {
+  try {
+    const payload = buildExportPayload();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const stamp = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    a.href = url;
+    a.download = 'obs-music-manager-priority-plan-' + stamp + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    toast('Exported priority plan as JSON.');
+    announce('Exported priority plan as JSON.');
+  } catch (err) {
+    toast('Export failed in this browser.');
+  }
+}
+
+/* ============================================================
+   Drag and drop
+   ============================================================ */
+
+function clearDropPlaceholder() {
+  document.querySelectorAll('.drop-placeholder').forEach(function (el) { el.remove(); });
+  document.querySelectorAll('.tier-list.drag-over').forEach(function (el) { el.classList.remove('drag-over'); });
+  currentDrop = null;
+}
+
+function finishDrag() {
+  document.querySelectorAll('.feature-card.dragging').forEach(function (el) { el.classList.remove('dragging'); });
+  document.querySelectorAll('.drag-handle.dragging').forEach(function (el) { el.classList.remove('dragging'); });
+  if (document.body) document.body.classList.remove('is-dragging');
+  clearDropPlaceholder();
+  draggedSlug = null;
+}
+
+function dropIndexAt(list, clientY, dragged) {
+  const cards = Array.prototype.slice.call(list.querySelectorAll('.feature-card')).filter(function (c) {
+    return c.dataset.slug !== dragged;
+  });
+  for (let i = 0; i < cards.length; i++) {
+    const rect = cards[i].getBoundingClientRect();
+    if (clientY < rect.top + rect.height / 2) return i;
+  }
+  return cards.length;
+}
+
+function showPlaceholder(list, index, tierId) {
+  if (currentDrop && currentDrop.tierId === tierId && currentDrop.index === index) return;
+  clearDropPlaceholder();
+  const cards = Array.prototype.slice.call(list.querySelectorAll('.feature-card')).filter(function (c) {
+    return c.dataset.slug !== draggedSlug;
+  });
+  const ph = document.createElement('div');
+  ph.className = 'drop-placeholder';
+  ph.setAttribute('aria-hidden', 'true');
+  ph.textContent = 'Drop here';
+  if (index < cards.length) list.insertBefore(ph, cards[index]);
+  else list.appendChild(ph);
+  list.classList.add('drag-over');
+  currentDrop = { tierId: tierId, index: index };
+}
+
+/* ============================================================
+   Wiring
+   ============================================================ */
+
+function init() {
+  const loaded = loadState();
+  state = loaded.state;
+  storageAvailable = loaded.available;
+  hasSavedState = loaded.saved;
+
+  renderSummary();
+  renderTable();
+  renderBoard();
+  renderImplemented();
+  updateSaveStatus();
+
+  const searchEl = document.getElementById('filter-search');
+  const statusEl = document.getElementById('filter-status');
+  const clearBtn = document.getElementById('clear-filters');
+  if (searchEl) searchEl.addEventListener('input', renderTable);
+  if (statusEl) statusEl.addEventListener('change', renderTable);
+  if (clearBtn) {
+    clearBtn.addEventListener('click', function () {
+      if (searchEl) searchEl.value = '';
+      if (statusEl) statusEl.value = 'all';
+      renderTable();
+      if (searchEl) searchEl.focus();
+    });
+  }
+
+  const btnCopy = document.getElementById('btn-copy');
+  const btnExport = document.getElementById('btn-export');
+  const btnPrint = document.getElementById('btn-print');
+  const btnReset = document.getElementById('btn-reset');
+  if (btnCopy) btnCopy.addEventListener('click', copyPlan);
+  if (btnExport) btnExport.addEventListener('click', exportJson);
+  if (btnPrint) btnPrint.addEventListener('click', function () { window.print(); });
+  if (btnReset) btnReset.addEventListener('click', resetPlan);
+
+  const board = document.getElementById('board');
+  if (board) {
+    board.addEventListener('click', function (e) {
+      const btn = e.target.closest ? e.target.closest('button[data-action]') : null;
+      if (!btn) return;
+      const card = btn.closest('.feature-card');
+      if (!card) return;
+      const slug = card.dataset.slug;
+      const tier = findTierOf(slug);
+      if (!tier) return;
+      const arr = state[tier];
+      const idx = arr.indexOf(slug);
+      const action = btn.dataset.action;
+      if (action === 'up' && idx > 0) moveToIndex(slug, tier, idx - 1, 'up');
+      else if (action === 'down' && idx < arr.length - 1) moveToIndex(slug, tier, idx + 1, 'down');
+      else if (action === 'top' && idx > 0) moveToIndex(slug, tier, 0, 'top');
+    });
+
+    board.addEventListener('change', function (e) {
+      const sel = e.target.closest ? e.target.closest('select[data-action="tier"]') : null;
+      if (!sel) return;
+      const card = sel.closest('.feature-card');
+      if (!card) return;
+      const slug = card.dataset.slug;
+      const fromTier = findTierOf(slug);
+      const target = sel.value;
+      if (!fromTier || !state[target] || fromTier === target) return;
+      moveToIndex(slug, target, state[target].length, 'tier');
+    });
+
+    board.addEventListener('mousedown', function (e) {
+      dragBlocked = !!(e.target.closest && e.target.closest('button, select, a, input, textarea, label'));
+    });
+    document.addEventListener('mouseup', function () { dragBlocked = false; });
+
+    board.addEventListener('dragstart', function (e) {
+      const card = e.target.closest ? e.target.closest('.feature-card') : null;
+      if (!card) return;
+      if (dragBlocked) {
+        e.preventDefault();
+        return;
+      }
+      draggedSlug = card.dataset.slug;
+      try {
+        e.dataTransfer.setData('text/plain', draggedSlug);
+        e.dataTransfer.effectAllowed = 'move';
+      } catch (err) { /* ignore */ }
+      const handle = card.querySelector('.drag-handle');
+      if (handle) handle.classList.add('dragging');
+      window.setTimeout(function () {
+        const live = document.querySelector('.feature-card[data-slug="' + draggedSlug + '"]');
+        if (live) live.classList.add('dragging');
+      }, 0);
+    });
+
+    board.addEventListener('dragend', function () {
+      finishDrag();
+    });
+
+    board.addEventListener('dragover', function (e) {
+      if (!draggedSlug) return;
+      const list = e.target.closest ? e.target.closest('.tier-list') : null;
+      if (!list) return;
+      e.preventDefault();
+      try { e.dataTransfer.dropEffect = 'move'; } catch (err) { /* ignore */ }
+      const tierId = list.dataset.tier;
+      const index = dropIndexAt(list, e.clientY, draggedSlug);
+      showPlaceholder(list, index, tierId);
+    });
+
+    board.addEventListener('dragleave', function (e) {
+      if (!draggedSlug) return;
+      const list = e.target.closest ? e.target.closest('.tier-list') : null;
+      if (!list) return;
+      const related = e.relatedTarget;
+      if (!related || !list.contains(related)) {
+        clearDropPlaceholder();
+      }
+    });
+
+    board.addEventListener('drop', function (e) {
+      if (!draggedSlug) return;
+      const list = e.target.closest ? e.target.closest('.tier-list') : null;
+      if (!list) return;
+      e.preventDefault();
+      const tierId = list.dataset.tier;
+      let index = currentDrop && currentDrop.tierId === tierId ? currentDrop.index : null;
+      if (index === null) index = dropIndexAt(list, e.clientY, draggedSlug);
+      const slug = draggedSlug;
+      finishDrag();
+      moveToIndex(slug, tierId, index, 'drag');
+    });
+  }
+
+  const implDetails = document.getElementById('implemented-details');
+  let printWasOpen = false;
+  window.addEventListener('beforeprint', function () {
+    if (implDetails) {
+      printWasOpen = implDetails.open;
+      implDetails.open = true;
+    }
+  });
+  window.addEventListener('afterprint', function () {
+    if (implDetails) implDetails.open = printWasOpen;
+  });
+}
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+}
+</script>
+</body>
+</html>

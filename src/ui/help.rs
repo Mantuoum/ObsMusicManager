@@ -139,7 +139,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         "1",
         "Connect OBS (obs-websocket 5)",
         vec![
-            para(k, pv, "OBS Studio 28 and newer include the WebSocket server the app talks to. It only watches the program scene and never touches your scenes, sources or audio except through the helper below."),
+            para(k, pv, "OBS Studio 28 and newer include the WebSocket server the app talks to. The app only changes OBS when you click Set up OBS source, Install / Upgrade plugin for OBS, confirm Uninstall plugin, or click Restart OBS now."),
             bullet(k, pv, "Enable the server", "In OBS open Tools \u{2192} WebSocket Server Settings, tick \u{201c}Enable WebSocket Server\u{201d} and keep the port at 4455."),
             bullet(k, pv, "Set a password", "Type a password in the same dialog, then enter the host (127.0.0.1), port and password in Settings \u{2192} OBS and press Save OBS settings."),
             bullet(k, pv, "Reconnects automatically", "If OBS restarts or is closed, music keeps playing and the app reconnects in the background. The status bar shows OBS connected \u{00b7} WebSocket {version} when connected (the obs-websocket protocol version, not the OBS Studio version) or OBS offline."),
@@ -153,18 +153,49 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         "2",
         "Audio routing (VB-Cable + one OBS source)",
         vec![
-            para(k, pv, "Music is sent to the VB-Audio Virtual Cable, never to your speakers. OBS captures the cable with one Audio Input Capture source, \u{201c}Scene Music\u{201d}, listening on CABLE Output."),
-            bullet(k, pv, "Install the cable", "Install VB-Audio Virtual Cable (vb-audio.com/Cable) once and reboot. The app picks the \u{201c}CABLE Input\u{201d} render endpoint automatically; you can pin a different device in Settings \u{2192} Audio."),
-            bullet(k, pv, "Set up the OBS source", "After connecting OBS, press Settings \u{2192} OBS \u{2192} \u{201c}Set up OBS source\u{201d}. The app creates (or reuses) the Audio Input Capture source named \u{201c}Scene Music\u{201d} on CABLE Output and adds it to every scene, with monitoring off."),
-            bullet(k, pv, "Hear it yourself", "OBS mixes the source into the stream/recording, but nothing plays on your speakers by default. To monitor it, right-click \u{201c}Scene Music\u{201d} \u{2192} Advanced Audio Properties \u{2192} Audio Monitoring \u{2192} \u{201c}Monitor and Output\u{201d}. Set it back to \u{201c}Monitor Off\u{201d} to keep it stream-only."),
+            para(k, pv, "By default, music is sent to the VB-Audio Virtual Cable, never to your speakers. OBS captures the cable with one Audio Input Capture source, \u{201c}Scene Music\u{201d}, listening on CABLE Output. The optional OBS plugin route (section 3) skips the cable entirely."),
+            bullet(k, pv, "Install the cable", "Install VB-Audio Virtual Cable (vb-audio.com/Cable) once and reboot. The app picks the \u{201c}CABLE Input\u{201d} render endpoint automatically; you can pin a different device in Settings \u{2192} Audio (applies to the VB-Cable route only)."),
+            bullet(k, pv, "Set up the OBS source", "After connecting OBS, press Settings \u{2192} OBS \u{2192} \u{201c}Set up OBS source\u{201d}. On VB-Cable the app creates (or reuses) the Audio Input Capture source named \u{201c}Scene Music\u{201d} on CABLE Output and adds it to every scene, with monitoring off. The button always targets the audio route selected at click time."),
+            bullet(k, pv, "Hear it yourself", "OBS mixes the source into the stream/recording, but nothing plays on your speakers by default. To monitor it, right-click the active source in OBS \u{2192} Advanced Audio Properties \u{2192} Audio Monitoring \u{2192} \u{201c}Monitor and Output\u{201d} (\u{201c}Scene Music\u{201d} on VB-Cable, \u{201c}Scene Music (Direct)\u{201d} on the plugin route). Set it back to \u{201c}Monitor Off\u{201d} to keep it stream-only."),
             bullet(k, pv, "Other apps stay silent", "Discord screen shares and other apps capture the default playback device, which never receives this audio, so viewers hear only what OBS mixes."),
         ],
     );
 
-    let s3 = section(
+    let s_plugin = section(
         k,
         pv,
         "3",
+        "OBS plugin (direct audio)",
+        vec![
+            para(k, pv, "The optional OBS source plugin sends audio directly from the app into OBS over a local pipe, with no virtual cable and no Audio Input Capture source. VB-Cable stays the default route; the OBS plugin route is explicit and the app never falls back automatically."),
+            bullet(k, pv, "Manual install only", "The only thing that starts an install, upgrade or uninstall is Settings \u{2192} OBS \u{2192} \u{201c}Install / Upgrade plugin for OBS\u{201d} (or the confirmed Uninstall button). Nothing is installed automatically from OBS detection, a route change or an old plugin handshake; a previously staged update may finish after OBS exits or at the next start only without elevation, and never opens a UAC prompt by itself."),
+            bullet(k, pv, "Bundled plugin payload", "The plugin ships beside the app in the plugin\\ folder (obs-music-manager.dll, LICENSE, README.txt; GPL-2.0-or-later, a separate component from the MIT app). It is version 0.1.0, protocol 1, built for OBS 33 or newer."),
+            bullet(k, pv, "Where it installs", "Regular OBS: C:\\ProgramData\\obs-studio\\plugins\\obs-music-manager\\obs-music-manager.dll. Portable OBS: <OBS folder>\\plugins\\obs-music-manager\\. Use \u{201c}Choose OBS folder\u{2026}\u{201d} for a portable or custom OBS folder (the folder containing obs64.exe); an invalid folder shows an inline error, and \u{201c}Use automatic discovery\u{201d} forgets the choice."),
+            bullet(k, pv, "Administrator prompt (UAC)", "Writing into the shared OBS plugin folder may ask Windows for administrator permission once. Accept the UAC prompt to finish. If it is cancelled or denied, the status shows that administrator permission is required \u{2014} retry, or use a portable OBS folder that does not need elevation."),
+            bullet(k, pv, "OBS restart & deferral", "Clicking Install / Upgrade while connected OBS is open and idle closes and reopens OBS gracefully to load the plugin (shown inline before you click). While OBS is streaming or recording the update is staged and deferred \u{2014} press \u{201c}Restart OBS now\u{201d} when it is safe. OBS is never force-killed; with OBS offline the files are installed on disk for the next launch."),
+        ],
+    )
+    .key("help-plugin-direct");
+
+    let s_plugin_routing = section(
+        k,
+        pv,
+        "4",
+        "OBS plugin: handshake, routing & removal",
+        vec![
+            bullet(k, pv, "Version handshake", "The OBS source reports its spoken plugin version and protocol over the pipe. Equal version shows current; a newer protocol-1 plugin is compatible and fine; an older plugin shows that it is older than bundled and offers the Install / Upgrade button; any other protocol is incompatible and asks you to update the app (the app never downgrades it or removes it automatically \u{2014} explicit Uninstall stays available). The Settings \u{2192} OBS link card shows the handshake state and live buffered/underrun/overflow stats."),
+            bullet(k, pv, "Manual copy fallback", "If you prefer to install by hand, close OBS, copy plugin\\obs-music-manager.dll (plus LICENSE and README.txt) into the plugin folder above, and start OBS again."),
+            bullet(k, pv, "Uninstall", "Settings \u{2192} OBS \u{2192} \u{201c}Uninstall plugin\u{201d} asks for confirmation first. It removes only the Obs Music Manager plugin files from the active OBS target folder (installed ProgramData or portable folder) and legacy plugin copies; OBS scenes, sources and config are untouched, and VB-Cable playback is unaffected."),
+            bullet(k, pv, "Audio routes & source setup", "Settings \u{2192} OBS has the Audio route choice: VB-Cable (default) or OBS plugin (direct). The plugin route sends 48 kHz stereo straight to OBS; the output device picker in Settings \u{2192} Audio applies to the VB-Cable route only (Library preview still uses its own preview device). With the plugin route selected, \u{201c}Set up OBS source\u{201d} creates or reuses the plugin source \u{201c}<source name> (Direct)\u{201d} (default \u{201c}Scene Music (Direct)\u{201d}) and adds it to every scene with monitoring off, leaving the cable source in place; only the active route receives audio."),
+            bullet(k, pv, "When to use VB-Cable", "Keep VB-Cable as the default if you do not need the plugin: it works without installing anything into OBS. Use the OBS plugin (direct) route when you want to avoid the virtual cable and the extra Audio Input Capture source."),
+        ],
+    )
+    .key("help-plugin-routing");
+
+    let s3 = section(
+        k,
+        pv,
+        "5",
         "Add music",
         vec![
             bullet(k, pv, "Import files or folders", "In the Library panel press Import or Import folder, or drag files/folders onto the window. Folders scan recursively; only the path reference is stored in config/library.json and audio streams from that location \u{2014} files are never copied or moved. Supported: MP3, WAV, FLAC, OGG Vorbis, M4A/AAC, AIFF/AIF, MP4/MKV audio (no Opus). Duplicates skipped."),
@@ -177,7 +208,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
     let s4 = section(
         k,
         pv,
-        "4",
+        "6",
         "Playlists & scenes",
         vec![
             bullet(k, pv, "One playlist per scene", "Every OBS scene gets its own playlist automatically \u{2014} just add tracks to it. There is nothing to create, assign or delete. The playlist is always named after its OBS scene. A scene whose playlist is empty stays silent."),
@@ -193,7 +224,7 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
     let s5 = section(
         k,
         pv,
-        "5",
+        "7",
         "Library, groups, covers, views & themes",
         vec![
             bullet(k, pv, "Multi-select", "Click a track to select only it and preview it. Ctrl+click (Cmd+click) toggles single tracks, Shift+click extends the selection from the last anchor; modified selections never start or stop a preview. The footer shows how many tracks are selected. Click empty space in the Library or press Esc to clear the selection."),
@@ -210,14 +241,14 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
     let s6 = section(
         k,
         pv,
-        "6",
+        "8",
         "Panes, docks & shortcuts",
         vec![
             bullet(k, pv, "Select and maximize a pane", "Click a pane to select it \u{2014} its header shows an accent highlight. Press the fullscreen shortcut (default ~, the unshifted backquote key) or Docks \u{2192} Fullscreen selected pane to maximize it and press it again to restore the split."),
             bullet(k, pv, "Rearrange docks", "Drag a pane header (the grip and title area) onto another pane\u{2019}s edge to split beside it, or onto its middle to swap. The accent preview shows where it will land. Panes never shrink below 220 px."),
             bullet(k, pv, "Resize & persistence", "Drag the dividers to resize; double-click a divider to reset it to 50/50. The layout is saved to config/dock_layout.json and restored on launch. Docks \u{2192} Reset docks rebuilds the default layout of the active workspace preset (OMM_UI_LAYOUT=v1..v4, default v2: Scenes | Scene Playlist | Library)."),
             bullet(k, pv, "Menus & shortcuts", "File \u{2192} Settings, Help, Keyboard shortcuts (default F2), Exit. Docks \u{2192} Reset docks, Fullscreen selected pane. File \u{2192} Help (or F1) opens this Guide. File \u{2192} Keyboard shortcuts lets you click Change and record a new shortcut for any action, toggle the global shortcut, or reset defaults. Media keys are fixed (Media Play/Pause, Next, Previous). The pane fullscreen default is the backquote/`~` key (unshifted). Shortcuts with Ctrl, Alt or Super and standalone function keys (F1 Help, F2 Keyboard shortcuts, etc.) still work while typing in a field; plain keys such as Space and letters stay with the text field."),
-            bullet(k, pv, "Keyboard controls", "Tab moves focus between controls. Enter or Space activates the focused control, including Settings tabs, theme cards, Playback scene-entry options and custom rows. Delete removes selected Library tracks (after confirmation) or the selected Scene Playlist item. Arrow keys move between Settings tabs and between the Playback scene-entry options. Esc cancels shortcut recording, closes menus and dialogs, or goes back."),
+            bullet(k, pv, "Keyboard controls", "Tab moves focus between controls. Enter or Space activates the focused control, including Settings tabs, theme cards, Playback scene-entry options, audio-route options and custom rows. Delete removes selected Library tracks (after confirmation) or the selected Scene Playlist item. Arrow keys move between Settings tabs, between the playback scene-entry options and between the audio-route options. Esc cancels shortcut recording, closes menus and dialogs, or goes back."),
             bullet(k, pv, "Background & tray", "Closing the window hides it to the system tray when \u{201c}Minimize to tray when closing\u{201d} is on in Settings \u{2192} Appearance: playback keeps running, the configurable global Play/Pause shortcut (default Ctrl+Alt+P) and the media keys still play/pause and skip while hidden, and the tray menu brings the window back, pauses/resumes or exits. File \u{2192} Exit and the Quit shortcut (default Ctrl+Q) always quit completely."),
             bullet(k, pv, "Status bar & log", "The bottom bar shows OBS, scene, audio device, active jobs and the last log line. Press Log for the last 200 lines in the Log dialog, or Settings to jump to configuration."),
         ],
@@ -231,6 +262,8 @@ pub fn view(_s: &AppState, k: &Kit, p: &Pal) -> El {
         .child(header)
         .child(s1)
         .child(s2)
+        .child(s_plugin)
+        .child(s_plugin_routing)
         .child(s3)
         .child(s4)
         .child(s5)

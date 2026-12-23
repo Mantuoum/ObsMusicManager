@@ -48,9 +48,9 @@ use rune_kit::shell::{
 use rune_kit::Kit;
 
 use crate::api::{
-    normalized_path, Command, CustomTheme, GroupId, Library, Notice, NoticeLevel, PlayState,
-    PlaybackView, Playlist, PlaylistId, Settings, ShortcutAction, Snapshot, Track, TrackId,
-    TrackSource,
+    normalized_path, AudioRoute, Command, CustomTheme, GroupId, Library, Notice, NoticeLevel,
+    PlayState, PlaybackView, Playlist, PlaylistId, Settings, ShortcutAction, Snapshot, Track,
+    TrackId, TrackSource,
 };
 use crate::audio::AudioDevice;
 use crate::core::CoreHandle;
@@ -140,6 +140,7 @@ pub enum Confirm {
     RemoveTracks(Vec<TrackId>),
     DeleteGroup(GroupId),
     DeleteTheme { id: String, name: String },
+    UninstallPlugin,
 }
 
 /// Severity of a transient toast notification.
@@ -637,6 +638,17 @@ impl AppState {
             at: Instant::now(),
         });
         self.send(Command::SetPreviewVolume(v.clamp(0.0, 1.0)));
+    }
+
+    /// Sends `SetAudioRoute` and mirrors the route in the optimistic settings overlay so the
+    /// radio rows and route-aware help flip at once (the engine persists the same value).
+    pub fn set_audio_route(&mut self, route: AudioRoute) {
+        let st = compose_settings(self.settings(), move |st| st.audio_route = route);
+        self.pending_settings = Some(PendingSettings {
+            settings: st,
+            at: Instant::now(),
+        });
+        self.send(Command::SetAudioRoute(route));
     }
 
     /// Drops the pending overlay once the engine snapshot confirms it or after the stale
@@ -3477,6 +3489,19 @@ mod tests {
         assert_eq!(preview.preview_volume, 1.0);
         let after_theme = compose_settings(&preview, |st| st.theme = "latte".into());
         assert_eq!(after_theme.preview_volume, 1.0);
+
+        // Route changes compose on the optimistic overlay just like other settings.
+        assert_eq!(base.audio_route, AudioRoute::Cable);
+        let plugin = compose_settings(&base, |st| st.audio_route = AudioRoute::ObsPlugin);
+        assert_eq!(plugin.audio_route, AudioRoute::ObsPlugin);
+        let after_volume = compose_settings(&plugin, |st| st.volume = 0.4);
+        assert_eq!(after_volume.audio_route, AudioRoute::ObsPlugin);
+        assert_eq!(
+            compose_settings(&plugin, |st| st.theme = "mocha".into()).audio_route,
+            AudioRoute::ObsPlugin
+        );
+        // Route changes never touch the explicit output-device choice flag.
+        assert!(!plugin.output_device_selected);
     }
 
     #[test]

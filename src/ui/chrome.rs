@@ -8,8 +8,9 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, MenuItem};
 use super::theme::{Heights, Pal, Radius, Space, Widths};
 use super::widgets::{self, BACK, CHECK, CLOSE, ERROR, MAXIMIZE, MINIMIZE, MUSIC, WARNING};
 use super::{
-    close_overlays, dismiss_toast, reset_docks, shortcut_display, sync_drafts, toggle_menu,
-    toggle_pane_maximize, AppState, Confirm, Screen, SettingsTab, ToastKind, TOP_BAR_H,
+    close_overlays, dismiss_toast, reset_docks, shortcut_display, sync_drafts, toast_info,
+    toggle_menu, toggle_pane_maximize, AppState, Confirm, Screen, SettingsTab, ToastKind,
+    TOP_BAR_H,
 };
 use crate::api::{Command, ShortcutAction, Snapshot};
 
@@ -317,6 +318,7 @@ pub(super) fn confirm_dialog(
                     "Remove {list} from the library? The tracks are also removed from every playlist. Files on disk are not touched."
                 ),
                 "Remove",
+                "confirm-remove-tracks-ok",
             )
         }
         Confirm::DeleteGroup(gid) => {
@@ -332,6 +334,7 @@ pub(super) fn confirm_dialog(
                     "Delete the group \"{name}\"? Its tracks stay in the library as ungrouped."
                 ),
                 "Delete group",
+                "confirm-delete-group-ok",
             )
         }
         Confirm::DeleteTheme { id, name } => (
@@ -341,9 +344,17 @@ pub(super) fn confirm_dialog(
                 "Delete the custom theme \"{name}\"? Its file config/themes/{id}.json will be removed from disk."
             ),
             "Delete theme",
+            "confirm-delete-theme-ok",
+        ),
+        Confirm::UninstallPlugin => (
+            "confirm-uninstall-plugin",
+            "Uninstall plugin?".to_string(),
+            "Remove the Obs Music Manager OBS plugin files from the active OBS target folder (installed ProgramData or portable folder) and legacy plugin copies? OBS scenes, sources and config are untouched, and VB-Cable playback is unaffected.".to_string(),
+            "Uninstall plugin",
+            "confirm-uninstall-plugin-ok",
         ),
     };
-    let (key, title, desc, ok_label) = tracked;
+    let (key, title, desc, ok_label, ok_key) = tracked;
     let action = confirm.clone();
     let buttons = row()
         .w_full()
@@ -359,7 +370,7 @@ pub(super) fn confirm_dialog(
         .child(
             Button::new(ok_label)
                 .variant(ButtonVariant::Danger)
-                .on_press(move |s: &mut AppState| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     match &action {
                         Confirm::RemoveTracks(ids) => {
                             for id in ids {
@@ -370,10 +381,15 @@ pub(super) fn confirm_dialog(
                         Confirm::DeleteTheme { id, .. } => {
                             s.send(Command::DeleteCustomTheme { id: id.clone() })
                         }
+                        Confirm::UninstallPlugin => {
+                            s.send(Command::UninstallPlugin);
+                            toast_info(s, tx, "Uninstalling the OBS plugin\u{2026}");
+                        }
                     }
                     s.confirm = None;
                 })
-                .build(k),
+                .build(k)
+                .key(ok_key),
         );
     Dialog::new(key, title)
         .description(desc)

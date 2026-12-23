@@ -9,15 +9,19 @@
 //!   supervision of the WASAPI render thread. It parks on the command channel
 //!   while idle and paces 5 ms chunks while a voice is active.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{select, Receiver, Sender, TryRecvError};
 
+use crate::api::AudioRoute;
+use crate::plugin::LinkHandle;
+
+use super::plugin_sink::{self, PluginSink};
 use super::ring::Ring;
-use super::wasapi::{self, RenderMsg};
+use super::sink::CableSink;
+use super::wasapi::RenderMsg;
 use super::{AudioCommand, AudioEvent, StreamMsg, CHANNELS, SAMPLE_RATE};
 
 /// Mixer render quantum: 5 ms at 48 kHz.
@@ -211,11 +215,18 @@ pub(crate) struct MixerCore {
     /// including a pending transition target); `None` until the first request.
     last_requested_token: Option<u64>,
     frames_played: Arc<AtomicU64>,
+    /// Token of the voice currently rendered/counted in `frames_played` (0 when
+    /// none). Kept in sync with `voice`/pending swaps for the engine position.
+    current_voice_token: Arc<AtomicU64>,
     events: Sender<AudioEvent>,
 }
 
 impl MixerCore {
-    pub(crate) fn new(frames_played: Arc<AtomicU64>, events: Sender<AudioEvent>) -> Self {
+    pub(crate) fn new(
+        frames_played: Arc<AtomicU64>,
+        current_voice_token: Arc<AtomicU64>,
+        events: Sender<AudioEvent>,
+    ) -> Self {
         Self {
             voice: None,
             pending: None,
@@ -227,8 +238,15 @@ impl MixerCore {
             next_token: 0,
             last_requested_token: None,
             frames_played,
+            current_voice_token,
             events,
         }
+    }
+
+    /// Publishes the token of the voice currently owning `frames_played`
+    /// (`0` = no active voice).
+    fn set_current_token(&self, token: u64) {
+        self.current_voice_token.store(token, Ordering::Relaxed);
     }
 
     /// Assigns the next monotonic voice token and records it as the most
@@ -253,6 +271,7 @@ impl MixerCore {
         if self.has_voice() {
             self.end_voice_now();
         }
+        self.set_current_token(0);
     }
 
     /// Starts (or replaces) the voice with the normal 6 ms fade-in. Any voice
@@ -265,6 +284,7 @@ impl MixerCore {
         self.pending = None;
         self.voice = Some(Voice::new(rx, FADE_IN_FRAMES, token));
         self.frames_played.store(0, Ordering::Relaxed);
+        self.set_current_token(token);
         self.gain_current = self.gain_target;
         // Cancel any gate fade; an unpaused start is at full level, while a
         // held pause keeps the new voice silent at gate 0.
@@ -300,6 +320,7 @@ impl MixerCore {
             self.pending = None;
             self.voice = Some(next);
             self.frames_played.store(0, Ordering::Relaxed);
+            self.set_current_token(token);
             self.gain_current = self.gain_target;
             return replaced;
         }
@@ -308,6 +329,9 @@ impl MixerCore {
             // A second Transition restarts the fade from the current level.
             start_fade(voice, fade_frames);
         }
+        // While the old voice fades, `frames_played` and the current token
+        // still belong to that audible voice; the pending token starts only
+        // when render swaps it in.
         self.pending = Some(next);
         false
     }
@@ -322,6 +346,7 @@ impl MixerCore {
             self.paused = false;
             self.gate_current = 1.0;
             self.gate_fade = None;
+            self.set_current_token(0);
             return;
         }
         if self.paused {
@@ -352,6 +377,7 @@ impl MixerCore {
             self.paused = false;
             self.gate_current = 1.0;
             self.gate_fade = None;
+            self.set_current_token(0);
             return false;
         }
         if self.paused {
@@ -465,6 +491,7 @@ impl MixerCore {
                 voice_token: voice.token,
             });
         }
+        self.set_current_token(0);
         self.paused = false;
         self.gate_current = 1.0;
         self.gate_fade = None;
@@ -476,6 +503,7 @@ impl MixerCore {
     pub(crate) fn drop_voice(&mut self) {
         self.voice = None;
         self.pending = None;
+        self.set_current_token(0);
         self.paused = false;
         self.gate_current = 1.0;
         self.gate_fade = None;
@@ -529,6 +557,9 @@ impl MixerCore {
                     // A pending voice with no audible predecessor starts now.
                     self.voice = Some(pending);
                     self.frames_played.store(0, Ordering::Relaxed);
+                    if let Some(voice) = &self.voice {
+                        self.set_current_token(voice.token);
+                    }
                     self.gain_current = self.gain_target;
                     self.gate_current = 1.0;
                     self.gate_fade = None;
@@ -567,6 +598,7 @@ impl MixerCore {
                     voice = pending.take().expect("checked pending");
                     voice_produced = 0;
                     self.frames_played.store(0, Ordering::Relaxed);
+                    self.set_current_token(voice.token);
                     continue;
                 }
                 finished = true;
@@ -581,6 +613,7 @@ impl MixerCore {
                         voice = pending.take().expect("checked pending");
                         voice_produced = 0;
                         self.frames_played.store(0, Ordering::Relaxed);
+                        self.set_current_token(voice.token);
                         continue;
                     }
                     finished = true;
@@ -634,6 +667,7 @@ impl MixerCore {
                 if pending.is_some() {
                     voice = pending.take().expect("checked pending");
                     self.frames_played.store(0, Ordering::Relaxed);
+                    self.set_current_token(voice.token);
                 } else {
                     finished = true;
                 }
@@ -644,6 +678,7 @@ impl MixerCore {
                 if pending.is_some() {
                     voice = pending.take().expect("checked pending");
                     self.frames_played.store(0, Ordering::Relaxed);
+                    self.set_current_token(voice.token);
                 } else {
                     finished = true;
                 }
@@ -654,6 +689,7 @@ impl MixerCore {
                 if pending.is_some() {
                     voice = pending.take().expect("checked pending");
                     self.frames_played.store(0, Ordering::Relaxed);
+                    self.set_current_token(voice.token);
                 } else {
                     finished = true;
                 }
@@ -668,6 +704,7 @@ impl MixerCore {
             let _ = self.events.send(AudioEvent::TrackEnded {
                 voice_token: voice.token,
             });
+            self.set_current_token(0);
             self.paused = false;
             self.pending = None;
             // No stale pause gate may dim the next voice.
@@ -702,38 +739,27 @@ fn clip_sample(sample: f32) -> f32 {
 // Mixer thread: commands, device supervision, pacing
 // ---------------------------------------------------------------------------
 
-struct Device {
-    generation: u64,
-    id: Option<String>,
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-}
-
-impl Device {
-    fn is_alive(&self) -> bool {
-        self.join.as_ref().is_some_and(|join| !join.is_finished())
-    }
-
-    /// Asks the render thread to stop and reaps it. The render loop notices the
-    /// flag within one device wait slice.
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
-
 struct MixerThread {
     core: MixerCore,
     ring: Arc<Ring>,
     dev_tx: Sender<RenderMsg>,
     dev_rx: Receiver<RenderMsg>,
     events: Sender<AudioEvent>,
-    device: Option<Device>,
-    /// The endpoint the core asked for; `None` = Windows default. Retried on Play.
+    /// Active output route (default `Cable`, the original WASAPI path).
+    route: AudioRoute,
+    /// Plugin link supplied to `spawn_with_link` (None on `spawn`/preview mixers).
+    link: Option<LinkHandle>,
+    /// Cable WASAPI render thread, present only on the cable route.
+    cable: Option<CableSink>,
+    /// Plugin pump thread, present only on the plugin route.
+    pump: Option<PluginSink>,
+    /// The cable endpoint the core asked for; `None` = Windows default. Retried
+    /// on Play and applied when switching back from the plugin route.
     desired: Option<String>,
     next_generation: u64,
+    /// Last `(streaming, route)` reported to the plugin link, so unchanged
+    /// states don't re-lock the link on every chunk.
+    last_link_state: Option<(bool, AudioRoute)>,
 }
 
 enum Wake {
@@ -748,6 +774,7 @@ impl MixerThread {
         events: Sender<AudioEvent>,
         dev_tx: Sender<RenderMsg>,
         dev_rx: Receiver<RenderMsg>,
+        link: Option<LinkHandle>,
     ) -> Self {
         let ring = Arc::new(Ring::new(RING_FRAMES));
         let mut mixer = Self {
@@ -756,35 +783,28 @@ impl MixerThread {
             dev_tx,
             dev_rx,
             events,
-            device: None,
+            route: AudioRoute::Cable,
+            link,
+            cable: None,
+            pump: None,
             desired: None,
             next_generation: 0,
+            last_link_state: None,
         };
         // Open the Windows default output right away so the core learns the
         // device name before anything plays.
-        mixer.start_device(None);
+        mixer.start_cable(None);
+        mixer.sync_link_state();
         mixer
     }
 
-    fn start_device(&mut self, id: Option<String>) {
+    /// Spawns the cable WASAPI render thread for `id` (None = Windows default).
+    /// A spawn error is reported as a device failure with no thread to do it.
+    fn start_cable(&mut self, id: Option<String>) {
         self.next_generation += 1;
         let generation = self.next_generation;
-        let stop = Arc::new(AtomicBool::new(false));
-        match wasapi::spawn_render(
-            id.clone(),
-            Arc::clone(&self.ring),
-            self.dev_tx.clone(),
-            Arc::clone(&stop),
-            generation,
-        ) {
-            Ok(join) => {
-                self.device = Some(Device {
-                    generation,
-                    id,
-                    stop,
-                    join: Some(join),
-                });
-            }
+        match CableSink::spawn(id, Arc::clone(&self.ring), self.dev_tx.clone(), generation) {
+            Ok(sink) => self.cable = Some(sink),
             Err(message) => {
                 // No thread will report this, so report it here. A voice that
                 // was waiting on this open is ended with TrackEnded like any
@@ -795,31 +815,107 @@ impl MixerThread {
         }
     }
 
-    fn stop_device(&mut self) {
-        if let Some(mut device) = self.device.take() {
-            device.shutdown();
+    /// Stops and joins the cable render thread (if any).
+    fn stop_cable(&mut self) {
+        if let Some(mut cable) = self.cable.take() {
+            cable.shutdown();
         }
     }
 
-    /// Re-opens the desired endpoint if the render thread is gone (failed or
-    /// never started). Called on Play so a dead device is retried.
-    fn ensure_device(&mut self) {
-        let alive = self.device.as_ref().is_some_and(Device::is_alive);
-        if alive {
+    /// Spawns the plugin pump thread. Requires the link from `spawn_with_link`;
+    /// without one (or if the thread cannot start) reports a device failure and
+    /// stays idle on the plugin route.
+    fn start_pump(&mut self) {
+        let Some(link) = self.link.clone() else {
+            self.ring.clear();
+            self.core.device_error("OBS plugin link unavailable".into());
+            return;
+        };
+        match PluginSink::spawn(Arc::clone(&self.ring), link) {
+            Ok(pump) => {
+                pump.set_streaming(self.core.has_voice());
+                self.pump = Some(pump);
+                let _ = self.events.send(AudioEvent::DeviceStarted {
+                    name: plugin_sink::DEVICE_NAME.into(),
+                });
+            }
+            Err(message) => {
+                self.ring.clear();
+                self.core.device_error(message);
+            }
+        }
+    }
+
+    /// Stops and joins the plugin pump thread (if any).
+    fn stop_pump(&mut self) {
+        if let Some(mut pump) = self.pump.take() {
+            pump.shutdown();
+        }
+    }
+
+    /// Stops and joins whichever sink is active (both are cleared).
+    fn stop_sinks(&mut self) {
+        self.stop_cable();
+        self.stop_pump();
+    }
+
+    /// Reports route/streaming state to the plugin link. On the cable route the
+    /// link is always told `(false, Cable)`; on the plugin route streaming
+    /// tracks whether a voice is active (held-pause/starved voices count).
+    fn sync_link_state(&mut self) {
+        let route = self.route;
+        let streaming = route == AudioRoute::ObsPlugin && self.core.has_voice();
+        if self.last_link_state == Some((streaming, route)) {
             return;
         }
-        if let Some(mut dead) = self.device.take() {
-            dead.shutdown();
+        self.last_link_state = Some((streaming, route));
+        if let Some(link) = &self.link {
+            link.set_state(streaming, route);
         }
-        self.ring.clear();
-        let id = self.desired.clone();
-        self.start_device(id);
+        if route == AudioRoute::ObsPlugin {
+            if let Some(pump) = &self.pump {
+                pump.set_streaming(streaming);
+            }
+        }
+    }
+
+    /// Wakes an idle plugin pump after the mixer pushed a chunk into the ring.
+    fn notify_pump(&self) {
+        if let Some(pump) = &self.pump {
+            pump.notify_data();
+        }
+    }
+
+    /// Re-opens the active route's sink if its thread is gone (failed or never
+    /// started). Called on Play/Transition so a dead sink is retried.
+    fn ensure_device(&mut self) {
+        match self.route {
+            AudioRoute::Cable => {
+                let alive = self.cable.as_ref().is_some_and(CableSink::is_alive);
+                if alive {
+                    return;
+                }
+                self.stop_cable();
+                self.ring.clear();
+                let id = self.desired.clone();
+                self.start_cable(id);
+            }
+            AudioRoute::ObsPlugin => {
+                let alive = self.pump.as_ref().is_some_and(PluginSink::is_alive);
+                if alive {
+                    return;
+                }
+                self.stop_pump();
+                self.ring.clear();
+                self.start_pump();
+            }
+        }
     }
 
     /// Handles one message from a render thread. Only messages from the current
     /// device generation count; anything older is a thread we already replaced.
     fn handle_render_msg(&mut self, msg: RenderMsg) {
-        let current = self.device.as_ref().map(|device| device.generation);
+        let current = self.cable.as_ref().map(|cable| cable.generation);
         match msg {
             RenderMsg::Started { name, generation } => {
                 if current == Some(generation) {
@@ -831,9 +927,7 @@ impl MixerThread {
                 generation,
             } => {
                 if current == Some(generation) {
-                    if let Some(mut device) = self.device.take() {
-                        device.shutdown();
-                    }
+                    self.stop_cable();
                     self.ring.clear();
                     // A voice that was playing on the lost endpoint ends now
                     // (DeviceError with the newest requested token, then one
@@ -842,12 +936,34 @@ impl MixerThread {
                 }
             }
         }
+        self.sync_link_state();
     }
 
     fn drain_render_msgs(&mut self) {
         while let Ok(msg) = self.dev_rx.try_recv() {
             self.handle_render_msg(msg);
         }
+    }
+
+    /// Switches output route: stops and joins the old sink first, clears the
+    /// ring and silently drops active/pending voices (no TrackEnded, no
+    /// DeviceError), then starts the new route's sink.
+    fn set_route(&mut self, route: AudioRoute) {
+        if self.route == route {
+            return;
+        }
+        self.stop_sinks();
+        self.ring.clear();
+        self.core.drop_voice();
+        self.route = route;
+        match route {
+            AudioRoute::Cable => {
+                let id = self.desired.clone();
+                self.start_cable(id);
+            }
+            AudioRoute::ObsPlugin => self.start_pump(),
+        }
+        self.sync_link_state();
     }
 
     /// Applies one command. Returns `false` on `Shutdown`.
@@ -862,7 +978,7 @@ impl MixerThread {
                     // alone, so the previous track's last frames play out).
                     self.ring.clear();
                 }
-                // Retry a failed / never-opened device.
+                // Retry a failed / never-opened sink.
                 self.ensure_device();
             }
             AudioCommand::Stop => {
@@ -894,16 +1010,28 @@ impl MixerThread {
             }
             AudioCommand::SetDevice(id) => {
                 self.drain_render_msgs();
-                let alive_same =
-                    matches!(&self.device, Some(device) if device.is_alive() && device.id == id);
-                // Switching the endpoint stops playback and leaves the mixer idle.
-                self.core.drop_voice();
-                self.ring.clear();
-                self.desired = id.clone();
-                if !alive_same {
-                    self.stop_device();
-                    self.start_device(id);
+                if self.route == AudioRoute::ObsPlugin {
+                    // Remember the cable endpoint for a later switch back; the
+                    // plugin pump keeps running and the voice/ring are untouched.
+                    self.desired = id;
+                } else {
+                    let alive_same = matches!(
+                        &self.cable,
+                        Some(cable) if cable.is_alive() && cable.id == id
+                    );
+                    // Switching the endpoint stops playback and leaves the mixer idle.
+                    self.core.drop_voice();
+                    self.ring.clear();
+                    self.desired = id.clone();
+                    if !alive_same {
+                        self.stop_cable();
+                        self.start_cable(id);
+                    }
                 }
+            }
+            AudioCommand::SetRoute(route) => {
+                self.drain_render_msgs();
+                self.set_route(route);
             }
             AudioCommand::FadeOut { duration_ms } => {
                 if self.core.fade_out(duration_ms) {
@@ -923,33 +1051,13 @@ impl MixerThread {
                     // the new stream starts at once (like Play replacement).
                     self.ring.clear();
                 }
-                // Retry a failed / never-opened device, like Play.
+                // Retry a failed / never-opened sink, like Play.
                 self.ensure_device();
             }
             AudioCommand::Shutdown => return false,
         }
+        self.sync_link_state();
         true
-    }
-}
-
-/// Raises the process timer resolution to 1 ms for the lifetime of a guard, so
-/// the 5 ms mixer pacing and the render-thread wait stay accurate.
-struct TimerResolution;
-
-impl TimerResolution {
-    fn raise() -> Self {
-        unsafe {
-            let _ = windows::Win32::Media::timeBeginPeriod(1);
-        }
-        Self
-    }
-}
-
-impl Drop for TimerResolution {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Media::timeEndPeriod(1);
-        }
     }
 }
 
@@ -958,15 +1066,17 @@ pub(crate) fn run(
     cmd_rx: Receiver<AudioCommand>,
     events: Sender<AudioEvent>,
     frames_played: Arc<AtomicU64>,
+    current_voice_token: Arc<AtomicU64>,
+    link: Option<LinkHandle>,
 ) {
-    let _timer = TimerResolution::raise();
+    let _timer = super::sink::TimerResolution::raise();
     super::raise_thread_priority();
 
     let (dev_tx, dev_rx) = crossbeam_channel::unbounded::<RenderMsg>();
-    let core = MixerCore::new(frames_played, events.clone());
+    let core = MixerCore::new(frames_played, current_voice_token, events.clone());
     // `dev_tx` lives in `mt` for the whole loop, so `dev_rx` never disconnects
     // while the thread is alive.
-    let mut mt = MixerThread::new(core, events, dev_tx, dev_rx);
+    let mut mt = MixerThread::new(core, events, dev_tx, dev_rx, link);
 
     let mut chunk = vec![0.0f32; MIX_CHUNK_FRAMES * CHANNELS];
     let mut next = Instant::now();
@@ -1056,10 +1166,12 @@ pub(crate) fn run(
         // One 5 ms chunk: rendered (silence while paused) and pushed to the ring.
         mt.core.render(&mut chunk);
         mt.ring.push(&chunk);
+        mt.notify_pump();
+        mt.sync_link_state();
         next += MIX_CHUNK;
     }
 
-    mt.stop_device();
+    mt.stop_sinks();
 }
 
 // ---------------------------------------------------------------------------

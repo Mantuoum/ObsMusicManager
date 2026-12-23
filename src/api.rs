@@ -790,6 +790,183 @@ pub struct Notice {
     pub message: String,
 }
 
+/// Where the main playback audio is sent: the VB-Audio cable (default) or
+/// directly into the OBS source plugin over its named pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRoute {
+    #[default]
+    Cable,
+    ObsPlugin,
+}
+
+impl<'de> Deserialize<'de> for AudioRoute {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct AudioRouteVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for AudioRouteVisitor {
+            type Value = AudioRoute;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an audio route string (\"cable\" or \"obs_plugin\")")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<AudioRoute, E> {
+                Ok(match value {
+                    "obs_plugin" => AudioRoute::ObsPlugin,
+                    _ => AudioRoute::Cable,
+                })
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<AudioRoute, E> {
+                self.visit_str(&value)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::Cable)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::Cable)
+            }
+
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<AudioRoute, D2::Error> {
+                AudioRoute::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(AudioRouteVisitor)
+    }
+}
+
+/// Connection state of the direct OBS source plugin link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PluginLinkState {
+    #[default]
+    Listening,
+    Connected,
+    Incompatible,
+    Error,
+}
+
+/// Latest stats reported by the connected OBS source plugin.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginStats {
+    pub buffered_packets: u16,
+    pub capacity: u16,
+    pub underruns: u32,
+    pub overflows: u32,
+    pub plugin_flags: u32,
+    pub packets_sent: u64,
+    pub packets_dropped: u64,
+    pub streaming: bool,
+    pub route: AudioRoute,
+}
+
+/// Snapshot view of the pipe link to the OBS source plugin.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginLinkView {
+    pub state: PluginLinkState,
+    /// Version spoken in the plugin's HELLO frame.
+    pub plugin_version: Option<String>,
+    pub protocol: Option<u16>,
+    pub obs_version: Option<String>,
+    pub detail: Option<String>,
+    /// Present while connected.
+    pub stats: Option<PluginStats>,
+}
+
+/// Whether a discovered OBS installation is a regular install or portable copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ObsKind {
+    #[default]
+    Regular,
+    Portable,
+}
+
+/// One discovered OBS installation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObsInstallView {
+    /// OBS root folder (install root or portable folder).
+    pub path: PathBuf,
+    /// Exact `obs64.exe` path.
+    pub exe_path: PathBuf,
+    /// Version string, for example `33.0.3`.
+    pub version: String,
+    pub kind: ObsKind,
+    /// Discovery source: `"running"`, `"registry"`, `"default"` or `"user"`.
+    pub source: String,
+    pub running: bool,
+}
+
+/// One OBS plugin folder checked for the source plugin.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginTargetView {
+    pub path: PathBuf,
+    pub present: bool,
+    pub spoken_version: Option<String>,
+}
+
+/// Install/upgrade/uninstall state of the OBS source plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PluginInstallState {
+    #[default]
+    Idle,
+    Working,
+    Missing,
+    NoHandshake,
+    Current,
+    Outdated,
+    NewerCompatible,
+    Incompatible,
+    RestartRequired,
+    UpdateDeferred,
+    NeedsElevation,
+    UnsupportedObs,
+    Error,
+}
+
+/// Action staged to run when the user explicitly restarts OBS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingPluginAction {
+    Install,
+    Upgrade,
+    Uninstall,
+}
+
+/// Snapshot view of OBS plugin install/upgrade discovery and status.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginInstallView {
+    pub obs: Vec<ObsInstallView>,
+    pub selected_obs_path: Option<String>,
+    /// Version of the plugin bundled with this app.
+    pub bundled_plugin_version: String,
+    pub state: PluginInstallState,
+    pub detail: Option<String>,
+    pub targets: Vec<PluginTargetView>,
+    pub pending: Option<PendingPluginAction>,
+}
+
+impl Default for PluginInstallView {
+    fn default() -> Self {
+        PluginInstallView {
+            obs: Vec::new(),
+            selected_obs_path: None,
+            bundled_plugin_version: "0.1.0".into(),
+            state: PluginInstallState::Idle,
+            detail: None,
+            targets: Vec::new(),
+            pending: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Playlist {
     pub id: PlaylistId,
@@ -850,6 +1027,12 @@ pub struct Settings {
     pub preview_device_name: String,
     /// Library preview volume (0.0..=1.0).
     pub preview_volume: f32,
+    /// Where main playback audio goes (VB-Audio cable by default, or direct to
+    /// the OBS source plugin).
+    pub audio_route: AudioRoute,
+    /// User-chosen OBS installation folder (trimmed; `None` = auto-discover).
+    #[serde(default)]
+    pub obs_install_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -879,6 +1062,8 @@ impl Default for Settings {
             preview_device: None,
             preview_device_name: String::new(),
             preview_volume: 0.5,
+            audio_route: AudioRoute::Cable,
+            obs_install_path: None,
         }
     }
 }
@@ -917,6 +1102,11 @@ impl Settings {
             self.preview_volume = 0.5;
         }
         self.preview_volume = self.preview_volume.clamp(0.0, 1.0);
+        self.obs_install_path = self
+            .obs_install_path
+            .take()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty());
     }
 }
 
@@ -930,6 +1120,10 @@ pub struct ObsState {
     pub current_scene: Option<String>,
     pub error: Option<String>,
     pub setup_message: Option<String>,
+    /// OBS is currently streaming.
+    pub streaming: bool,
+    /// OBS is currently recording.
+    pub recording: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1038,6 +1232,10 @@ pub struct Snapshot {
     /// Recent transient notices ordered oldest→newest (bounded to the last 8,
     /// includes the latest). Consumers can track `seq` to show each notice once.
     pub recent_notices: Vec<Notice>,
+    /// Pipe link state to the direct OBS source plugin.
+    pub plugin_link: PluginLinkView,
+    /// OBS plugin discovery / install state.
+    pub plugin_install: PluginInstallView,
 }
 
 impl Snapshot {
@@ -1144,6 +1342,8 @@ impl Snapshot {
                 current_scene: Some("Scene 1".into()),
                 error: None,
                 setup_message: None,
+                streaming: false,
+                recording: false,
             },
             playback: PlaybackView {
                 state: PlayState::Playing,
@@ -1181,6 +1381,8 @@ impl Snapshot {
             custom_themes: Vec::new(),
             notice: None,
             recent_notices: Vec::new(),
+            plugin_link: PluginLinkView::default(),
+            plugin_install: PluginInstallView::default(),
         }
     }
 }
@@ -1265,6 +1467,16 @@ pub enum Command {
     RefreshObsScenes,
     SetupObsSource,
     ReconnectObs,
+    /// Switch where main playback audio goes (persisted in `settings.audio_route`).
+    SetAudioRoute(AudioRoute),
+    /// Validate and persist a user-chosen OBS installation folder (`None` = clear).
+    SetObsInstallPath(Option<String>),
+    /// Manual "Install / Upgrade plugin for OBS" action.
+    InstallOrUpdatePlugin,
+    /// Explicit confirmed plugin uninstall.
+    UninstallPlugin,
+    /// Explicit "Restart OBS now" action applying a pending plugin change.
+    RestartObsForPlugin,
 
     // Extras
     /// Download and install the official Windows yt-dlp release beside the app.
@@ -1657,5 +1869,104 @@ mod tests {
             s.normalize();
             assert_eq!(s.preview_device, None, "{blank:?}");
         }
+    }
+
+    #[test]
+    fn audio_route_round_trips_and_unknown_values_fall_back_to_cable() {
+        assert_eq!(AudioRoute::default(), AudioRoute::Cable);
+
+        for (route, json) in [
+            (AudioRoute::Cable, "\"cable\""),
+            (AudioRoute::ObsPlugin, "\"obs_plugin\""),
+        ] {
+            assert_eq!(serde_json::to_string(&route).unwrap(), json);
+            assert_eq!(serde_json::from_str::<AudioRoute>(json).unwrap(), route);
+        }
+
+        // Unknown strings fall back to Cable instead of failing deserialization.
+        for raw in [
+            "\"unknown\"",
+            "\"\"",
+            "\"  \"",
+            "\"OBS_PLUGIN\"",
+            "\"obs-plugin\"",
+        ] {
+            assert_eq!(
+                serde_json::from_str::<AudioRoute>(raw).unwrap(),
+                AudioRoute::Cable,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn f01_settings_defaults_serde_and_normalize() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.audio_route, AudioRoute::Cable);
+        assert_eq!(defaults.obs_install_path, None);
+
+        let old: Settings = serde_json::from_str(r#"{ "volume": 0.8 }"#).unwrap();
+        assert_eq!(old.audio_route, AudioRoute::Cable);
+        assert_eq!(old.obs_install_path, None);
+
+        let plugin: Settings = serde_json::from_str(
+            r#"{ "audio_route": "obs_plugin", "obs_install_path": "  C:/Program Files/obs-studio  " }"#,
+        )
+        .unwrap();
+        assert_eq!(plugin.audio_route, AudioRoute::ObsPlugin);
+        assert_eq!(
+            plugin.obs_install_path.as_deref(),
+            Some("  C:/Program Files/obs-studio  ")
+        );
+        let mut plugin = plugin;
+        plugin.normalize();
+        assert_eq!(
+            plugin.obs_install_path.as_deref(),
+            Some("C:/Program Files/obs-studio")
+        );
+        assert_eq!(plugin.audio_route, AudioRoute::ObsPlugin);
+
+        let unknown: Settings =
+            serde_json::from_str(r#"{ "audio_route": "bogus_route" }"#).unwrap();
+        assert_eq!(unknown.audio_route, AudioRoute::Cable);
+
+        for blank in ["", "   "] {
+            let mut s = Settings {
+                obs_install_path: Some(blank.into()),
+                ..Settings::default()
+            };
+            s.normalize();
+            assert_eq!(s.obs_install_path, None, "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn f01_plugin_view_defaults() {
+        let link = PluginLinkView::default();
+        assert_eq!(link.state, PluginLinkState::Listening);
+        assert_eq!(link.plugin_version, None);
+        assert_eq!(link.protocol, None);
+        assert_eq!(link.obs_version, None);
+        assert_eq!(link.detail, None);
+        assert_eq!(link.stats, None);
+
+        let install = PluginInstallView::default();
+        assert_eq!(install.bundled_plugin_version, "0.1.0");
+        assert!(install.obs.is_empty());
+        assert_eq!(install.selected_obs_path, None);
+        assert_eq!(install.state, PluginInstallState::Idle);
+        assert_eq!(install.detail, None);
+        assert!(install.targets.is_empty());
+        assert_eq!(install.pending, None);
+
+        let snap = Snapshot::default();
+        assert_eq!(snap.plugin_link, PluginLinkView::default());
+        assert_eq!(snap.plugin_install, PluginInstallView::default());
+        assert!(!snap.obs.streaming);
+        assert!(!snap.obs.recording);
+
+        let demo = Snapshot::demo();
+        assert_eq!(demo.plugin_link, PluginLinkView::default());
+        assert_eq!(demo.plugin_install.bundled_plugin_version, "0.1.0");
     }
 }

@@ -26,15 +26,20 @@ and plays the matching scene playlist into **one OBS audio source**.
 - OBS link: obs-websocket 5.x (built into OBS 28+), default `127.0.0.1:4455`, password
   optional; follows the **program** scene (`CurrentProgramSceneChanged`), never
   studio-mode preview.
-- Audio routing (**settled**): WASAPI to the VB-Cable render endpoint `CABLE Input` → one
-  OBS Audio Input Capture source `Scene Music` on `CABLE Output`, added to **every** scene
-  by the app. Output MUST NOT fall back to any other endpoint when a cable endpoint exists.
-  Library preview is a separate audio path rendered to its own selectable endpoint (default
-  Windows system default output), never the OBS cable, and is independent of OBS/main
-  playback. A native OBS source plugin (`F-01`) replaces the cable in Phase 2 behind the
-  same sink; its **Phase 0 proof** (separate GPL-2.0-or-later component in `plugin/`,
-  verified end-to-end on OBS 33.0.3) exists but is not wired into app playback yet
-  (`docs/BACKLOG.md` §5.12).
+- Audio routing (**settled**): two explicit routes, **VB-Cable (default)** and **OBS plugin
+  (direct)** (`settings.audio_route`: `cable` default / `obs_plugin`), selected in Settings →
+  OBS. Cable route: WASAPI to the VB-Cable render endpoint `CABLE Input` → one OBS Audio Input
+  Capture source `Scene Music` on `CABLE Output`, added to **every** scene by the app.
+  Output MUST NOT fall back to any other endpoint when a cable endpoint exists, and MUST NOT
+  silently fall back between routes. Plugin route: the app sends its 48 kHz stereo f32 mix
+  over the local named pipe `\\.\pipe\obs-music-manager-audio-v1` to the separate
+  GPL-2.0-or-later OBS source plugin in `plugin/` (source kind `obs_music_manager_source`,
+  display **Obs Music Manager (Direct)**, version 0.1.0, protocol 1), which OBS mixes as an
+  audio source; the VB-Cable/audio-endpoint device is not used for main playback on this
+  route. The plugin is shipped as a `plugin\` payload folder beside the exe and installed
+  only by explicit Settings → OBS actions (§7.1). Library preview is a separate audio path
+  rendered to its own selectable endpoint (default Windows system default output), never the
+  OBS cable/plugin, and is independent of OBS/main playback.
 
 ### 1.1 Resource budgets (targets, measured before done)
 
@@ -45,25 +50,31 @@ and plays the matching scene playlist into **one OBS audio source**.
 | Streaming a local file or YouTube | ≤ 30 MB, flat over hours | < 2% of one core on average |
 
 Any change that moves a budget upward must be measured and recorded in `plan.md`.
-Current release measurements (round 5, recorded in `README.md`): hidden idle ~3.5 MB private
-working set, window idle ~15.0 MB, streaming ~17.5–17.9 MB window / ~3.9–4.0 MB hidden;
-hidden streaming CPU ~0.5–1.0% (window visible ~2.1% while repainting progress). Library
-preview workers/device are created lazily on first preview and torn down when preview
-stops, ends or fails, so idle and streaming budgets are unchanged.
+The listed numbers below are the **pre-F-01 MVP baseline** from local `plan.md`
+measurements (not `README.md`, which is user-owned): hidden idle ~3.5 MB private working
+set, window idle ~15.0 MB, streaming ~17.5–17.9 MB window / ~3.9–4.0 MB hidden; hidden
+streaming CPU ~0.5–1.0% (window visible ~2.1% while repainting progress). Library preview
+workers/device are created lazily on first preview and torn down when preview stops, ends
+or fails, so idle and streaming budgets are unchanged. The F-01 always-on pipe listener
+and idle installer worker are expected to stay within these budgets; **F-01 release-build
+budget measurements remain pending Phase 4** (manual/operator). The debug-build E2E probe
+numbers are in `docs/BACKLOG.md` §5.12 Phase 4 (streaming private 32.2 MB / WS 70.4 MB /
+CPU ~2.08%; hidden idle WS 17.2 MB / CPU 0%) and are **not** a release-budget sign-off.
 
 ## 2. Stack
 
 | Layer | Choice |
 | --- | --- |
 | UI | Rune + rune-kit, pinned git rev in `Cargo.toml` (currently `adaf72c0`); Rune is pre-release — keep all non-UI logic Rune-free |
-| Audio out | Own WASAPI module, single render endpoint, shared mode, event-driven; 48 kHz stereo f32 internal; 0.15 s ring; mixer supports fade-out, pause/resume gate fades and sequential two-voice transitions (`FadeOut`, `Transition`, `FadePause`, `FadeResume`). A second independent mixer instance is spawned lazily for Library preview and shut down when preview stops/ends/errors. WASAPI code adapted from MIT-licensed SoundDeck sources (factual attribution; see `THIRD_PARTY_NOTICES.md`) |
+| Audio out | Route-selected `AudioSink`: cable = own WASAPI module, single render endpoint, shared mode, event-driven; plugin = `PluginSink` 100 Hz/480-frame pump offering 48 kHz stereo f32 packets to the OBS plugin pipe (non-blocking, bounded credits). 48 kHz stereo f32 internal; 0.15 s ring; mixer supports fade-out, pause/resume gate fades and sequential two-voice transitions (`FadeOut`, `Transition`, `FadePause`, `FadeResume`). A second independent mixer instance is spawned lazily for Library preview and shut down when preview stops/ends/errors. WASAPI code adapted from MIT-licensed SoundDeck sources (factual attribution; see `THIRD_PARTY_NOTICES.md`) |
+| OBS plugin direct route | Separate GPL-2.0-or-later C++17 OBS Studio 33+ source plugin in `plugin/` (`obs-music-manager.dll`, source kind `obs_music_manager_source`, display `Obs Music Manager (Direct)`, version 0.1.0, protocol 1): named-pipe client for the app's always-on server `\\.\pipe\obs-music-manager-audio-v1` (48 kHz stereo f32 PCM, `obs_source_output_audio`). Shipped in the `plugin\` payload folder beside the app exe plus a standalone plugin zip; manual install/upgrade/uninstall from Settings → OBS via `omm-plugin-install` and UAC helper `--plugin-helper` (never linked into the MIT exe) |
 | Decoding | Symphonia 0.6 streaming (`MediaSourceStream`); features: aac, adpcm, aiff, alac, flac, isomp4, mkv, mp3, ogg, pcm, vorbis, wav. **No Opus decoder.** |
 | HTTP | `ureq` 3 with Range support behind a custom Symphonia `MediaSource` (also used for cover/thumbnail and yt-dlp downloads) |
 | YouTube | external `yt-dlp` (settings path → `<exe>/yt-dlp.exe` → PATH); one-click install of the official Windows release into `config/tools/yt-dlp.exe` from Settings → YouTube; metadata + playlist expansion + direct audio URL; never bundled in the repo (yt-dlp is public domain, Unlicense) |
 | Covers | `lofty` (MIT OR Apache-2.0) for embedded art (ID3/FLAC/MP4/OGG) + folder/stem image files; `image` (MIT OR Apache-2.0) to decode and resize to 96×96 RGBA; YouTube thumbnail via HTTPS; real covers cached under `config/covers/`; deterministic synthetic showcase gradients (8 styles) when no real art exists, not disk-cached |
 | Icon & Windows resource | Original artwork in `assets/icon.png` (512×512 RGBA master) and `assets/app.ico` (16–256 multi-res); generated by `assets/make_icon.py` (Python + Pillow, dev-time only, no third-party fonts/images). `src/icon.rs` embeds the PNG, decodes/resizes it and wires `rune::set_app_icon` (window/taskbar) plus a 32 px tray icon. `build.rs` uses `winres` 0.1 (MIT, build-time only) to embed `assets/app.ico` and `ProductName`/`FileDescription`/`ProductVersion` into the Windows exe; no runtime dependency |
 | OBS | hand-rolled obs-websocket v5 over blocking `tungstenite`, one worker thread, reconnect with backoff |
-| Storage | versioned JSON (schema **v6**) in `config/`: `settings.json`, `library.json`, `playlists.json`; custom themes as `config/themes/{id}.json`; atomic tmp → bak → rename; future-version files quarantined (never overwritten or rotated over `.bak`) |
+| Storage | versioned JSON (schema **v7**) in `config/`: `settings.json`, `library.json`, `playlists.json`; custom themes as `config/themes/{id}.json`; atomic tmp → bak → rename; future-version files quarantined (never overwritten or rotated over `.bak`) |
 | Input | configurable app shortcuts via Rune (defaults: Space play/pause, Ctrl+Left/Right prev/next, Ctrl+. stop, `~`/backquote pane fullscreen, Ctrl+, settings, F1 help, F2 keyboard shortcuts screen, Ctrl+Q quit, Esc back/clear); runtime-registered global Play/Pause (default Ctrl+Alt+P) while hidden to tray; fixed media keys Play/Pause/Next/Previous; fixed `Delete` key on the main screen (Library selection → confirmed removal; Scene Playlist item → remove from playlist only) |
 
 ## 3. Architecture
@@ -72,9 +83,11 @@ stops, ends or fails, so idle and streaming budgets are unchanged.
 UI thread (Rune)  ── Command ──►  core engine thread (owns all state)  ──►  obs worker thread
       ▲                                  │    │    │    │
       └──────── Snapshot (Arc) ◄─────────┘    │    │    └── yt-dlp resolver threads
-                                              │    └────── yt-dlp install + cover loader threads
+                                              │    └────── yt-dlp install, cover + plugin-install (omm-plugin-install) threads
                                               ▼
-                       decoder thread ──bounded channel──► mixer ──ring──► WASAPI render thread ──► CABLE Input
+                       decoder thread ──bounded channel──► mixer ──ring──► AudioSink (route)
+                                                                    ├─ cable: WASAPI render ──► CABLE Input
+                                                                    └─ plugin: PluginSink ──► named pipe ──► obs-music-manager.dll (OBS source)
 ```
 
 - **`src/api.rs` is the only UI ↔ core boundary.** UI sends `Command` via
@@ -150,7 +163,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     the preview and tears down its workers so idle footprint is unchanged. Removing the
     previewed track stops preview; changing `settings.preview_device` stops an active
     preview and the next preview starts on the new endpoint.
-- **Notices** (`Snapshot.recent_notices`): the engine publishes transient
+  - **OBS plugin installer worker (`omm-plugin-install`):** `plugin::install::spawn(config_dir,
+    exe_path, settings.obs_install_path)` runs on a dedicated worker thread and reports through
+    `InternalEvent::PluginInstall` (view + path accepted/rejected + log/notice); the engine only
+    stores settings/views and pushes link/OBS activity context. Discovery, staging
+    (`config/plugin-staging/0.1.0/`), backups (`config/plugin-backup/`), apply/rollback,
+    uninstall, running-OBS guards and the UAC helper are worker-only (§7.1). `main` dispatches
+    `obs_music_manager::plugin::install::helper_dispatch()` (`--plugin-helper <op> <obs-folder>
+    <payload-dir>`) before core/UI/single-instance and exits with its status code.
+    `CoreHandle` / engine `Shutdown` also sends the install worker shutdown.
+  - **Notices** (`Snapshot.recent_notices`): the engine publishes transient
   user-facing results as `Notice { seq, level: NoticeLevel::{Success, Info, Warning, Error},
   message }` with a monotonic `seq`, and the snapshot carries a bounded recent-notices
   history ordered oldest→newest (latest 8, including the newest; `Snapshot.notice` is kept
@@ -173,9 +195,53 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   keeps higher-severity toasts over lower ones); failures remain in the log too. Log
   and toast counts use pluralized copy (`Imported 1 track`, `2 duplicates`, `1 unsupported
   file`, `Updated durations for 1 local track`, `Added 1 track`).
-- Decoder → mixer channel is bounded (8 chunks × 1024 frames); the decoder blocks when
+- **OBS plugin link (`src/plugin/`):** `plugin::spawn()` starts the always-on named-pipe
+  server `\\.\pipe\obs-music-manager-audio-v1` at bootstrap; `PluginEvent`s (link
+  state/spoken version/protocol/OBS version/stats, log lines) are forwarded into
+  `InternalEvent::Plugin`. `LinkHandle` is given to the main mixer's `audio::spawn_with_link`;
+  preview keeps plain `audio::spawn()`. No pipe I/O on engine/UI threads. Protocol: 12-byte
+  little-endian frame header (magic `OMMA`, protocol 1, kind, payload length), app-first HELLO
+  handshake, 48 kHz stereo f32 480-frame packets (AUDIO payload 3860 B = 20-byte header + 960
+  f32), current-user-only server DACL, single active client, credits (initial 8, bounded
+  3-packet app queue), 1 Hz PING, 3 s liveness; link states Listening / Connected /
+  Incompatible / Error; the spoken plugin HELLO `plugin_version` is the installed-version
+  truth. Rejected-handshake link states (`Incompatible`/`Error`/identity rejection) reset to
+  `Listening` only after a quiet period with no rejected handshake (default 1.5 s,
+  `ServerConfig::reject_quiet_period`) since the last rejection, so an inconsistent plugin
+  retrying every 1 s keeps the actionable view sticky without `Listening` flicker/log spam
+  (a valid handshake overrides during the hold). Pipe
+  server construction or thread-spawn failure degrades to an `Error` view with a safe no-op
+  handle instead of panicking.
+- **Decoder → mixer channel is bounded (8 chunks × 1024 frames); the decoder blocks when
   full; the mixer pulls at device pace. Back-pressure is the memory bound.
 - **Audio semantics** (`src/audio/mod.rs` doc comment is authoritative): one audible voice;
+  **route** is chosen by `AudioCommand::SetRoute(AudioRoute)` (`Cable` default / `ObsPlugin`;
+  same route = no-op): the mixer stops and joins the old sink thread, clears the ring and
+  drops the active/pending voice silently (no `TrackEnded`, no `DeviceError`) before starting
+  the new sink. Cable sink = existing WASAPI path (`DeviceStarted` names the endpoint);
+  plugin sink = pure 48 kHz stereo f32 pump (`DeviceStarted` name `OBS source plugin
+  (direct)` as soon as the pump starts, independent of OBS/plugin connection), 480-frame/10 ms
+  ticks, zero-pads a short read, never blocks; `SetDevice` while on the plugin route only
+  remembers the cable endpoint for a later switch back (it does not restart or interrupt the
+  active plugin voice; route changes and cable-route device changes still restart at
+  position). Plugin link loss never stops
+  playback, never emits `DeviceError` and never switches routes. `Command::SetAudioRoute`
+  persists `settings.audio_route`; if playing/paused it restarts the active voice at the
+  crossfade-safe engine position on the new sink via the existing restart/seek mechanics,
+  preserving playlist cursor/mode/`paused` state (paused stays paused at the same position;
+  no `TrackEnded`, no crossfade); a restart failure follows the failed-seek path.
+  **Position helper (voice-token truth):** mixer `AudioHandle.current_voice_token`
+  (`Arc<AtomicU64>`) publishes the token of the voice currently counted by `frames_played`:
+  `Play` sets the new token (including a paused load), `Transition` keeps the old token
+  during the fade and switches to the pending/new token at the actual swap, drop/stop/end/
+  device error clears it to 0, and a paused voice retains its token. Engine
+  `swap_pending_for(cur)` is `mixer_voice_token != cur.voice_token`; `elapsed_ms_for`
+  returns 0 while tokens differ (incoming voice not yet audible / `Play` not processed) and
+  `frames_ms()` otherwise (the wall-clock `transition_swap_deadline` heuristic is removed).
+  `position_of`/`current_position_ms` (base offset + elapsed) feeds UI `playback.position_ms`,
+  `Prev`/`Stop`/`TogglePause`, saved resume points and route/device switches. Pausing
+  mid-fade starts a fresh paused voice at base; pausing just after the swap keeps the real
+  base + frames, so device/sink-change restarts use the correct position.
   `Play` replaces the current voice without emitting `TrackEnded`; `TrackEnded` fires
   exactly once per voice that ends (stream `End` drained, `Stop`/`FadeOut` fade done,
   device lost); `SetPaused(true)` gates output to silence instantly without consuming the
@@ -213,7 +279,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
     second `Transition` replaces the pending stream (old keeps fading, restarted from the
     current level); `Play` cancels the transition; `Stop`/`FadeOut` cancels the pending
     stream and stops/fades the audible voice normally (one `TrackEnded`); `SetPaused(true)`
-    gates output to silence (pending transition waits); `SetDevice` drops old and pending
+    on a plain voice gates output to silence (a pending transition waits), while the engine
+    pausing during an in-flight crossfade (`pause_active_voice`) replaces the pending
+    transition with a fresh paused voice at the incoming track's base offset (drops the
+    pending swap, resets `frames_played`) so pause/unpause position
+    is correct even with pause fade off; `SetDevice` drops old and pending
     silently; `DeviceError` ends the audible voice with one `TrackEnded` and drops the
     pending stream.
 - **Crossfade orchestration** (core, `src/core/engine.rs`): one shared duration
@@ -322,7 +392,7 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 
 ```jsonc
 // library.json
-{ "version": 6,
+{ "version": 7,
   "tracks": [
     { "id": 12, "kind": "local", "path": "D:/Music/song.mp3",
       "title": "song", "duration_ms": 214000, "group_id": 1 },
@@ -332,19 +402,20 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   "groups": [ { "id": 1, "name": "Lo-fi", "collapsed": false } ] }
 
 // playlists.json — one playlist per OBS scene; `scene` is required; name = scene
-{ "version": 6, "playlists": [
+{ "version": 7, "playlists": [
   { "id": 3, "name": "Just Chatting", "scene": "Just Chatting", "mode": "shuffle",
     "on_enter": "fresh", "items": [12, 13, 7], "paused": false }
 ] }
 
-// settings.json (shape excerpt; schema v6)
-{ "version": 6, "theme": "graphite", "volume": 0.8,
+// settings.json (shape excerpt; schema v7)
+{ "version": 7, "theme": "graphite", "volume": 0.8,
   "output_device": null, "output_device_name": "", "output_device_selected": false,
   "library_view": "list", "playlist_view": "list",
   "item_scale": "mid",
   "preview_device": null, "preview_device_name": "", "preview_volume": 0.5,
   "scene_transition": "crossfade", "scene_transition_ms": 500,
-  "pause_crossfade": true, "track_crossfade": true, "shortcuts": { /* see below */ } }
+  "pause_crossfade": true, "track_crossfade": true,
+  "audio_route": "cable", "obs_install_path": null, "shortcuts": { /* see below */ } }
 
 // config/themes/{id}.json — custom theme, same template as the built-ins
 // (`name` optional, `light` defaults false, every colour token required #RRGGBB)
@@ -411,7 +482,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   Large 1.25 — one shared setting for both Library and Scene Playlist item sizing);
   `preview_device` (`Option<String>`, `None` = Windows system default output; independent of
   `output_device`), `preview_device_name` (friendly name, empty for default), `preview_volume`
-  (0.0..=1.0, default 0.5); `scene_transition`
+  (0.0..=1.0, default 0.5); `audio_route` (`AudioRoute`, serialized `cable` default /
+  `obs_plugin`, unknown values normalize to `cable`); `obs_install_path` (`Option<String>`,
+  default None; trimmed, blank → None; persisted user-chosen OBS folder for portable/custom
+  installs); there is no `plugin_auto_install` setting; `scene_transition`
   (`SceneTransition::Crossfade` default, or `Cut`); `scene_transition_ms` (0..=2000,
   default 500; shared by every crossfade); `pause_crossfade` (default true);
   `track_crossfade` (default true); `shortcuts: ShortcutSettings`:
@@ -422,14 +496,16 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   unbound.
   Normalized on every load (clamp `volume`/`preview_volume` and `scene_transition_ms`;
   non-finite `preview_volume` → 0.5; trim `preview_device`/`preview_device_name` with a blank
-  `preview_device` collapsing to `None`; non-empty
+  `preview_device` collapsing to `None`; trim `obs_install_path` with blank collapsing to
+  `None`; unknown `audio_route` → `cable`; non-empty
   host/source/theme, ports, trim `ytdlp_path`; shortcut bindings canonicalized through
   `api::canonical_shortcut_binding` — modifier/key aliases resolved, modifiers ordered
   `ctrl+alt+shift+super`, lowercase — with invalid text kept trimmed lowercase; older files
   without `item_scale` default to `mid`, older v1–v4 files without the preview fields
   default to `preview_device: null`, `preview_device_name: ""`, `preview_volume: 0.5`,
-  and v1–v5 files without `output_device_selected` default to `false` — so a legacy
-  `output_device: null` is not treated as an explicit user choice).
+  v1–v5 files without `output_device_selected` default to `false` — so a legacy
+  `output_device: null` is not treated as an explicit user choice — and v1–v6 files without
+  the plugin route fields default to `audio_route: cable`, `obs_install_path: null`).
   Shortcut conflict checks compare canonical forms
   via `enabled_conflict`, so aliases such as `control+alt+p`, `alt+ctrl+p` or padded text
   are treated as the same chord for recording, saving and enabling the global shortcut.
@@ -442,17 +518,18 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   (hand edits picked up without restart); Delete removes one custom file. Invalid/corrupt
   files are skipped with warnings logged. An unknown or deleted selected theme falls back
   to Graphite and resets `settings.theme`; built-in ids always resolve as built-ins.
-- Storage rules: `{ "version": 6, ... }`; atomic write (`<file>.tmp`, rotate a *valid*
+- Storage rules: `{ "version": 7, ... }`; atomic write (`<file>.tmp`, rotate a *valid*
   main to `.bak`, rename; one retry); load tolerates missing file and UTF-8 BOM; corrupt
   main moved to `.corrupt` (numbered) then `.bak` tried, else defaults; normalize on load.
-  A file whose `version` is greater than `SCHEMA_VERSION` (6) is treated as unusable: on
+  A file whose `version` is greater than `SCHEMA_VERSION` (7) is treated as unusable: on
   load it is quarantined to `.corrupt` (falling back to `.bak`/defaults), and on save it is
   quarantined instead of being overwritten or rotated over a good `.bak`.
-  Schema change = bump `SCHEMA_VERSION` + load old files: v1–v5 files load with defaults
+  Schema change = bump `SCHEMA_VERSION` + load old files: v1–v6 files load with defaults
   for fields added since (v3 added `pause_crossfade = true`, `track_crossfade = true`,
   default `ShortcutSettings`, playlist `name = scene` migration; v4 added
   `item_scale = "mid"`; v5 added `preview_device = None`, `preview_device_name = ""`,
-  `preview_volume = 0.5`; v6 added `output_device_selected = false`).
+  `preview_volume = 0.5`; v6 added `output_device_selected = false`; v7 added
+  `audio_route = "cable"`, `obs_install_path = null`).
 - **Cover cache**: `config/covers/` is a derived cache for real covers (not authoritative;
   safe to delete and regenerate). Files are `{hash16}-{size}.rgba` where the hash prefix
   depends only on the track source (all sizes share it); the cache is read before
@@ -477,7 +554,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   blocked, no frames consumed) with `frames_played` frozen; with `pause_crossfade` on
   (default) the output fades out over `scene_transition_ms` (`AudioCommand::FadePause`)
   and fades back in on resume (`FadeResume`); with it off or `ms == 0` the gate flips
-  instantly (`SetPaused`). Pause/resume never emits `TrackEnded`.
+  instantly (`SetPaused`). Pausing during an in-flight crossfade drops the pending swap and
+  replaces the transition with a fresh paused voice of the incoming track at its base offset
+  (`frames_played` reset), so pause/unpause position is correct even
+  with pause fade off; pausing just after the swap keeps the real base + frames (voice-token
+  position). Pause/resume never emits `TrackEnded`.
 - **On scene enter** (`on_enter`, per playlist; global default `Settings.default_on_enter`,
   default **fresh**):
   - `fresh`: start the next picked track (next in order / next from the bag) at 0.
@@ -506,6 +587,32 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   to the next track. `Seek`, device changes, failed-track skips and `Next`/`Prev` from a
   held paused voice replace immediately without a fade; a paused start ignores fades. Off
   or `ms == 0` = instant switch. A replaced voice never emits `TrackEnded`.
+- **Audio route switching (`SetAudioRoute`):** persists `settings.audio_route`. A same-route
+  request is a no-op. Switching stops/joins the old sink and starts the new one; if a voice is
+  playing or held paused (including paused during a crossfade), the engine restarts that
+  track at its voice-token crossfade-safe position on the new sink (via the existing restart/seek path)
+  without changing playlist cursor/mode/`paused`, with no `TrackEnded` and no crossfade. A
+  paused voice stays paused at the same position. The same centralized position helper feeds
+  UI position, `Prev`/`Stop`/`TogglePause`, saved resume points and route/device switches.
+  Restart failures follow the failed-seek path. Changing the cable-only output device while
+  on the plugin route only remembers the endpoint and does not restart/interrupt the active
+  plugin voice; route changes and cable-route device changes still restart at the
+  crossfade-safe position. Plugin route keeps playing silently if
+  OBS/plugin is absent or disconnects (no stop, no `DeviceError`, no route switch); no silent
+  fallback to VB-Cable or speakers — switching back to VB-Cable is an explicit user choice.
+- **Plugin link visibility & notices (plugin route):** on `audio_route = obs_plugin`, the
+  transport bar shows a compact chip only when the link is not `Connected` (`Plugin link:
+  waiting` / `Plugin link: incompatible` / `Plugin link: error`; no "no audio flow"/idle
+  arm — `stats.streaming` is the app-state echo, not plugin flow), with full detail and a
+  single click instruction in its tooltip and click opening Settings → OBS; chip hit height
+  is at least 24 px (`Heights::BUTTON_SM`, currently 26 px). The status-bar audio
+  indicator/text reflects plugin link state for the same non-Connected states. During
+  active playback on the plugin route the engine publishes one Warning notice per
+  Connected → unhealthy drop (`OBS plugin link lost — OBS is not receiving audio`, or
+  incompatible/error variants with detail) and Info `OBS plugin reconnected — OBS is
+  receiving audio` on reconnect; switching `audio_route` onto `ObsPlugin` while a voice
+  is active and the link is already unhealthy (Listening/Incompatible/Error) emits the same
+  Warning once; same-route/idle/cable route emits no link notice.
 - **Library preview** (independent of OBS/main playback): a plain click or Enter/Space
   activation on a Library track selects only it and sends `PreviewTrack(id)`; Ctrl/Cmd/Shift
   multi-selection only changes the selection and never starts or stops a preview. Preview
@@ -605,14 +712,35 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 
 ## 7. OBS source setup
 
-- "Set up OBS source" (`SetupSource`) is idempotent: ensure a `wasapi_input_capture` input
+- "Set up OBS source" (`SetupSource { route }` targets the `audio_route` selected when
+  clicked) is idempotent. **VB-Cable route:** ensure a `wasapi_input_capture` input
   named `settings.obs_source_name` exists (create it if absent) with `device_id` set to the
   `CABLE Output` capture endpoint id (from `audio::find_capture_device`), set its monitor
   type to `OBS_MONITORING_TYPE_NONE`, and make sure it is an **enabled** scene item in
   **every** scene (OBS only mixes sources present in the active scene). An existing item
   that is disabled is re-enabled with `SetSceneItemEnabled`; the result summary reports
   added, re-enabled and already-present counts and any failures. "Already exists" errors are
-  treated as success. Result message goes to `obs.setup_message` + log.
+  treated as success. Result message goes to `obs.setup_message` + log and through the
+  engine notice/toast path (Success on ok, Warning on failure). **Set up OBS source** is
+  disabled while OBS is offline (`OBS is offline — reconnect first`); Settings → OBS
+  renders `obs.setup_message` in the top status card under the quick actions, and
+  `obs.setup_message` is cleared on route change, OBS disconnect, and fresh connect/session
+  so it only reflects the current state/route (SetupResult notices remain Success/Warning).
+- **OBS plugin route:** derive the source name `"<cable source name> (Direct)"` (from
+  normalized `settings.obs_source_name`, default **Scene Music (Direct)**). Call
+  `GetInputKindList` and look for the unversioned kind `obs_music_manager_source`; if
+  missing, fail with an actionable message naming the install paths
+  (`C:\ProgramData\obs-studio\plugins\obs-music-manager\`, portable
+  `<OBS folder>\plugins\obs-music-manager\`), Settings → OBS **Install / Upgrade plugin for
+  OBS**, and restart, without modifying scenes. If a plugin input already exists, reuse it
+  (prefer the exact derived name, else the first sorted by name); if the derived name exists
+  with another kind, report the collision error and change nothing. Otherwise `CreateInput`
+  `obs_music_manager_source` with the derived name in the current program scene, enabled, no
+  input settings. Set monitor type NONE best effort and ensure an enabled scene item in every
+  scene (re-enabling disabled items via `SetSceneItemEnabled`), reporting counts/failures;
+  never modify or remove the VB-Cable input or its scene items. The explicit
+  **Set up OBS source** click is the only place OBS scenes are modified (never on route
+  change or scene collection change). Result messages name the route.
 - `Connected { version }` carries the **obs-websocket** version from the WebSocket Hello
   frame (not the OBS Studio version): the status bar shows `OBS connected · WebSocket
   {version}`, Settings → OBS shows `Connected to OBS (WebSocket {version})`, and the Log
@@ -621,6 +749,132 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - OBS config change (host/port/password/source name) triggers a fresh `Connect`.
 - Scene discovery (`Scenes` / `CurrentScene` events) drives playlist auto-creation: every
   discovered scene gets its one playlist (§4, §5).
+
+### 7.1 OBS plugin (direct audio) lifecycle
+
+- **Manual trigger only — no auto-install/auto-upgrade.** Discovery, install, upgrade,
+  cleanup and uninstall start only from explicit Settings → OBS actions:
+  `Command::InstallOrUpdatePlugin` (**Install / Upgrade plugin for OBS**),
+  `Command::UninstallPlugin` (after **Uninstall plugin?** confirmation, button
+  **Uninstall plugin**), and `Command::RestartObsForPlugin` (**Restart OBS now** to finish
+  a staged update). `SetObsInstallPath` (validated **Choose OBS folder…**) only stores the
+  path. Nothing installs or upgrades because OBS is detected, the app starts, the route
+  changes or an old plugin handshakes. Staged/deferred actions are remembered in
+  `<config>/plugin-pending.json` (§ Staging below); automatic completion at app startup or
+  after OBS exits only honors that marker and only when no elevation is needed — it never
+  triggers a UAC prompt automatically; if access is denied the action stays pending with
+  its marker/staging and `NeedsElevation` until the user clicks **Install / Upgrade plugin
+  for OBS** or **Restart OBS now**. Duplicate queued explicit action commands
+  (Install/Upgrade/Restart/Uninstall) are coalesced after an explicit action (no double OBS
+  close/relaunch or spurious toast). `NeedsElevation` guidance is action-aware: pending
+  Uninstall → click **Uninstall plugin** (or **Restart OBS now** if enabled); pending
+  Install/Upgrade → Install/Upgrade wording; pending None → generic retry the action you
+  clicked (never auto-finishes).
+- **Discovery (`omm-plugin-install` worker):** read-only scan of running `obs64.exe`
+  image paths, Windows uninstall registry entries, default
+  `%ProgramFiles%\obs-studio\bin\64bit\obs64.exe`, and persisted `settings.obs_install_path`;
+  validate the OBS 33+ folder/`obs64.exe` and version; classify Regular (target
+  `C:\ProgramData\obs-studio\plugins\obs-music-manager\`) vs Portable (target
+  `<OBS folder>\plugins\obs-music-manager\`). The regular ProgramData target is always
+  included in `PluginInstallView.targets` even when no supported OBS install is discovered
+  (presence = target DLL present), so Uninstall cleanup works for leftover ProgramData
+  files; Uninstall is enabled for a present target even with an empty OBS list. An
+  invalid/rejected user folder keeps the raw
+  path in `PluginInstallView.selected_obs_path = Some(raw)`, sets `state = Error` and
+  `detail = "Invalid OBS folder: <path> — <reason>"`, and stays across scans/context updates
+  until changed/cleared; the UI marks it `(not valid)`, disables Install with
+  use-automatic/choose-valid guidance and offers **Use automatic discovery**
+  (`SetObsInstallPath(None)`); a valid/cleared folder resets automatic-apply blocking. An
+  explicit `InstallOrUpdate` clears the stale path-error override and falls back to the
+  discovered/previous valid target (it does not keep showing `Invalid OBS folder` after a
+  successful install). `NoHandshake` detail is exactly `Plugin files are installed — click
+  Set up OBS source to add it (or restart OBS to load the plugin).` OBS
+  `ObsState.streaming`/`recording` are fed by `ObsEvent::Activity`: the initial query runs
+  before `Connected` is emitted (event order `Activity → Connected → Scenes`), then polls
+  every 500 ms while connected; timeout/generic failures retain the last known
+  streaming/recording value (so an active OBS never briefly looks idle); 204
+  (`UnknownRequestType`) disables that request and forces its value false.
+- **Bundled payload:** `plugin\` beside the app exe containing exactly
+  `obs-music-manager.dll`, `LICENSE`, `README.txt` (regular non-empty files; missing/extra/
+  reparse rejected before any write). Expected plugin version 0.1.0 and protocol 1 are
+  compiled into the app; there are **no SHA-256, manifest or hash checks**.
+- **Version truth:** the plugin's spoken `HELLO` version/protocol is the installed-version
+  truth. Equal version + protocol 1 → current; older spoken version/protocol → outdated
+  (AUDIO not allowed, install/upgrade offered); newer protocol-1 version → compatible and
+  kept (never downgraded); other protocol → incompatible (AUDIO refused, update-app
+  message); older/outdated handshake never auto-upgrades. Audio is allowed only for
+  protocol 1 with spoken version ≥ expected.
+- **Staging/apply/rollback/uninstall:** stage payload under
+  `config/plugin-staging/0.1.0/` when needed; backups under `config/plugin-backup/`; apply
+  only when OBS is not running (or after the consented graceful restart) using temp →
+  backup → atomic move; roll back to the old state on any failure; clean exact app-owned
+  legacy copies (`obs-music-manager.dll`/owned data folders under the old OBS plugin paths)
+  during install/upgrade/uninstall. Uninstall removes only owned files/staging/legacy copies
+  and never touches OBS scenes, sources or config. **Pending marker:** every staged/deferred
+  action writes `<config>/plugin-pending.json` (`{ "action": "install"|"upgrade"|
+  "uninstall", "version": "0.1.0" }`, atomic tmp+rename) outside staging; `version` is
+  required and must equal `0.1.0`, and a corrupt, version-mismatched or unknown-action marker
+  is ignored, removed once and logged. Scheduling a pending Uninstall clears staging so a
+  superseded install cannot auto-apply after restart. Startup/after OBS exits, and
+  `RestartObs` (which can complete a pending Uninstall even when no supported OBS install is
+  found), only auto-apply the action recorded in that marker, directly and only without
+  elevation (staged install/upgrade or pending uninstall cleanup); access denied keeps the
+  pending state/marker/staging plus `NeedsElevation` until an explicit click and never
+  triggers UAC automatically.
+- **Running-OBS guards:** never replace a loaded DLL in place and never force-kill OBS.
+  If OBS is connected and idle, an explicit install/upgrade/uninstall click may gracefully
+  close OBS (`WM_CLOSE`, wait ≤15 s), apply, and relaunch the same exe (command line
+  preserved when readable); timeout/failure aborts without killing. If OBS is streaming or
+  recording, defer without prompting/closing (`UpdateDeferred`); if streaming state is
+  unknown/disconnected, do not close OBS — stage/mark `RestartRequired` and offer
+  **Restart OBS now**. **Restart OBS now** is enabled for a pending action even while OBS
+  is offline (the worker applies/completes the pending change, with elevation if needed);
+  it is blocked while the installer is `Working` or OBS is connected and streaming/
+  recording, and hidden while `Working` (including `Working` with a pending action).
+  Pending staged work can be finished by clicking **Restart OBS now**, or may apply itself
+  at startup/after OBS exits only when recorded in `plugin-pending.json` and no elevation
+  is needed (never auto-UAC; denied access stays pending with marker/staging until an
+  explicit click).
+- **UAC helper:** if a direct write is denied (ProgramData/Program Files), launch
+  `obs-music-manager.exe --plugin-helper <install|upgrade|uninstall> <obs-folder>
+  <payload-dir> [config-dir]` elevated (`runas`). Dispatch happens at the very start of
+  `main` before core/UI/single-instance; the app always passes its config dir as the
+  optional 4th argument so the elevated helper's log/backups/staging validation use the
+  app's config dir even with a custom `OMM_CONFIG_DIR`; `spawn` absolutizes/normalizes a
+  relative `OMM_CONFIG_DIR` (and the helper default config dir) so the elevated helper
+  always receives an absolute path; the 3-argument manual form works with the default
+  config dir. The helper re-validates the fixed op, validated OBS 33+
+  folder, config dir (absolute, no `..`, no reparse), app-owned payload folder (or staging),
+  and targets strictly inside the allowed ProgramData or `<obs folder>\plugins` roots
+  (normalized, no `..`/reparse escapes); no hashes. Windows argument quoting doubles
+  trailing backslashes in paths/roots (e.g. config dir `C:\cfg\`). Elevated `uninstall`
+  does not require the payload folder (payload argument ignored; root/target/reparse
+  validation kept). Only
+  a cancelled UAC prompt is `NeedsElevation`; helper validation/I/O failures surface as
+  `Error` with the helper log path (`<config>/plugin-helper.log`). The app re-scans files
+  after the helper returns and verifies the handshake on the next start.
+- **Status views:** `Snapshot.plugin_link` (`PluginLinkState::{Listening, Connected,
+  Incompatible, Error}`, spoken version/protocol/OBS version, detail, stats) and
+  `Snapshot.plugin_install` (`PluginInstallState::{Idle, Working, Missing, NoHandshake,
+  Current, Outdated, NewerCompatible, Incompatible, RestartRequired, UpdateDeferred,
+  NeedsElevation, UnsupportedObs, Error}`, discovered OBS rows, `selected_obs_path`,
+  `bundled_plugin_version`, `detail`, `targets`, `pending`). `selected_obs_path` may hold
+  the raw invalid/rejected path with `state = Error` and the `Invalid OBS folder: …` detail
+  above. The UI reuses `crate::plugin::PROTOCOL_VERSION` (no local duplicate) and compares
+  link versions with `crate::plugin::compare_spoken_version`; protocol mismatch reads
+  `Plugin protocol {p} is incompatible — update Obs Music Manager.` (or `Plugin protocol
+  unknown is incompatible — update Obs Music Manager.` when protocol is omitted), while
+  an unrecognised/empty protocol-1 spoken version reads `Plugin reports an unrecognised
+  version — reinstall or update the plugin.` Transitions and results log; worker events
+  surface as generic notices/toasts.
+- **Release packaging:** `.github/workflows/release.yml` (tag `v*`) checks tag/version and
+  plugin version constants, builds the release exe and the plugin DLL (`plugin\build.ps1
+  -StubObsImportLib`, CTest 2/2), then `scripts/package-release.ps1` produces
+  `dist\obs-music-manager-<version>-windows-x64.zip` (exe, `README.md`,
+  `THIRD_PARTY_NOTICES.md`, `plugin\obs-music-manager.dll`, `plugin\LICENSE`,
+  `plugin\README.txt`) and `dist\obs-music-manager-plugin-<version>.zip`
+  (`obs-music-manager\obs-music-manager.dll`, `LICENSE`, `README.txt`), publishing both as
+  assets on the GitHub Release.
 
 ## 8. UI requirements
 
@@ -780,7 +1034,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   behaves disabled in the offline/empty state; active playlists behave normally. No paused
   badge. When `playback.last_error` is set, the
   error chip shows "Playback error" with the full text in its tooltip/aria label and opens
-  the Log on click or Enter/Space.
+  the Log on click or Enter/Space. On the plugin route, when the link is not `Connected`
+  (`Plugin link: waiting` / `Plugin link: incompatible` / `Plugin link: error`) a compact
+  chip shows with full detail and a single click instruction in its tooltip and click →
+  Settings → OBS; its hit height is at least 24 px (`Heights::BUTTON_SM`, 26 px); it stays
+  hidden when connected or on the cable route.
 - **Toasts**: transient notifications float at the top-right below the titlebar,
   responsive up to 560 px wide, wrapping long text without overflowing at 960 px, dismissed
   by click or the close button. Kinds: Success 3.2 s (check icon, accent), Info 4.5 s
@@ -843,10 +1101,61 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   level keys are never shown; the Log dialog still renders uppercase level labels), Log
   button (dialog titled "Log" with the last ~200 lines, padded body, full lines wrap), Settings button. While
   connected the OBS status reads `OBS connected · WebSocket {version}` — the obs-websocket
-  version from the Hello frame, not the OBS Studio version. The
+  version from the Hello frame, not the OBS Studio version. On the plugin route the audio
+  indicator/text reflects plugin link state for the non-Connected states (e.g. `plugin
+  link waiting/incompatible/error`; no idle/no-flow indicator since `stats.streaming` is
+  app-state echo); the cable route keeps device health. The
   status button, dialog title and Help all call it the Log.
+- **Settings → OBS plugin route controls (F-01):** an **Audio route** card with two radio
+  rows — **VB-Cable (default)** (`obs-route-cable`) and **OBS plugin (direct)**
+  (`obs-route-plugin`) — applying immediately via `SetAudioRoute` (optimistic overlay);
+  a **Plugin link status** card showing the handshake state (e.g. "Waiting for OBS plugin",
+  "Plugin connected (v0.1.0) — audio route: OBS plugin (direct)", older/newer/incompatible/
+  missing-plugin guidance) plus live buffered/underrun/overflow/sent/dropped stats when
+  connected; an **OBS plugin (direct audio)** install card with bundled version (0.1.0,
+  GPL-2.0-or-later, protocol 1), discovered OBS rows (path, version, Regular/Portable,
+  Running pill), selected OBS folder (invalid/rejected: `(not valid)` next to the raw path
+  plus **Use automatic discovery** (`obs-plugin-clear-folder`, sends
+  `SetObsInstallPath(None)`)), **Choose OBS folder…** (native folder picker, `obs-install`,
+  validated with inline error, saved as `obs_install_path`), install status/detail callout
+  (missing, no handshake, current, outdated, newer compatible, incompatible, restart
+  required, update deferred, needs administrator permission, OBS 33+ required, error),
+  **Install / Upgrade plugin for OBS** (`obs-plugin-install`, explicit trigger only),
+  **Uninstall plugin** (`obs-plugin-uninstall`, opens confirmation `Uninstall plugin?` /
+  **Uninstall plugin**; enabled for a present target even with an empty OBS list),
+  **Restart OBS now** (`obs-plugin-restart-obs`, hidden while `Working` including
+  `Working`+pending; enabled for a pending action even offline, blocked while `Working` or
+  while OBS is connected and streaming/recording), and a pending-action line. Settings → OBS order: connected keeps status + quick actions
+  (Reconnect, Refresh scenes, Set up OBS source) → Audio route → Plugin link → OBS plugin
+  install → fields; disconnected renders connection fields immediately after status (then
+  route → link → install). Invalid-folder remediation (Choose OBS folder… / Use automatic
+  discovery) is inline within the first viewport at both sizes; first-viewport visibility is
+  asserted for `obs-setup-source` and `obs-plugin-install` at both sizes. The install card
+  shows `Bundled plugin v0.1.0`, reduces repeated pending/restart detail, keeps the
+  password field accessible name verified via the labelled outer `obs-password` wrapper
+  plus descendant `password-input` role (Rune redacts secure node internals in headless
+  trees), and reuses `crate::plugin::PROTOCOL_VERSION` and
+  `crate::plugin::compare_spoken_version` (no local duplicate SemVer/protocol parser).
+  Protocol mismatch reads `Plugin protocol {p} is incompatible — update Obs Music
+  Manager.` (or `Plugin protocol unknown is incompatible — update Obs Music Manager.`),
+  while an unrecognised/empty protocol-1 version reads `Plugin reports an unrecognised
+  version — reinstall or update the plugin.` NoHandshake suppresses the inline note
+  (link/detail already guide to Set up OBS source). Fixtures: `demo-settings` is a clean
+  disconnected first-run (no error, valid non-running OBS detection, fields after status at
+  both sizes; connected assertions use `demo-settings-obs`); `demo-setup-message` is a
+  coherent plugin-route setup result (audio_route = obs_plugin, Connected v0.1.0/protocol
+  1, Current install, running OBS/target); `demo-plugin-working` has `pending: Some(Upgrade)`
+  and hides Restart OBS now. Demo scenes include `demo-settings`, `demo-settings-obs`,
+  `demo-settings-audio-plugin`, `demo-setup-message`, `demo-plugin-route-offline`,
+  `demo-plugin-connected`, `demo-plugin-upgrade`, `demo-plugin-elevation`,
+  `demo-plugin-deferred`, `demo-plugin-error`, `demo-plugin-rejected`,
+  `demo-plugin-incompatible`, `demo-plugin-working`, `demo-plugin-outdated`,
+  `demo-plugin-nohandshake`, `demo-plugin-unsupported`, `demo-plugin-selected-folder`,
+  `demo-confirm-uninstall-plugin`; UI smoke current 35 scenes / 70 runs (list in
+  `scripts/ui-smoke.ps1`).
 - **Settings**: tabs OBS (host, port, masked password, source name, status, Reconnect,
-  Refresh scenes — disabled while OBS is offline, Set up OBS source + result, setup hints),
+  Refresh scenes — disabled while OBS is offline, Set up OBS source + result, setup hints,
+  audio route + plugin link/install cards above),
   Audio (output device picker loaded lazily when the Audio tab opens or **Refresh devices** is
   pressed, via the worker `audio::list_output_devices()` + Windows default, volume — the
   picker's selected output device includes Windows default; changing it is an explicit
@@ -856,7 +1165,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   (`settings-preview-device`; System default + output devices, persisted as `preview_device` /
   `preview_device_name`; changing it stops an active preview) and a preview volume slider
   (`settings-preview-volume-slider`, 0–100%, default 50%, live via `SetPreviewVolume` and
-  persisted as `preview_volume`), routing note clarifying previews never use the OBS cable),
+  persisted as `preview_volume`), routing note clarifying the output device picker applies
+  to the VB-Cable route only (`audio-route-note`; on the plugin route main playback does not
+  use it) and previews never use the OBS cable/plugin),
   Playback (default on-enter as interactive radio
   rows — click or Enter/Space; arrow keys move between choices; Cut/Crossfade + shared
   duration slider 0–2000 ms, default 500 ms; **Play / Pause** crossfade switch and **Track
@@ -911,7 +1222,15 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   license texts live in each package's repository (the file is a summary table, not bundled
   license texts) and stays in sync with `Cargo.lock`. (The app version/repo card sits above
   the credits card.)
-- **Help/Guide**: OBS WebSocket setup, cable routing + OBS Monitor instructions, adding
+- **Help/Guide**: OBS WebSocket setup with intro wording that the app only changes OBS when
+  the user clicks **Set up OBS source**, **Install / Upgrade plugin for OBS**, confirms
+  **Uninstall plugin**, or clicks **Restart OBS now**, cable
+  routing + OBS Monitor instructions, **OBS plugin (direct audio)** (manual-only Install /
+  Upgrade button, UAC prompt, running-OBS restart/defer behavior, install locations,
+  portable **Choose OBS folder…**, invalid-folder `(not valid)` / **Use automatic
+  discovery**, version handshake, manual copy fallback, Uninstall, route/source setup, when
+  to keep VB-Cable),
+  adding
   music (files + folders + drag/drop + YouTube/yt-dlp, auto-install, durations/seek),
   one playlist per scene & scene/pause/track crossfades, groups/multi-select, selection
   clearing, Library preview (device/volume behavior and stopping), unavailable-file
@@ -945,7 +1264,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 
 ## 9. Post-MVP
 
-See `docs/BACKLOG.md`: F-01 native OBS source plugin, F-24 per-track + per-scene volume
+See `docs/BACKLOG.md`: F-01 native OBS source plugin (landed 2026-12-23 as the optional
+direct route; VB-Cable default), F-24 per-track + per-scene volume
 (spec in `docs/BACKLOG.md` §4), F-12/F-13 Streamer.bot integration + local control HTTP
 API, and the rest. Delivered from the backlog into the MVP: F-03 configurable keyboard
 shortcuts (all app bindings in File → Keyboard shortcuts; runtime-registered global
@@ -1016,9 +1336,15 @@ CREDIT-based flow control for runs up to 300 s, requiring at least one matching 
 (750 ms wait at the end) and exiting non-zero on a missing/mismatched `PONG`, plugin
 `ERROR`, credit/timeout, write or reader failure. CI has a separate `plugin` job (OBS
 33.0.3 headers + stub `obs.lib`; builds DLL, tone client, host tests and pipe integration
-test; runs CTest's 2 tests). Phases 1–4 (app `PluginSink`/IPC server, route UI and OBS
-setup, app-managed installer, hardening/E2E) are still pending; the app plays only through
-the cable route.
+test; runs CTest's 2 tests). **Phases 1–4 landed 2026-12-23:** app-side named-pipe server
+and `PluginSink` route (`audio_route` default `cable`, explicit `obs_plugin`; schema v7
+adds `audio_route`/`obs_install_path`), route switching restarts at the saved position, OBS
+plugin source setup (`"<source name> (Direct)"`, enabled in every scene, monitoring NONE),
+manual installer worker `omm-plugin-install` + UAC helper `--plugin-helper` (staging under
+`config/plugin-staging/0.1.0/`, backups under `config/plugin-backup/`, spoken HELLO version
+0.1.0/protocol 1 as truth, no hashes), Settings → OBS route/link/install UI and Help, and
+release packaging of both the app zip with `plugin\` payload and a standalone plugin zip
+(see §7.1, §8, §10).
 
 The second Critic-fix round delivered: fade-safe source cancellation (outgoing sources keep
 decoding for the whole fade via deferred cancellation with a 50 ms guard, flushed
@@ -1045,14 +1371,15 @@ Feature work follows the playbook in that file.
 
 | Decision | Detail |
 | --- | --- |
-| Audio transport | VB-Cable for the MVP; native OBS source plugin afterwards (F-01) behind the audio sink. Phase 0 proof delivered 2026-12-22 in separate GPL-2.0-or-later `plugin/` (verified E2E on OBS 33.0.3, not wired into the app); Phases 1–4 pending. Phase 0 CTest runs 2 tests: `plugin_tests` (1175 checks) and `plugin_pipe_tests` (4 pipe integration scenarios: valid handshake/credit/PONG exits 0; missing PONG, wrong nonce, plugin ERROR exit non-zero; private `OMM_PIPE_NAME` pipe, no OBS). The handshake is app-first: the app/server creates the pipe and must send its app `HELLO` first; the plugin client rejects any non-`HELLO` first frame, validates the app `HELLO`, then sends plugin `HELLO`, `CREDIT(8)`, periodic `STATUS` and answers `PING` with `PONG`. `plugin-tone.exe` requires at least one matching `PONG` (750 ms wait) and fails non-zero on missing/mismatched PONG, plugin ERROR, credit/timeout, write or reader failure; `OMM_PIPE_NAME` overrides the pipe name for tests |
+| Audio transport | Two explicit routes (`settings.audio_route`, schema v7): **VB-Cable default** (`cable`: WASAPI `CABLE Input` → OBS Audio Input Capture `Scene Music` on `CABLE Output`) and **OBS plugin (direct)** (`obs_plugin`: `PluginSink` → named pipe `\\.\pipe\obs-music-manager-audio-v1` → separate GPL-2.0-or-later OBS source plugin in `plugin/`, source id `obs_music_manager_source`, display `Obs Music Manager (Direct)`, version 0.1.0, protocol 1, 48 kHz stereo f32 PCM, `AUDIO` payload 3860 B). No silent fallback between routes or to speakers. Route switch restarts the active voice at its crossfade-safe position on the new sink, preserving playlist state/paused; pausing during an in-flight crossfade replaces the pending transition with a fresh paused voice at the incoming track's base offset (frames reset) so pause/unpause position is correct even with pause fade off; link loss never stops playback/errors/auto-switches. Plugin server construction/thread-spawn failure degrades to an Error view + safe no-op handle; rejected-handshake states reset to Listening only after a quiet period with no rejected handshake (default 1.5 s `ServerConfig::reject_quiet_period`) so a retrying-every-1s plugin keeps Incompatible/Error visible without flicker/log spam (valid handshake overrides). SetupResult goes through engine notices (Success ok / Warning failure) plus obs.setup_message/log; obs.setup_message is cleared on route change, OBS disconnect and fresh connect/session; Set up OBS source is disabled offline (`OBS is offline — reconnect first`). On plugin route transport/status show a compact chip/state only for non-Connected links (waiting/incompatible/error; no no-audio-flow/idle arm because stats.streaming is app-state echo), chip hit >= 24 px (`Heights::BUTTON_SM` 26 px) with single click instruction + click → Settings → OBS; active-playback drops and switching route onto ObsPlugin with active voice + already-unhealthy link publish one Warning notice (`OBS plugin link lost — OBS is not receiving audio` or variants) then Info `OBS plugin reconnected — OBS is receiving audio` on reconnect (same-route/idle/cable silent). Position uses voice-token truth: mixer current_voice_token (Play sets new token incl. paused load, Transition keeps old token during fade and switches at actual swap, drop/stop/end/device error clears to 0, paused retains token), engine swap_pending_for = mixer token != current voice token, elapsed 0 while differing else frames_ms; wall-clock deadline heuristic removed. Plugin is shipped separately (payload folder `plugin\` beside the app exe + standalone plugin zip), never linked into the MIT exe. Phase 0 proof 2026-12-22 (portable OBS 33.0.3, 26 ms plugin-internal latency, 440 Hz tone recorded); CTest runs 2 tests: `plugin_tests` (1175 checks) and `plugin_pipe_tests` (4 scenarios: valid handshake/credit/PONG exits 0; missing PONG, wrong nonce, plugin ERROR exit non-zero; private `OMM_PIPE_NAME` pipe, no OBS). Handshake is app-first: app/server creates the pipe and sends app `HELLO` first; plugin rejects a non-`HELLO` first frame, validates app `HELLO`, then sends plugin `HELLO`, `CREDIT(8)`, periodic `STATUS` and answers `PING` with `PONG`; `plugin-tone.exe` requires a matching `PONG` (750 ms wait) and fails non-zero on missing/mismatched PONG, plugin ERROR, credit/timeout, write or reader failure; `OMM_PIPE_NAME` overrides the pipe name for tests |
+| OBS plugin install & route (F-01) | **Manual trigger only** for discovery and new installs/upgrades — no auto-install/auto-upgrade on detection, startup, route change or handshake, and no `plugin_auto_install` setting: Settings → OBS **Install / Upgrade plugin for OBS** (`Command::InstallOrUpdatePlugin`), **Choose OBS folder…** (`SetObsInstallPath`, validated OBS 33+ folder; invalid/rejected keeps raw `selected_obs_path` + `Error` + `Invalid OBS folder: <path> — <reason>` across scans, UI shows `(not valid)` + **Use automatic discovery** = `SetObsInstallPath(None)` and disables Install with use-automatic/choose-valid guidance; an explicit `InstallOrUpdate` clears the stale path-error override and falls back to the discovered/previous valid target; valid/cleared resets auto-apply blocking), confirmed **Uninstall plugin** (`UninstallPlugin`) and **Restart OBS now** (`RestartObsForPlugin`, only while a staged action is pending and OBS is connected+idle). Staged/deferred actions write `<config>/plugin-pending.json` (`action` install/upgrade/uninstall + required `version` 0.1.0, atomic); corrupt/version-mismatched/unknown-action markers are ignored, removed once and logged; scheduling pending Uninstall clears staging so a superseded install cannot apply later. Startup/after OBS exits (and `RestartObs`, which can complete a pending Uninstall even when no supported OBS install is found) auto-apply only the marker action, directly and only without elevation (staged install/upgrade or pending uninstall cleanup); never triggers UAC automatically (access denied keeps pending/marker/staging + `NeedsElevation` until explicit click). `NoHandshake` detail is "Plugin files are installed — click Set up OBS source to add it (or restart OBS to load the plugin)." Regular OBS target `C:\ProgramData\obs-studio\plugins\obs-music-manager\` (always present in PluginInstallView.targets when the target DLL exists, even with no supported OBS discovered, so Uninstall cleanup works for leftover files; Uninstall enabled when present even with empty OBS list), portable `<OBS folder>\plugins\obs-music-manager\`; payload `plugin\` beside the exe = exactly `obs-music-manager.dll` + `LICENSE` + `README.txt`; staging `config/plugin-staging/0.1.0/`, backups `config/plugin-backup/`, helper log `config/plugin-helper.log`; atomic apply with rollback, legacy owned-copy cleanup, uninstall leaves OBS scenes/config untouched. Spoken HELLO version is the installed-version truth (0.1.0, protocol 1); no SHA-256/manifest checks; equal = current, older = outdated (AUDIO refused), newer protocol-1 = compatible/kept, other protocol = incompatible. Running OBS is never force-killed; graceful WM_CLOSE (≤15 s) + relaunch only from an explicit click while connected+idle; streaming/recording defers updates; unknown state does not close OBS; `ObsEvent::Activity` initial query runs before `Connected` is emitted (event order `Activity → Connected → Scenes`), polls every 500 ms while connected, timeout/generic failure retains last-known streaming/recording, and 204 disables that request/forces false. UAC helper `obs-music-manager.exe --plugin-helper <install|upgrade|uninstall> <obs-folder> <payload-dir> [config-dir]` dispatched at the very start of `main`; the app always passes its config dir (custom `OMM_CONFIG_DIR` supported), relative `OMM_CONFIG_DIR` and helper default config dir are absolutized/normalized so the elevated helper gets an absolute path, the 3-arg manual form uses the default config dir, and the config dir is validated absolute/no `..`/no reparse; the helper re-validates args/roots/payload itself; elevated uninstall does not require the payload folder (arg ignored, root/target/reparse checks kept); helper validation/IO failures surface as `Error` with the helper log path, only UAC cancel is `NeedsElevation`. `SetupSource { route }` plugin path reuses/creates `"<source name> (Direct)"` (default `Scene Music (Direct)`, kind `obs_music_manager_source`), enabled in every scene, monitoring NONE best effort, cable input untouched. Crossfade-safe engine position helper (`position_of`/`current_position_ms`) feeds UI position, Prev/Stop/Pause, saved resume points and route/device switches. Release workflow builds the plugin DLL and publishes `obs-music-manager-<version>-windows-x64.zip` (with `plugin\` payload) + `obs-music-manager-plugin-<version>.zip` (`obs-music-manager\` folder). NeedsElevation guidance is action-aware (pending Uninstall → Uninstall plugin or Restart OBS now if enabled; pending Install/Upgrade → Install/Upgrade wording; pending None → generic retry the action you clicked; never auto-finishes). Restart OBS now is enabled for a pending action even with OBS offline (worker applies/completes pending change, elevation if needed), blocked while Working or while OBS is connected and streaming/recording, and hidden while Working (including Working+pending). Duplicate queued explicit action commands (Install/Upgrade/Restart/Uninstall) are coalesced after an explicit action (no double close/relaunch or spurious toast). Helper argument quoting doubles trailing backslashes in paths/roots (e.g. config dir `C:\cfg\`). UI uses `crate::plugin::PROTOCOL_VERSION` and `crate::plugin::compare_spoken_version` (no local duplicate); protocol mismatch message is `Plugin protocol {p} is incompatible — update Obs Music Manager.` (or `Plugin protocol unknown is incompatible — update Obs Music Manager.`) while an unrecognised/empty protocol-1 version says `Plugin reports an unrecognised version — reinstall or update the plugin.`; the install card shows `Bundled plugin v0.1.0`, reduces repeated pending/restart detail, keeps the password accessible name on its outer labelled wrapper (`obs-password`) plus descendant `password-input` role, and shows invalid-folder remediation inline in the first viewport; disconnected renders fields immediately after status while connected keeps status → route → link → install → fields; fixtures: demo-settings clean disconnected first-run, demo-setup-message coherent plugin-route result, demo-plugin-working pending Upgrade hiding Restart OBS now; NoHandshake suppresses inline note |
 | OBS link & setup | `Connected` version is the **obs-websocket** version from the WebSocket Hello frame (not the OBS Studio version): status bar `OBS connected · WebSocket {version}`, Settings → OBS and Log `Connected to OBS (WebSocket {version})`, demo log `Connected to OBS (WebSocket 5.5.0)`; `SetupSource` ensures `Scene Music` is an **enabled** scene item in every scene, re-enabling an existing disabled item with `SetSceneItemEnabled` and reporting added/re-enabled/present counts + failures; `Disconnected` clears `obs.scenes`/`obs.current_scene` (stale scene cards and false LIVE badge disappear) while playback/`live_scene` continue, and reconnect repopulates |
-| Output device selection | Fresh/default settings (`output_device_selected: false`, `output_device: None`) auto-select the CABLE render endpoint when present; changing the output device in Settings → Audio marks `output_device_selected: true` (including choosing Windows default `None`) and persists across restarts; settings echoes/unrelated edits keep the flag; output must never fall back to speakers when a cable exists; schema v6 added `output_device_selected = false` (v1–v5 load with false) |
+| Output device selection | Fresh/default settings (`output_device_selected: false`, `output_device: None`) auto-select the CABLE render endpoint when present; changing the output device in Settings → Audio marks `output_device_selected: true` (including choosing Windows default `None`) and persists across restarts; settings echoes/unrelated edits keep the flag; output must never fall back to speakers when a cable exists; schema v6 added `output_device_selected = false` (v1–v5 load with false). Changing the cable-only output device while on the plugin route only remembers the endpoint without restarting/interrupting the active plugin voice; route changes and cable-route device changes restart at the crossfade-safe position |
 | One playlist per scene | Every OBS scene always has exactly one auto-created exclusive playlist (name = trimmed scene, never renamed; no rename path or command; Shuffle, default on-enter, empty, not paused); no create/delete/assign/unbind/rename UI; empty = silence; legacy unbound playlists dropped on load; normalization sets name = scene |
 | On scene enter | Per-playlist option with all three choices; default = fresh track |
 | Paused playlist | Stays paused across scene switches until the user unpauses; `Next`/`Prev` and unpause/Play clear `paused`, while `Stop` and `Seek` preserve it; held voice silent (not consumed), pause/resume never emits `TrackEnded` |
 | Scene-switch transition | `Crossfade` default 500 ms (range 0–2000 ms) with `Cut` option; sequential fade old out then new in; scene-switch choice applies to OBS scene switches; held paused outgoing voice is cut/dropped silently; duration shared with pause/track crossfades |
-| Pause & track crossfades | Round 3: `pause_crossfade` and `track_crossfade` toggles default on, share `scene_transition_ms` (default 500); pause fades out / resume fades in via gate fades; Next/Prev and playing-track removal fade old out then new in; a natural end only fades the next track in (the old voice already ended); Seek, device changes, failed-track skips and held-paused replacements stay instant; 0 ms or off = instant; sequential only. Outgoing source cancellation is deferred for the fade duration + 50 ms guard (`deferred_cancels`, processed on tick with `process_deferred_cancels`; tests use explicit deadlines, no sleeps) so the whole fade is audible; immediate replacement (`Play`), Stop/Cut/ms=0, Seek, device change, DeviceError, shutdown and Drop flush deferred cancels at once; Library preview cancellation stays immediate |
+| Pause & track crossfades | Round 3: `pause_crossfade` and `track_crossfade` toggles default on, share `scene_transition_ms` (default 500); pause fades out / resume fades in via gate fades; Next/Prev and playing-track removal fade old out then new in; a natural end only fades the next track in (the old voice already ended); Seek, device changes, failed-track skips and held-paused replacements stay instant; 0 ms or off = instant; sequential only. Outgoing source cancellation is deferred for the fade duration + 50 ms guard (`deferred_cancels`, processed on tick with `process_deferred_cancels`; tests use explicit deadlines, no sleeps) so the whole fade is audible; immediate replacement (`Play`), Stop/Cut/ms=0, Seek, device change, DeviceError, shutdown and Drop flush deferred cancels at once; Library preview cancellation stays immediate. Pausing during an in-flight crossfade replaces the pending transition with a fresh paused voice at the incoming track's base offset (drops pending swap, resets `frames_played`), so pause/unpause position is correct even with pause fade off; position uses voice-token truth: mixer `AudioHandle.current_voice_token` publishes the voice owning `frames_played` (Play sets new token incl. paused load; Transition keeps old token during fade then switches at actual swap; drop/stop/end/device error clears to 0; paused retains token), engine `swap_pending_for(cur)` = mixer token != current voice token, elapsed 0 while differing else `frames_ms()`; wall-clock deadline heuristic/field removed; pausing just after swap keeps real base+frames |
 | Mode & pause controls | Shuffle/Ordered toggle and Play/Pause (pause/resume — no separate paused toggle) live in the transport bar only (no paused badge — the play/pause icon conveys state); transport bottom row centers prev/play/stop/next; when no scene playlist is active the Shuffle/Ordered segment has no selected segment, both segments `State::Disabled`, `aria_disabled(true)` and no pick handler (visibly disabled, non-interactive offline/empty state) |
 | Library preview | Plain click or Enter/Space on a Library item selects it and toggles its preview: `PreviewTrack(id)` starts a separate, independent preview audio path (same stream-only decoder/source; preview audio events carry a preview mixer session id via `InternalEvent::PreviewAudio { session, event }`, `preview_audio_session` increments per fresh preview mixer and voice tokens reset to 0 per mixer, so stale events from an older mixer are ignored even if a token repeats) or `StopPreview` when that track is already previewing; Ctrl/Cmd/Shift selection never starts/stops preview; blank Library click/Esc clears selection and sends `StopPreview`; removing the previewed track stops it. Preview output defaults to Windows system default (`preview_device: None`), selectable in Settings → Audio (`settings-preview-device`, persisted with `preview_device_name`), and volume defaults to 50% (`preview_volume`, live `SetPreviewVolume`, persisted, finite clamped 0..=1). It never routes through the OBS cable and never pauses/stops/changes OBS/main playback; changing preview device stops an active preview. Preview workers/mixer are lazily spawned on first preview and shut down on stop/end/failure; missing local file/unknown track or decoder/device errors publish Warning notices (`"<title>" is unavailable: file not found on disk (<path>)`, `Preview failed...`, `Preview unavailable...`); `Snapshot.preview` exposes `PreviewView { track_id, title, state }`; commands `PreviewTrack`, `StopPreview`, `SetPreviewVolume` |
 | Unavailable files & playback failures | Missing local files are unplayable at pick time (`path.is_file()`) and skipped with log `Skipped N unavailable file(s) in playlist "<name>"`; when nothing is playable because local files are missing, Warning notice `Playlist "<name>" has nothing playable: N local file(s) not found on disk` (plain log otherwise). Decoder/source failure sets `playback.last_error`, logs and publishes Warning `Playback failed: "<title>": <message>`, and skips immediately (no fade) within a bounded retry limit; when all playable items fail in a row, playlist goes silent and Error notice reports `All tracks failed in playlist "<name>" (N consecutive failures)`; never retries endlessly |
@@ -1060,8 +1387,8 @@ Feature work follows the playbook in that file.
 | YouTube URLs | Single videos and playlist URLs (playlists expand at add time; pluralized notices, e.g. `Added 1 track from YouTube playlist "…"`); duplicate/already-resolving URLs and 0-new playlists publish Info notices, added tracks/playlists Success (UI does not pre-announce "queued"), failures Error; format MUST be AAC/MP4 only (`bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/best[ext=mp4][acodec^=mp4a]`, **no `/best` fallback**; Opus/WebM-only sources fail with `No AAC/MP4 audio stream is available for this video (Opus/WebM is not supported)`); yt-dlp dump-JSON/resolve calls are bounded by a timeout, killed on expiry with a readable timeout error; yt-dlp auto-installs from Settings → YouTube into `config/tools/yt-dlp.exe` (button **Install yt-dlp**, becomes **Reinstall yt-dlp** once installed), never bundled |
 | Covers | Lazy track art in Library and Scene Playlist (List small, Box large), local embedded/folder art or YouTube thumbnail; real covers cached under `config/covers/{hash16}-{size}.rgba` (source-only hash prefix shared by sizes; read from cache first; persists across restarts; corrupt regenerates); when no real cover exists the engine supplies a deterministic showcase gradient (`covers::showcase_cover_for_track`/`showcase_cover`: 8 styles, FNV-1a of normalized source identity + title, stable across restarts/eviction, generated on demand and never written to the disk cache; real art still checked/preferred); demo fixtures use the same shared generator in List and Box; `RemoveTrack` deletes a source's cached files when no remaining track shares the prefix; bounded memory caches (core ~64 oldest-first, UI viewport-driven LRU of 64 requested/pixel entries; per-panel `CoverVisibility { library, playlist }` updated by `.on_visible` / `.on_unmount`, wanted covers = visible selected-playlist items ∩ current playlist first then visible library display order, stale ids pruned; core re-emits cached/loaded covers on `RequestCover`); temporary loading placeholder |
 | List vs Box views | `library_view` and `playlist_view` (`List` default, `Box` cover cards), toggled in Settings → Appearance, persisted; Box cards use centered covers that fill the card content box with equal padding on all four sides (`COVER_GRID` 112 = `COVER_CARD_W` 124 − 2×`Space::SM` 6; Mid card 124×188, Large 155×235), outer card radius `Radius::XL`, inner cover radius `Radius::MD` (both panels), a fixed two-line title area, max 2 title lines, equal row heights and consistently aligned remove buttons; playing/selected items share the `track_widgets::track_surface` highlight (selection wins; no tiny indicator glyph) |
-| Item scaling | Round 4 (F-25): one universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, `#[serde(default)]`; introduced in v4, persisted in current schema v6; factors 0.85 / 1.0 / 1.25), shared by both panels; edited in Settings → Appearance via one segmented control (`settings-item-scale`, label "Item scale", choices Small / Mid / Large), applied immediately and persisted; scales item rows/cards, covers, titles, format tags, metadata/durations, pill heights, padding and gaps in Library and Scene Playlist (List & Box) together via `theme::ItemMetrics`; transport/panel chrome unchanged; demo scenes `demo-scaled` (Large), `demo-box-scaled` (Large), `demo-scaled-small` (Small) |
-| Storage schema | Schema v6 (`{ "version": 6, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1–v5 files load with defaults for fields added since (v4 added `item_scale = "mid"`; v5 added `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`; v6 added `output_device_selected = false`); a file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
+| Item scaling | Round 4 (F-25): one universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, `#[serde(default)]`; introduced in v4, persisted in current schema v7; factors 0.85 / 1.0 / 1.25), shared by both panels; edited in Settings → Appearance via one segmented control (`settings-item-scale`, label "Item scale", choices Small / Mid / Large), applied immediately and persisted; scales item rows/cards, covers, titles, format tags, metadata/durations, pill heights, padding and gaps in Library and Scene Playlist (List & Box) together via `theme::ItemMetrics`; transport/panel chrome unchanged; demo scenes `demo-scaled` (Large), `demo-box-scaled` (Large), `demo-scaled-small` (Small) |
+| Storage schema | Schema v7 (`{ "version": 7, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1–v6 files load with defaults for fields added since (v4 added `item_scale = "mid"`; v5 added `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`; v6 added `output_device_selected = false`; v7 added `audio_route = "cable"`, `obs_install_path = null`; no `plugin_auto_install`); a file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
 | Clean exit & cancellation | `Command::Shutdown { ack }` runs `Engine::shutdown()` (flush pending debounced saves, cancel/stop main + preview voices, send audio/OBS `Shutdown`), acknowledges, exits; `CoreHandle::shutdown(timeout)` is serialized and repeatable-safe; UI `flush_and_shutdown` saves layout + calls core shutdown on File → Exit, Ctrl+Q/quit shortcut, window close when not hiding to tray, tray Exit and `on_quit`; minimize-to-tray/close-to-tray only saves layout and keeps core/playback running; dock layout writes are synchronous and atomic (sibling temp + rename) and Reset docks removes the file synchronously; engine voices carry cancellation tokens (`spawn_stream_with_cancel`) set on stop/replace/device change/failure/preview stop/replace — for main-voice fade crossfades the token is cancelled when the fade ends (+50 ms guard) instead of eagerly; cancelled streams end quietly (`End`, no failure notice); yt-dlp pipe reads are cancellable on Windows (`PeekNamedPipe` 5 ms poll, broken pipe → EOF, `Drop` kills/reaps child and joins stderr drain), all yt-dlp network commands pass `--socket-timeout 20`, and bounded channel sends poll cancellation |
 | Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`, timeout-bounded) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) plus a bounded `Snapshot.recent_notices` history (latest 8, oldest→newest) surfaces theme actions, import outcomes (Success with counts; Info `Already in library: N duplicates` when only duplicates skipped; Error for unsupported/missing when nothing added; Info when nothing supported found), YouTube add outcomes (Info for duplicate/already-resolving/0-new playlist; Success for added tracks/playlists; Error for resolve failures), unavailable-file/playback-failure (`Playback failed: ...` Warning, `All tracks failed...` Error) and preview warning notices, and pluralized playlist/group notices as toasts once per `seq`, matching toast kind, queued in the UI so bursts are not lost; failures also logged; audio events carry a voice token so device errors cannot stop a newer voice; local durations probed by `local_audio_duration_ms` (`lofty` tags first, then Symphonia `source::probe_file_duration_ms` fallback for containers such as `.mkv`; no audio decoded) so all supported local formats are seekable |
 | Packaging & accessibility | Release exe uses Windows GUI subsystem (`windows_subsystem = "windows"` under `not(debug_assertions)`, no console window); debug/headless keeps console logging. Built-in palettes single-source in `api::BUILTIN_PALETTES` (`muted`/`faint` >= 4.5:1 WCAG AA on bg/panel/panel_deep/card/card_hover for every built-in palette including Latte, hierarchy preserved, light semantic inks `accent_text`/`purple_text`/`amber_text`/`red_text` AA on light surfaces; Latte `text #3A3D52`, `muted #414459`, `faint #484B62`); keyboard activation via `widgets::key_activate` on Settings tabs (Enter/Space + arrow navigation), theme cards, Playback radio rows (Enter/Space + arrows), Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons, plus Alt+↑ / Alt+↓ keyboard reorder of a focused Scene Playlist item in List and Box, and the fixed main-screen `Delete` key (Library selection opens `Confirm::RemoveTracks`; selected Scene Playlist item is removed from that playlist only; selected-pane precedence, ignored off Main/overlays/editing/shortcut recording/empty selection); Transport subtitle `Scene: <name>`/`No active scene playlist`; status ticker `Last log:`; Log naming unified; Refresh scenes disabled offline; Play disabled when the active playlist has no tracks; selection clears on scene change; stale Show group resets to All with fallback empty states; truthful About license wording (notices table, full texts in package repositories) |
@@ -1073,7 +1400,7 @@ Feature work follows the playbook in that file.
 | Local imports | Import files, Import folder, and drag/drop files or folders anywhere on the window; directories scanned recursively on `omm-import` (multiple roots, deterministic order, symlink/junction loops skipped, depth cap 32, unreadable skipped); local durations probed by `local_audio_duration_ms` (`lofty` tags + Symphonia container probe fallback for e.g. `.mkv`) on import (`Track.duration_ms` real, seek slider works for all supported formats) and missing durations backfilled at startup by `omm-durations`; only the original path is stored — never copied/moved; supported `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv` (no Opus); duplicates skipped and counts logged; completion/failure surfaced as a generic `Snapshot.notice` toast (Success with pluralized added/skipped counts; Info `Already in library: N duplicates` when only duplicates were skipped; Error with skipped counts and example paths when nothing added for unsupported/missing reasons; Info when nothing supported found) |
 | Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s (check icon/accent) / Info 4.5 s (music-note icon/purple) / Warning 8 s (triangle/amber) / Error 9.5 s (distinct error glyph, separate from Warning's triangle; red border/fill) with full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) plus bounded `Snapshot.recent_notices` history (latest 8) drives theme, import, YouTube, playback/preview failure and playlist/group outcome toasts once per `seq`, queued in the UI rather than overwriting a visible toast; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; transport shows `ScrubOverride { track_id, target_ms }` while dragging/after a seek, cleared on stop/failure/track change/target reached (< 1500 ms); log dialog has padded body and wraps full lines; status ticker prefixed `Last log:` rendered by `friendly_log_line` (`info` omitted, `warn`/`error`/`debug`/`trace` shown as `Warning:`/`Error:`/`Debug:`, no raw lowercase keys; Log dialog still uppercase); transport subtitle labelled `Scene: X` or `No active scene playlist`; Shuffle/Ordered mode segment visibly disabled and non-interactive when no scene playlist is active; Help copy matches the UI (cover placeholder/showcase wording, Shuffle/Ordered + Play/Pause in the transport bar with the icon showing paused state and no separate paused toggle/badge, Install yt-dlp/Reinstall yt-dlp labels); Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
 | Settings drafts & optimistic updates | OBS host/port/password/source and yt-dlp drafts keep a last-synced saved-value baseline (`DraftBaseline`/`sync_draft_texts`): first sync populates all fields; later snapshots only update an unfocused draft when that field's saved value changed; focused drafts are preserved (baseline still advances), so multi-field edits survive playback/retry snapshots. Optimistic overlay: `AppState.pending_settings: Option<PendingSettings { settings, at }>` (1 s timeout) is returned by `AppState::settings()`; `update_settings(f)` composes on the current optimistic settings, normalizes, mirrors `output_device_selected = true` when `output_device` changed, stores the overlay and sends `UpdateSettings`; `set_volume`/`set_preview_volume` update it alongside `SetVolume`/`SetPreviewVolume`; UI reads (Settings tabs, transport volume, shortcuts, Help shortcuts, minimize-to-tray close decision, views/scale) use optimistic settings; clears on matching snapshot or after 1 s; rapid edits within one 200 ms poll window compose instead of overwriting |
-| UI spacing & scaling | All spacing/padding/gaps/radii/control heights come from `src/ui/theme.rs` tokens (`Space`, `Radius`, `Heights`, `Widths` incl. `GROUP_INDENT` 11 for the ungrouped header indent); no raw numbers outside the tokens; item panels scale through `theme::ItemMetrics` (shared `ui/track_widgets.rs` primitives; one shared `item_scale` preset Small/Mid/Large, current schema v6) |
+| UI spacing & scaling | All spacing/padding/gaps/radii/control heights come from `src/ui/theme.rs` tokens (`Space`, `Radius`, `Heights`, `Widths` incl. `GROUP_INDENT` 11 for the ungrouped header indent); no raw numbers outside the tokens; item panels scale through `theme::ItemMetrics` (shared `ui/track_widgets.rs` primitives; one shared `item_scale` preset Small/Mid/Large, current schema v7) |
 | Volume layering | Master volume now for OBS/playlist output; Library preview has its own persisted `preview_volume` (0.0..=1.0, default 0.5); per-scene × per-track multipliers planned as F-24 (effective = master × scene × track, each 0..=1, default 1) |
 | UI layout | 4 variants offered (`OMM_UI_LAYOUT`); **V2 — Scenes first picked as default** (v1 = original sketch stays available) |
 | Name | `ObsMusicManager` working title (final name later) |

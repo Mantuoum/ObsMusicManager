@@ -4,16 +4,19 @@ use crossbeam_channel::{bounded, unbounded};
 struct Fixture {
     core: MixerCore,
     frames: Arc<AtomicU64>,
+    voice_token: Arc<AtomicU64>,
     ev_rx: Receiver<AudioEvent>,
 }
 
 fn fixture() -> Fixture {
     let (ev_tx, ev_rx) = unbounded();
     let frames = Arc::new(AtomicU64::new(0));
-    let core = MixerCore::new(Arc::clone(&frames), ev_tx);
+    let voice_token = Arc::new(AtomicU64::new(0));
+    let core = MixerCore::new(Arc::clone(&frames), Arc::clone(&voice_token), ev_tx);
     Fixture {
         core,
         frames,
+        voice_token,
         ev_rx,
     }
 }
@@ -21,6 +24,10 @@ fn fixture() -> Fixture {
 impl Fixture {
     fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    fn token(&self) -> u64 {
+        self.voice_token.load(Ordering::Relaxed)
     }
 
     fn ended_events(&self) -> usize {
@@ -2104,4 +2111,231 @@ fn device_failure_tokens_name_pending_transition_in_error_and_audible_voice_in_e
         "pending transition dropped without a second TrackEnded"
     );
     assert!(!fx.core.has_voice());
+}
+
+// -----------------------------------------------------------------------
+// Current voice token (engine position helper)
+// -----------------------------------------------------------------------
+
+#[test]
+fn current_voice_token_tracks_play_replaces_and_silent_drops() {
+    let mut fx = fixture();
+    assert_eq!(fx.token(), 0, "idle starts with no current voice");
+
+    let (_tx1, rx1) = bounded(8);
+    assert!(!fx.core.play(rx1));
+    assert_eq!(fx.token(), 1, "Play publishes the new voice token");
+
+    // Replacing an active voice publishes the replacement token immediately.
+    let (_tx2, rx2) = bounded(8);
+    assert!(fx.core.play(rx2));
+    assert_eq!(fx.token(), 2);
+    assert_eq!(
+        fx.frames(),
+        0,
+        "replacement resets frames for the new voice"
+    );
+
+    // Play while held paused still loads the new voice and publishes its token.
+    fx.core.set_paused(true);
+    let (_tx3, rx3) = bounded(8);
+    fx.core.play(rx3);
+    assert_eq!(fx.token(), 3, "paused loaded voice keeps its token");
+
+    // Stop while paused ends the loaded voice immediately and clears the token.
+    fx.core.stop();
+    assert_eq!(fx.token(), 0);
+    assert_eq!(fx.ended_events(), 1);
+
+    // Silent drop (`drop_voice`: SetDevice/route switch) clears without events.
+    let (_tx4, rx4) = bounded(8);
+    fx.core.play(rx4);
+    assert_eq!(fx.token(), 4);
+    fx.core.drop_voice();
+    assert_eq!(fx.token(), 0);
+    assert_eq!(fx.ended_events(), 0, "silent drop emits no TrackEnded");
+
+    // Immediate FadeOut (0 ms) ends the voice and clears the token.
+    let (_tx5, rx5) = bounded(8);
+    fx.core.play(rx5);
+    assert_eq!(fx.token(), 5);
+    assert!(fx.core.fade_out(0));
+    assert_eq!(fx.token(), 0);
+    match fx.ev_rx.try_recv() {
+        Ok(AudioEvent::TrackEnded { voice_token }) => assert_eq!(voice_token, 5),
+        other => panic!("expected TrackEnded for token 5, got {other:?}"),
+    }
+
+    // Device failure ends the loaded voice and clears the token.
+    let (_tx6, rx6) = bounded(8);
+    fx.core.play(rx6);
+    assert_eq!(fx.token(), 6);
+    fx.core.device_error("device lost".into());
+    assert_eq!(fx.token(), 0);
+    assert!(!fx.core.has_voice());
+    let events: Vec<AudioEvent> = fx.ev_rx.try_iter().collect();
+    assert_eq!(events.len(), 2, "DeviceError then TrackEnded: {events:?}");
+    assert!(matches!(events[0], AudioEvent::DeviceError { .. }));
+    assert!(matches!(
+        events[1],
+        AudioEvent::TrackEnded { voice_token: 6 }
+    ));
+}
+
+#[test]
+fn current_voice_token_stays_on_fading_old_voice_until_transition_swap() {
+    let mut fx = fixture();
+    let (tx_old, rx_old) = bounded(8);
+    fx.core.play(rx_old);
+    assert_eq!(fx.token(), 1);
+    tx_old.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+    let mut sink = Vec::new();
+    fx.render(2, &mut sink);
+    assert_eq!(fx.token(), 1);
+    assert_eq!(fx.frames(), 480);
+
+    // 50 ms fade = 2400 frames = 10 chunks; old voice keeps counting.
+    let (tx_new, rx_new) = bounded(8);
+    tx_new.send(chunk_of(5000, 1.0, 1.0)).unwrap();
+    assert!(!fx.core.transition(rx_new, 50, 20));
+    assert_eq!(fx.token(), 1, "pending transition keeps the audible token");
+    for step in 1..=9u64 {
+        fx.render(1, &mut sink);
+        assert_eq!(fx.token(), 1, "old voice token throughout its fade");
+        assert_eq!(fx.frames(), 480 + step * MIX_CHUNK_FRAMES as u64);
+    }
+    assert_eq!(fx.ended_events(), 0);
+
+    // The tenth chunk completes the fade and swaps to the new voice.
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 2, "swap publishes the new voice token");
+    assert_eq!(fx.frames(), 0, "frames reset for the new voice");
+    assert_eq!(fx.ended_events(), 0, "no TrackEnded on a transition");
+
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 2);
+    assert_eq!(fx.frames(), 240);
+
+    // A second transition replaces the pending stream but keeps the old token
+    // until the swap, then publishes the newest token.
+    let (tx_third, rx_third) = bounded(8);
+    tx_third.send(chunk_of(5000, 0.25, 0.25)).unwrap();
+    assert!(!fx.core.transition(rx_third, 20, 0)); // pending token 3
+    assert_eq!(fx.token(), 2);
+    for _ in 0..3 {
+        fx.render(1, &mut sink);
+        assert_eq!(fx.token(), 2);
+    }
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 3, "latest pending token wins at the swap");
+    assert_eq!(fx.frames(), 0);
+    assert!(tx_new.send(chunk_of(10, 1.0, 1.0)).is_err());
+}
+
+#[test]
+fn current_voice_token_swaps_mid_chunk_on_early_end_and_immediate_transition() {
+    // Old stream ends early mid-chunk: the token switches to the new voice as
+    // soon as it starts producing frames, and frames count the new voice.
+    let mut fx = fixture();
+    let (tx_old, rx_old) = bounded(8);
+    fx.core.play(rx_old);
+    tx_old.send(chunk_of(1000, 0.5, 0.5)).unwrap();
+    tx_old.send(StreamMsg::End).unwrap();
+    let mut sink = Vec::new();
+    fx.render(1, &mut sink); // 240 old frames consumed; 760 left
+    assert_eq!(fx.token(), 1);
+
+    let (tx_new, rx_new) = bounded(8);
+    tx_new.send(chunk_of(5000, 1.0, 1.0)).unwrap();
+    assert!(!fx.core.transition(rx_new, 100, 0)); // long fade, old ends first
+    assert_eq!(fx.token(), 1);
+    fx.render(3, &mut sink); // 960 old frames total consumed, token still old
+    assert_eq!(fx.frames(), 960);
+    assert_eq!(fx.token(), 1);
+    fx.render(1, &mut sink); // old runs out 40 frames into this chunk, swaps
+    assert_eq!(fx.ended_events(), 0, "early end is silent for old voice");
+    assert_eq!(fx.token(), 2, "token switches at the mid-chunk swap");
+    assert_eq!(
+        fx.frames(),
+        200,
+        "frames belong to the new voice after swap"
+    );
+
+    // Transition from idle (or with zero fade-out) activates the new voice
+    // immediately and publishes its token at once.
+    let mut fx = fixture();
+    let (_tx_idle, rx_idle) = bounded(8);
+    assert!(!fx.core.transition(rx_idle, 50, 10)); // token 1
+    assert_eq!(fx.token(), 1, "idle transition starts immediately");
+
+    let (_tx2, rx2) = bounded(8);
+    assert!(fx.core.transition(rx2, 0, 10)); // token 2 replaces immediately
+    assert_eq!(fx.token(), 2, "zero fade-out replaces immediately");
+    assert_eq!(fx.frames(), 0);
+    assert_eq!(fx.ended_events(), 0);
+}
+
+#[test]
+fn current_voice_token_survives_paused_holding_and_resets_on_natural_or_fade_end() {
+    let mut fx = fixture();
+    let (tx_old, rx_old) = bounded(8);
+    fx.core.play(rx_old);
+    tx_old.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+    let mut sink = Vec::new();
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 1);
+    assert_eq!(fx.frames(), 240);
+
+    // Held pause keeps the loaded voice's token (frames frozen belong to it).
+    fx.core.set_paused(true);
+    fx.render(2, &mut sink);
+    assert_eq!(fx.token(), 1, "held paused voice retains its token");
+    assert_eq!(fx.frames(), 240);
+
+    // A pending transition while paused waits without changing the token.
+    let (tx_pend, rx_pend) = bounded(8);
+    tx_pend.send(chunk_of(5000, 1.0, 1.0)).unwrap();
+    assert!(!fx.core.transition(rx_pend, 20, 0)); // pending token 2
+    fx.render(2, &mut sink);
+    assert_eq!(fx.token(), 1, "paused pending transition keeps old token");
+    assert_eq!(fx.frames(), 240);
+
+    // Resume: old voice fades 20 ms = 960 frames = 4 chunks, then swaps.
+    fx.core.fade_resume(0);
+    for _ in 0..3 {
+        fx.render(1, &mut sink);
+        assert_eq!(fx.token(), 1);
+    }
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 2);
+    assert_eq!(fx.frames(), 0);
+    assert_eq!(fx.ended_events(), 0);
+
+    // Natural end of a voice clears the token when TrackEnded is emitted.
+    let mut fx = fixture();
+    let (tx, rx) = bounded(8);
+    fx.core.play(rx);
+    assert_eq!(fx.token(), 1);
+    tx.send(chunk_of(100, 0.5, 0.5)).unwrap();
+    tx.send(StreamMsg::End).unwrap();
+    let mut sink = Vec::new();
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 0, "natural end clears the current token");
+    assert_eq!(fx.ended_events(), 1);
+
+    // A timed FadeOut keeps the token while fading, then clears at TrackEnded.
+    let (tx2, rx2) = bounded(8);
+    fx.core.play(rx2);
+    assert_eq!(fx.token(), 2);
+    tx2.send(chunk_of(5000, 0.5, 0.5)).unwrap();
+    fx.render(2, &mut sink);
+    assert!(!fx.core.fade_out(20)); // 960 frames = 4 chunks
+    for _ in 0..3 {
+        fx.render(1, &mut sink);
+        assert_eq!(fx.token(), 2, "token stays while the fade-out runs");
+    }
+    assert_eq!(fx.ended_events(), 0);
+    fx.render(1, &mut sink);
+    assert_eq!(fx.token(), 0, "fade-out completion clears the token");
+    assert_eq!(fx.ended_events(), 1);
 }

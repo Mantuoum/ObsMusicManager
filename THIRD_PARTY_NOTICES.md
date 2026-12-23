@@ -4,7 +4,9 @@ Obs Music Manager depends on the open-source components listed below. Generated 
 `Cargo.lock` (`cargo metadata --format-version 1 --locked`) on 2026-12-22
 (222 third-party Rust packages: 161 crates.io packages and 61 `rune` git
 packages; the local `obs-music-manager` crate itself is excluded). When you update
-dependencies, regenerate this file.
+dependencies, regenerate this file. F-01 (OBS plugin) added no Rust dependencies and left
+`Cargo.lock` unchanged (only Windows crate features were enabled in `Cargo.toml`), so the
+table and count remain current as of 2026-12-23.
 
 ## Rust dependencies (compiled into the application)
 
@@ -64,11 +66,27 @@ images.
 ## Separate OBS plugin component (not linked into the application)
 
 - **Obs Music Manager OBS plugin** (`plugin/` directory) — a separate C++17 OBS Studio 33+
-  audio source plugin and its Phase 0 test client (`plugin/src/plugin.cpp`,
-  `plugin/tools/tone_client.cpp`). Licensed **GPL-2.0-or-later** with its own
-  `plugin/LICENSE`; it is built against OBS Studio's libobs headers and is not linked into
-  the MIT-licensed `obs-music-manager.exe`. Phase 0 is a proof only: the app does not use
-  the plugin yet.
+  audio source plugin (`plugin/src/plugin.cpp` with pure `protocol.h`/`ring.h`/`playout.h`
+  helpers) and its flow-controlled test client (`plugin/tools/tone_client.cpp` →
+  `plugin-tone.exe`), plus host tests (`plugin/tests/`). Licensed **GPL-2.0-or-later** with
+  its own `plugin/LICENSE`; it is built against OBS Studio's libobs headers and is **not
+  linked into** the MIT-licensed `obs-music-manager.exe`. The app sends playback to it over
+  the local named pipe `\\.\pipe\obs-music-manager-audio-v1` (protocol 1; spoken HELLO
+  version 0.1.0 is the version source of truth) when the user explicitly selects the **OBS
+  plugin (direct)** audio route.
+- **Shipping:** the plugin is a separate payload, not part of the Rust dependency table
+  above. The app release zip (`obs-music-manager-<version>-windows-x64.zip`) includes the
+  payload folder `plugin\` beside the MIT app exe containing `obs-music-manager.dll`,
+  `LICENSE` and `README.txt` (mirrored from `plugin/README.md`); a standalone
+  `obs-music-manager-plugin-<version>.zip` with `obs-music-manager\obs-music-manager.dll`,
+  `obs-music-manager\LICENSE` and `obs-music-manager\README.txt` is published alongside it
+  for manual installs. The source lives in this repository under `plugin/` (GPL-2.0-or-later);
+  built DLLs are release artifacts and are never committed. VB-Cable remains the default
+  audio route; installing/upgrading is triggered only by Settings → OBS actions (Install /
+  Upgrade plugin for OBS, Choose OBS folder…, confirmed Uninstall plugin, Restart OBS now)
+  — nothing changes from OBS detection, startup, route switch or an old handshake, and an
+  already-staged pending action may complete at startup/OBS exit only without elevation
+  (never an automatic UAC prompt).
 
 ## External tools (NOT bundled; installed separately by the user)
 

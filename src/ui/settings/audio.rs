@@ -10,7 +10,7 @@ use super::super::theme::{Pal, Space, Widths};
 use super::super::widgets::{self, *};
 use super::super::{spawn_devices, toggle_select, AppState, DeviceList};
 use super::common::{card, heading_style, note_card, section_title};
-use crate::api::Settings;
+use crate::api::{AudioRoute, Settings};
 
 /// Compact description of the saved preview output device for status/fallback rows.
 fn preview_device_summary(st: &Settings) -> String {
@@ -24,9 +24,36 @@ fn preview_device_summary(st: &Settings) -> String {
 pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
     let st = s.settings();
     let audio = &s.snap().audio;
+    let route = st.audio_route;
 
-    // Output device picker
+    // Output device picker (VB-Cable route only; the OBS plugin route bypasses it).
     let mut device_body = col().key("audio-device-body").w_full().gap(Space::MD);
+    device_body = device_body.child(
+        text("Applies to the VB-Cable audio route only. With the OBS plugin (direct) route, OBS receives audio directly and this output device is not used for main playback (the Library preview device below still applies to previews).")
+            .key("audio-route-note")
+            .font(k.ty.small)
+            .color(p.muted)
+            .wrap(),
+    );
+    if route == AudioRoute::ObsPlugin {
+        device_body = device_body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::SM)
+                .center_y()
+                .child(icon(&widgets::WARNING, 14.0).color(p.amber))
+                .child(
+                    text("Current audio route: OBS plugin (direct) \u{2014} this output device is not in use for main playback. Choose Settings \u{2192} OBS to switch back to VB-Cable.")
+                        .key("audio-route-current")
+                        .font(k.ty.small)
+                        .color(p.amber_text())
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
     match &s.devices {
         DeviceList::Unloaded | DeviceList::Loading => {
             device_body = device_body.child(
@@ -154,7 +181,13 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             .gap(Space::SM)
             .center_y()
             .child(dot(if audio.device_ok { p.accent } else { p.amber }, 7.0))
-            .child(text(live_line).font(k.ty.small).color(p.muted).truncate())
+            .child(
+                text(live_line)
+                    .key("audio-engine-line")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .truncate(),
+            )
             .child(el().grow(1.0))
             .child(
                 Button::new("Refresh devices")
@@ -181,7 +214,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             k,
             p,
             "Output device",
-            "Where the app renders audio. Pick the VB-Audio cable render endpoint (CABLE Input); the app defaults to it when present.",
+            "Where the app renders audio on the VB-Cable route. Pick the VB-Audio cable render endpoint (CABLE Input); the app defaults to it when present.",
         ))
         .child(device_body);
 
@@ -192,7 +225,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             k,
             p,
             "Volume",
-            "Master volume applied before the audio reaches the cable. OBS has its own fader on top of this.",
+            "Master volume applied before the audio reaches the VB-Cable or the OBS source plugin. OBS has its own fader on top of this.",
         ))
         .child(
             row()
@@ -377,7 +410,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             k,
             p,
             "Library preview",
-            "Clicking a track in the Library previews it directly through the preview output device \u{2014} the system default unless you choose another endpoint here \u{2014} at the preview volume (default 50%). Previews never play through the OBS cable.",
+            "Clicking a track in the Library previews it directly through the preview output device \u{2014} the system default unless you choose another endpoint here \u{2014} at the preview volume (default 50%). Previews never play through the OBS cable or the OBS plugin, and the preview device still applies on the OBS plugin (direct) route.",
         ))
         .child(preview_body);
 
@@ -393,6 +426,6 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             k,
             p,
             "How the routing works",
-            "The app plays into the VB-Audio Virtual Cable (CABLE Input); nothing is rendered to your speakers. OBS captures that cable with the Audio Input Capture source \u{201c}Scene Music\u{201d} on CABLE Output, which the app adds to every scene. OBS mixes the source into your stream and recording, not to other apps or Discord screen shares. Library previews use the preview output device above and never the OBS cable. To hear it yourself, right-click \u{201c}Scene Music\u{201d} in OBS \u{2192} Advanced Audio Properties \u{2192} Audio Monitoring \u{2192} \u{201c}Monitor and Output\u{201d} (set Monitor Off again to stay stream-only).",
+            "Choose VB-Cable (default) or the OBS plugin (direct) audio route in Settings \u{2192} OBS. On the default VB-Cable route the app plays into the VB-Audio Virtual Cable (CABLE Input) using the output device above; nothing is rendered to your speakers. OBS captures that cable with the Audio Input Capture source \u{201c}Scene Music\u{201d} on CABLE Output, which the app adds to every scene. On the OBS plugin (direct) route the app sends audio straight to the OBS source plugin over a local pipe and neither this output device nor the cable is used for main playback; the app never silently falls back to the other route. OBS mixes the active source into your stream and recording, not to other apps or Discord screen shares. Library previews use the preview output device above and never the OBS source. To hear it yourself, right-click the active source (\u{201c}Scene Music\u{201d} on VB-Cable, \u{201c}Scene Music (Direct)\u{201d} on the OBS plugin route) in OBS \u{2192} Advanced Audio Properties \u{2192} Audio Monitoring \u{2192} \u{201c}Monitor and Output\u{201d} (set Monitor Off again to stay stream-only).",
         ))
 }

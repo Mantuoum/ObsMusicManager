@@ -5,16 +5,35 @@
 //!   out of `ObsHandle::events` and are drained by the core.
 //! - `ObsCommand::Connect(config)` asks the worker to (re)connect with that config and
 //!   keep retrying with backoff until a new Connect / Disconnect / Shutdown.
-//! - On connect: emit Connected (its `version` is the obs-websocket protocol version
-//!   from Hello, not the OBS Studio version), then Scenes { scenes, current } from
-//!   `GetSceneList` and `GetCurrentProgramScene`. Forward `CurrentProgramSceneChanged`
-//!   as CurrentScene. Re-fetch scenes on `SceneListChanged` /
-//!   `CurrentSceneCollectionChanged`.
-//! - `ObsCommand::SetupSource`: ensure a `wasapi_input_capture` input named
-//!   `config.source_name` exists (creating it if needed using `capture_device_id`),
-//!   monitor type NONE, and add it as an enabled scene item to every scene (an
-//!   existing disabled item is re-enabled with `SetSceneItemEnabled`).
-//!   Emit SetupResult { ok, message }.
+//! - On connect: query streaming/recording state first and emit Activity with the
+//!   real result **before** Connected, so when the core observes Connected the
+//!   streaming/recording flags are already accurate (no stale idle guard window).
+//!   Then emit Connected (its `version` is the obs-websocket protocol version from
+//!   Hello, not the OBS Studio version) and Scenes { scenes, current } from
+//!   `GetSceneList` and `GetCurrentProgramScene`. Forward
+//!   `CurrentProgramSceneChanged` as CurrentScene. Re-fetch scenes on
+//!   `SceneListChanged` / `CurrentSceneCollectionChanged`.
+//! - `ObsCommand::SetupSource { route }`: route-aware setup. Both routes emit
+//!   exactly one `SetupResult { ok, message }` and never delete or modify the other
+//!   route's input.
+//!   - `AudioRoute::Cable`: ensure a `wasapi_input_capture` input named
+//!     `config.source_name` exists (creating it if needed using `capture_device_id`),
+//!     monitor type NONE, and add it as an enabled scene item to every scene (an
+//!     existing disabled item is re-enabled with `SetSceneItemEnabled`).
+//!   - `AudioRoute::ObsPlugin`: check `GetInputKindList` for the plugin kind
+//!     (unversioned `obs_music_manager_source`); if missing, report the actionable
+//!     install/restart error and modify nothing. Otherwise reuse an existing plugin
+//!     input (prefer `"<cable source name> (Direct)"`, else first sorted by name) or
+//!     create it in the current program scene, monitor type NONE best effort, and
+//!     cover every scene with an enabled scene item. The cable input and its scene
+//!     items are left untouched.
+//! - While connected, the worker polls `GetStreamStatus` / `GetRecordStatus`
+//!   (`outputActive`) every 500 ms and emits
+//!   `ObsEvent::Activity { streaming, recording }` after the first poll and whenever
+//!   either flag changes. A timed-out or failed status poll keeps the last known
+//!   value (it never makes a streaming/recording OBS look idle); `UnknownRequestType`
+//!   disables that request for the session and counts as `false`. Status failures
+//!   never end the session.
 //!
 //! Implementation notes:
 //! - Hand-rolled protocol (no async runtime): `protocol.rs` holds the pure wire
@@ -33,6 +52,31 @@ mod tests;
 
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::api::AudioRoute;
+
+/// Input kind of the direct OBS source plugin (without any `_v<digits>` suffix).
+pub(crate) const INPUT_KIND_OBS_PLUGIN: &str = "obs_music_manager_source";
+
+/// Strips a trailing `_v<digits>` version suffix from an OBS input kind:
+/// `obs_music_manager_source_v2` -> `obs_music_manager_source`. Anything else is
+/// returned unchanged.
+pub(crate) fn unversioned_input_kind(kind: &str) -> &str {
+    match kind.rsplit_once("_v") {
+        Some((base, version))
+            if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => kind,
+    }
+}
+
+/// True when `kind` is the Obs Music Manager plugin input kind, with or without a
+/// trailing `_v<digits>` version suffix (`obs_music_manager_source_v2`).
+pub(crate) fn is_plugin_input_kind(kind: &str) -> bool {
+    unversioned_input_kind(kind) == INPUT_KIND_OBS_PLUGIN
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObsConfig {
     pub host: String,
@@ -48,7 +92,7 @@ pub enum ObsCommand {
     Connect(ObsConfig),
     Disconnect,
     RefreshScenes,
-    SetupSource,
+    SetupSource { route: AudioRoute },
     Shutdown,
 }
 
@@ -70,6 +114,13 @@ pub enum ObsEvent {
     SetupResult {
         ok: bool,
         message: String,
+    },
+    /// OBS streaming/recording state (`GetStreamStatus` / `GetRecordStatus`).
+    /// Emitted from the initial query before `Connected` and whenever either flag
+    /// changes.
+    Activity {
+        streaming: bool,
+        recording: bool,
     },
     Log {
         message: String,

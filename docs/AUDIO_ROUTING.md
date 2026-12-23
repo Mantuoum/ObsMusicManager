@@ -85,9 +85,29 @@ answers `PING` with `PONG`), and `plugin-tone.exe` requiring at least one matchi
 (750 ms wait) with non-zero exit on missing/wrong PONG, plugin `ERROR` or credit/timeout/
 write/reader failure. A CI `plugin` job builds the full DLL against OBS 33.0.3 headers with
 a stub `obs.lib` and runs CTest's 2 tests.
-**Phases 1–4 remain open** — the app does not send playback into the pipe yet, there
-is no OBS setup/route UI, no app-managed installer, and no E2E/soak measurement; VB-Cable is
-still the app's default route.
+
+**Phases 1–4 landed 2026-12-23 (F-01):** the app now routes playback either through
+VB-Cable (still the default) or directly through the OBS plugin (explicit **OBS plugin
+(direct)** route in Settings → OBS). The app owns an always-on named-pipe server
+(`src/plugin/`), `PluginSink`/`CableSink` behind the `AudioSink` route, plugin OBS source
+setup (`"<source name> (Direct)"`, kind `obs_music_manager_source`, enabled in every scene,
+monitoring NONE), and a manual installer worker (`omm-plugin-install`) with a UAC helper
+(`--plugin-helper ... [config-dir]`) that installs/upgrades/uninstalls the bundled `plugin\` payload with
+staging/backup/rollback and running-OBS/streaming guards. There is **no auto-install or
+auto-upgrade from detection/startup/route change/handshake** and no `plugin_auto_install`
+setting: discovery and new installs/upgrades start only from the Settings → OBS **Install /
+Upgrade plugin for OBS** button (plus explicit **Choose OBS folder…**, **Uninstall
+plugin**, or a **Restart OBS now** click for a staged update). Staged/deferred actions are
+recorded in `<config>/plugin-pending.json` (pending Uninstall clears staging); an
+already-staged pending action may complete at startup/after OBS exits only when that
+marker matches and no elevation is needed (never auto-UAC). Version
+truth is the plugin's spoken `HELLO` version (0.1.0, protocol 1; no hash/manifest checks);
+**no silent fallback** to cable/speakers and OBS is never force-killed. Regular OBS 33+
+targets `C:\ProgramData\obs-studio\plugins\obs-music-manager\`, portable OBS targets
+`<OBS folder>\plugins\obs-music-manager\`; settings schema is v7 (`audio_route`,
+`obs_install_path`). Release packaging ships the plugin payload in `plugin\` beside the
+exe plus a standalone `obs-music-manager-plugin-<version>.zip` (see
+`.github/workflows/release.yml`, `scripts/package-release.ps1`, `plugin/README.md`).
 
 ### What to verify first (M0 spike)
 
@@ -100,11 +120,13 @@ still the app's default route.
 4. `CurrentProgramSceneChanged` arrives reliably on scene switches, including scene
    collection switches.
 
-## Decision (2026-12-21)
+## Decision (2026-12-21) and outcome (2026-12-23)
 
 **Cable now, native plugin later.** The MVP uses **A** (VB-Cable → OBS Audio Input
 Capture), with the sink behind an `AudioSink` trait. Once the MVP is done, **B** (the
 native OBS audio source plugin, backlog item F-01) replaces the cable with no changes
-to playlists, player or UI. F-01 Phase 0 proof complete 2026-12-22 (`plugin/`); Phases 1–4
-(app sink, OBS setup/route UI, installer, hardening) still planned — the app keeps using
-the cable route until then.
+to playlists, player or UI. F-01 Phase 0 proof completed 2026-12-22 (`plugin/`); Phases 1–4
+(**app `PluginSink` + named-pipe server, OBS source setup/route UI, manual installer +
+UAC helper, packaging/hardening**) landed 2026-12-23. **VB-Cable remains the default
+route**; the plugin route is explicit in Settings → OBS, installed/upgraded only by the
+manual **Install / Upgrade plugin for OBS** button, and never silently falls back.

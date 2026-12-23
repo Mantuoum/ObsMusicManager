@@ -82,6 +82,45 @@ impl Ring {
         frames
     }
 
+    /// Moves up to `out.len() / CHANNELS` whole frames into `out` from its
+    /// front; returns the number of frames moved. Samples after the moved
+    /// frames are left untouched, so a caller that needs zero padding must
+    /// clear the slice first. Like [`Self::pop_into`], a stray trailing sample
+    /// is dropped rather than allowed to shift left/right alignment.
+    pub(crate) fn pop_slice(&self, out: &mut [f32]) -> usize {
+        let max_frames = out.len() / CHANNELS;
+        if max_frames == 0 {
+            return 0;
+        }
+        let mut queue = match self.queue.lock() {
+            Ok(queue) => queue,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let stray = queue.len() % CHANNELS;
+        if stray != 0 {
+            let keep = queue.len() - stray;
+            queue.truncate(keep);
+        }
+        let frames = max_frames.min(queue.len() / CHANNELS);
+        let samples = frames * CHANNELS;
+        for slot in &mut out[..samples] {
+            if let Some(sample) = queue.pop_front() {
+                *slot = sample;
+            }
+        }
+        frames
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        let queue = match self.queue.lock() {
+            Ok(queue) => queue,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // A stray trailing sample is not a frame, so a queue holding only that
+        // is effectively empty.
+        queue.len() < CHANNELS
+    }
+
     pub(crate) fn clear(&self) {
         let mut queue = match self.queue.lock() {
             Ok(queue) => queue,

@@ -52,6 +52,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify plugin version constants match
+        shell: pwsh
+        run: |
+          $appMatch = Select-String -Path "src\plugin\protocol.rs" -Pattern 'pub const PLUGIN_VERSION:\s*&str\s*=\s*"([^"]+)"'
+          if (-not $appMatch) { throw "PLUGIN_VERSION not found in src\plugin\protocol.rs" }
+          $pluginMatch = Select-String -Path "plugin\src\plugin.cpp" -Pattern 'constexpr const char \*PLUGIN_VERSION\s*=\s*"([^"]+)"'
+          if (-not $pluginMatch) { throw "PLUGIN_VERSION not found in plugin\src\plugin.cpp" }
+          $appVersion = $appMatch.Matches[0].Groups[1].Value
+          $pluginVersion = $pluginMatch.Matches[0].Groups[1].Value
+          if ($appVersion -ne $pluginVersion) { throw "Plugin version mismatch: app expects $appVersion, plugin reports $pluginVersion" }
+          "Plugin version constants match: $appVersion"
+
       - name: Build plugin DLL (OBS 33 headers + stub obs.lib), plugin-tone and host tests; run CTest
         shell: pwsh
         run: |

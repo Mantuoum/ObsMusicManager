@@ -3,7 +3,7 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 6, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 7, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse — or
 //! carries a schema version newer than this build supports — is moved to
@@ -14,7 +14,8 @@
 //! ids/scene bindings are dropped (first wins) and each playlist's name is set to its
 //! trimmed scene. Older schema versions load with defaults for fields added later
 //! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors;
-//! v5 added Library preview device/name/volume; v6 added `output_device_selected`).
+//! v5 added Library preview device/name/volume; v6 added `output_device_selected`;
+//! v7 added `audio_route` and `obs_install_path`).
 //!
 //! Custom themes are one JSON file per theme under `config/themes/{id}.json`
 //! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
@@ -35,7 +36,7 @@ use crate::api::{
 };
 
 /// Schema version written into every document (newer versions are rejected on load).
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
@@ -569,7 +570,8 @@ fn write_doc<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::api::{
-        Group, GroupId, OnEnter, PlaybackMode, PlaylistId, ShortcutSettings, TrackId, TrackSource,
+        AudioRoute, Group, GroupId, OnEnter, PlaybackMode, PlaylistId, ShortcutSettings, TrackId,
+        TrackSource,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -639,6 +641,8 @@ mod tests {
             preview_device: Some("preview-dev-1".into()),
             preview_device_name: "Speakers".into(),
             preview_volume: 0.25,
+            audio_route: AudioRoute::ObsPlugin,
+            obs_install_path: Some("C:/Program Files/obs-studio".into()),
         }
     }
 
@@ -736,7 +740,7 @@ mod tests {
 
     #[test]
     fn docs_are_versioned_and_have_no_bom() {
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(SCHEMA_VERSION, 7);
         let d = TempDir::new("versioned");
         save_settings(d.path(), &sample_settings()).unwrap();
         save_library(d.path(), &sample_library()).unwrap();
@@ -1498,6 +1502,96 @@ mod tests {
         assert_eq!(loaded.output_device.as_deref(), Some("dev-42"));
         assert!(loaded.output_device_selected);
         assert_eq!(loaded, endpoint_choice);
+    }
+
+    #[test]
+    fn v1_to_v6_settings_default_audio_route_and_install_path() {
+        let d = TempDir::new("v1-v6-f01-defaults");
+        for version in 1..=6 {
+            raw_doc(
+                &d.path().join("settings.json"),
+                &format!(
+                    r#"{{ "version": {version}, "settings": {{ "volume": 0.6, "theme": "mocha" }} }}"#
+                ),
+            );
+            let s = load_settings(d.path());
+            assert_eq!(s.volume, 0.6, "v{version}");
+            assert_eq!(s.theme, "mocha", "v{version}");
+            assert_eq!(
+                s.audio_route,
+                AudioRoute::Cable,
+                "v{version} defaults to cable"
+            );
+            assert_eq!(
+                s.obs_install_path, None,
+                "v{version} has no OBS install path"
+            );
+        }
+    }
+
+    #[test]
+    fn v7_round_trip_preserves_audio_route_and_obs_install_path() {
+        let d = TempDir::new("v7-f01");
+        let s = Settings {
+            audio_route: AudioRoute::ObsPlugin,
+            obs_install_path: Some("C:\\Program Files\\obs-studio".into()),
+            ..Settings::default()
+        };
+        save_settings(d.path(), &s).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["version"], 7);
+        assert_eq!(written["settings"]["audio_route"], "obs_plugin");
+        assert_eq!(
+            written["settings"]["obs_install_path"],
+            "C:\\Program Files\\obs-studio"
+        );
+
+        let loaded = load_settings(d.path());
+        assert_eq!(loaded.audio_route, AudioRoute::ObsPlugin);
+        assert_eq!(
+            loaded.obs_install_path.as_deref(),
+            Some("C:\\Program Files\\obs-studio")
+        );
+        assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn v7_settings_normalize_install_path_and_unknown_route_falls_back_to_cable() {
+        let d = TempDir::new("v7-normalize");
+
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 7, "settings": { "obs_install_path": "   " } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.obs_install_path, None, "blank path collapses to None");
+        assert_eq!(s.audio_route, AudioRoute::Cable);
+
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 7, "settings": { "obs_install_path": "  D:/OBS/Portable  " } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(
+            s.obs_install_path.as_deref(),
+            Some("D:/OBS/Portable"),
+            "path is trimmed but not mangled"
+        );
+
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 7, "settings": { "audio_route": "not_a_route" } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.audio_route, AudioRoute::Cable);
+
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 7, "settings": { "audio_route": "obs_plugin" } }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.audio_route, AudioRoute::ObsPlugin);
     }
 
     #[test]

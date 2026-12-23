@@ -97,6 +97,14 @@ fn set_frames(engine: &mut Engine, frames: u64) {
     engine.frames_played.store(frames, Ordering::Relaxed);
 }
 
+/// Simulate the mixer currently counting the engine's loaded voice (set
+/// `current_voice_token` to the loaded voice's token): equivalent to the mixer
+/// having processed its `Play` or completed a `Transition` swap.
+fn mark_mixer_on_current(engine: &mut Engine) {
+    let token = engine.current.as_ref().map(|c| c.voice_token).unwrap_or(0);
+    engine.mixer_voice_token.store(token, Ordering::Relaxed);
+}
+
 /// Emits `AudioEvent::TrackEnded` for the engine's current voice (natural end).
 fn end_voice(engine: &mut Engine) {
     let voice_token = engine
@@ -124,6 +132,7 @@ fn audio_cmd_kind(c: &AudioCommand) -> &'static str {
         AudioCommand::FadeResume { .. } => "fade_resume",
         AudioCommand::SetVolume(_) => "volume",
         AudioCommand::SetDevice(_) => "device",
+        AudioCommand::SetRoute(_) => "route",
         AudioCommand::FadeOut { .. } => "fade_out",
         AudioCommand::Transition { .. } => "transition",
         AudioCommand::Shutdown => "shutdown",
@@ -154,7 +163,8 @@ fn end_preview_voice(engine: &mut Engine) {
     });
 }
 
-/// Simulate OBS reporting its current scene (Connected + Scenes).
+/// Simulate OBS reporting its current scene (Connected + Scenes) and the mixer
+/// having processed the resulting playback start.
 fn obs_scene(engine: &mut Engine, scene: &str) {
     engine.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
         version: "5.5.0".into(),
@@ -163,6 +173,7 @@ fn obs_scene(engine: &mut Engine, scene: &str) {
         scenes: vec![scene.to_string(), "Other".into()],
         current: Some(scene.to_string()),
     }));
+    mark_mixer_on_current(engine);
 }
 
 fn logs_contain(engine: &Engine, needle: &str) -> bool {
@@ -404,6 +415,7 @@ fn scene_switch_saves_position_and_resume_continues() {
     assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
     // Position continues from the offset: +5 s of audio → 25 s.
+    mark_mixer_on_current(&mut e);
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5);
     e.on_tick();
     assert_eq!(e.playback.position_ms, 25_000);
@@ -807,6 +819,7 @@ fn ordered_next_prev_stop_and_wrap() {
     let _ = audio_kinds(&w);
 
     // Prev past 3 s restarts the current track from 0.
+    mark_mixer_on_current(&mut e);
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 4);
     e.handle_command(Command::Prev);
     assert_eq!(e.playback.track_id, Some(102), "same track restarted");
@@ -815,6 +828,7 @@ fn ordered_next_prev_stop_and_wrap() {
     assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
 
     // At exactly 3 s or less it goes back normally.
+    mark_mixer_on_current(&mut e);
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 3);
     e.handle_command(Command::Prev);
     assert_eq!(e.playback.track_id, Some(101));
@@ -2691,6 +2705,7 @@ fn changing_output_device_while_playing_resumes_on_new_endpoint() {
     set_frames(&mut e, 0); // mixer resets frames_played on Play
     end_voice(&mut e);
     assert_eq!(e.playback.track_id, Some(102));
+    mark_mixer_on_current(&mut e);
     let _ = audio_kinds(&w);
 
     // Pause, play 3 s, then switch device again: stays paused, gate set BEFORE
@@ -3117,7 +3132,12 @@ fn obs_request_commands_forward_to_worker() {
     let cmds = w.obs_cmds();
     assert_eq!(cmds.len(), 3);
     assert!(matches!(cmds[0], ObsCommand::RefreshScenes));
-    assert!(matches!(cmds[1], ObsCommand::SetupSource));
+    assert!(matches!(
+        cmds[1],
+        ObsCommand::SetupSource {
+            route: crate::api::AudioRoute::Cable
+        }
+    ));
     match &cmds[2] {
         ObsCommand::Connect(cfg) => {
             assert_eq!(cfg.host, "127.0.0.1");
@@ -3219,12 +3239,18 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("source ready"));
     assert!(logs_contain(&e, "OBS setup: source ready"));
+    let notice = e.notice.as_ref().expect("setup success notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "source ready");
     e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
         ok: false,
         message: "no scenes".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("no scenes"));
     assert!(logs_contain(&e, "OBS setup failed: no scenes"));
+    let notice = e.notice.as_ref().expect("setup failure notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, "no scenes");
     e.handle_internal(InternalEvent::Obs(ObsEvent::Log {
         message: "worker says hi".into(),
     }));
@@ -6187,4 +6213,1533 @@ fn playlist_all_missing_local_files_warns_on_scene_start() {
         &e,
         "Playlist \"P\" has nothing playable: 2 local files not found on disk"
     ));
+}
+
+// ------------------------------------------------------------------ F-01 route switching / plugin link / installer
+
+fn connect_view() -> PluginLinkView {
+    PluginLinkView {
+        state: PluginLinkState::Connected,
+        plugin_version: Some("0.1.0".into()),
+        protocol: Some(1),
+        obs_version: Some("33.0.3".into()),
+        detail: None,
+        stats: Some(crate::api::PluginStats::default()),
+    }
+}
+
+#[test]
+fn route_switch_while_playing_restarts_same_track_at_captured_position() {
+    let dir = TestDir::new("route-playing");
+    let lib = fixture(dir.path(), 3);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102, 103],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(
+        e.mixer_voice_token.load(Ordering::Relaxed),
+        e.current.as_ref().unwrap().voice_token,
+        "first voice active in the mixer"
+    );
+    let _ = audio_kinds(&w);
+
+    let old_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let old_token = e.current.as_ref().unwrap().voice_token;
+    let gen_before = e.current.as_ref().unwrap().generation;
+    let mut rt_before = e.runtimes.get(&1).unwrap().clone();
+    let pl_before = e.playlist(1).unwrap().clone();
+
+    // 7 s of audio played.
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 7);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 7_000);
+    assert!(!e.dirty.settings);
+
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(e.settings.audio_route, AudioRoute::ObsPlugin);
+    assert!(e.dirty.settings, "route change persists in settings.json");
+    assert!(logs_contain(&e, "Audio route: OBS plugin (direct)"));
+
+    // Only SetRoute + restart (apply pause gate + Play): no Stop/FadeOut/Transition.
+    let cmds = w.audio_cmds();
+    let kinds: Vec<&str> = cmds.iter().map(audio_cmd_kind).collect();
+    assert_eq!(kinds, vec!["route", "resume", "play"]);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::SetRoute(AudioRoute::ObsPlugin)
+    ));
+
+    assert!(old_cancel.load(Ordering::Acquire), "old source cancelled");
+    let cur = e.current.as_ref().expect("restarted voice");
+    assert_eq!(cur.track_id, 101);
+    assert_eq!(cur.playlist_id, 1);
+    assert_eq!(cur.base_offset_ms, 7_000, "restart at captured position");
+    assert!(cur.generation > gen_before);
+    assert_ne!(cur.voice_token, old_token);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.playlist_id, Some(1));
+    assert_eq!(e.playback.scene.as_deref(), Some("S"));
+    assert_eq!(e.playback.position_ms, 7_000);
+
+    // Playlist cursor/mode/paused/on_enter untouched; only saved remembers the spot.
+    assert_eq!(e.playlist(1).unwrap(), &pl_before);
+    rt_before.saved = Some(ResumePoint {
+        track_id: 101,
+        position_ms: 7_000,
+    });
+    assert_eq!(e.runtimes.get(&1).unwrap(), &rt_before);
+
+    // A stale TrackEnded from the old voice is ignored: no advance, no new commands.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: old_token,
+    }));
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.current.as_ref().unwrap().track_id, 101);
+    assert!(w.audio_cmds().is_empty());
+
+    // Position continues from the captured offset on the new voice once the
+    // mixer has processed the restart Play (`frames_played` reset to 0).
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, 0);
+    assert_eq!(e.playback.position_ms, 7_000);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 2);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 9_000);
+
+    // Switching back to VB-Cable while playing does the same clean swap.
+    let old_cancel_cable = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    e.handle_command(Command::SetAudioRoute(AudioRoute::Cable));
+    assert_eq!(e.settings.audio_route, AudioRoute::Cable);
+    assert!(logs_contain(&e, "Audio route: VB-Cable"));
+    let kinds = audio_kinds(&w);
+    assert_eq!(kinds, vec!["route", "resume", "play"]);
+    assert!(old_cancel_cable.load(Ordering::Acquire));
+    let cur = e.current.as_ref().expect("restarted on cable");
+    assert_eq!(cur.track_id, 101);
+    assert_eq!(cur.base_offset_ms, 9_000);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.position_ms, 9_000);
+}
+
+#[test]
+fn route_switch_on_paused_voice_stays_paused_at_same_position() {
+    let dir = TestDir::new("route-paused");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 4);
+    e.handle_command(Command::TogglePause);
+    assert_eq!(e.playback.state, PlayState::Paused);
+    assert_eq!(e.playback.position_ms, 4_000);
+    assert!(e.playlist(1).unwrap().paused);
+    let _ = audio_kinds(&w);
+    let old_token = e.current.as_ref().unwrap().voice_token;
+    let old_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    let cmds = w.audio_cmds();
+    let kinds: Vec<&str> = cmds.iter().map(audio_cmd_kind).collect();
+    assert_eq!(kinds, vec!["route", "pause", "play"]);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::SetRoute(AudioRoute::ObsPlugin)
+    ));
+    assert!(old_cancel.load(Ordering::Acquire));
+    assert_eq!(e.playback.state, PlayState::Paused);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.position_ms, 4_000);
+    let cur = e.current.as_ref().expect("restarted paused voice");
+    assert_eq!(cur.base_offset_ms, 4_000);
+    assert_ne!(cur.voice_token, old_token);
+    assert!(
+        e.playlist(1).unwrap().paused,
+        "playlist pause flag untouched"
+    );
+    // A paused `Play` is counted by the mixer on its own token with frames reset.
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, 0);
+    assert_eq!(e.current_position_ms(), 4_000);
+
+    // A stale end from the old paused voice is also ignored.
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 9); // bogus clock change
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: old_token,
+    }));
+    assert_eq!(e.playback.state, PlayState::Paused);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.position_ms, 4_000);
+    assert!(w.audio_cmds().is_empty());
+}
+
+#[test]
+fn sink_switch_during_in_flight_crossfade_uses_new_tracks_base_offset() {
+    let dir = TestDir::new("route-crossfade");
+    let lib = fixture(dir.path(), 3);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102, 103],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(
+        e.mixer_voice_token.load(Ordering::Relaxed),
+        e.current.as_ref().unwrap().voice_token,
+        "no outgoing voice: the mixer counts the first voice"
+    );
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 10);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 10_000);
+    let _ = audio_kinds(&w);
+
+    // Crossfade Next: track 102 becomes current while the mixer still fades 101
+    // out (mixer token stays on the outgoing voice), so frames_played still
+    // belongs to the outgoing voice.
+    e.handle_command(Command::Next);
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert_eq!(e.playback.track_id, Some(102));
+    let cur = e.current.as_ref().unwrap();
+    assert_eq!(cur.track_id, 102);
+    assert!(e.swap_pending_for(cur), "mixer still counts outgoing voice");
+    assert_eq!(cur.base_offset_ms, 0);
+
+    // While the mixer has not swapped, the old voice's frames (still in
+    // frames_played) are ignored for the new track's position.
+    e.on_tick();
+    assert_eq!(
+        e.playback.position_ms, 0,
+        "outgoing voice frames must not count for track 102"
+    );
+    assert_eq!(e.current_position_ms(), 0);
+    e.save_current_to_runtime();
+    assert_eq!(
+        e.runtimes.get(&1).unwrap().saved,
+        Some(ResumePoint {
+            track_id: 102,
+            position_ms: 0
+        })
+    );
+
+    // Route switch inside the fade window restarts track 102 at its base offset (0),
+    // not at the old voice's 10 s.
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(audio_kinds(&w), vec!["route", "resume", "play"]);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 0);
+    assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 0);
+    assert_eq!(
+        e.runtimes.get(&1).unwrap().saved,
+        Some(ResumePoint {
+            track_id: 102,
+            position_ms: 0
+        })
+    );
+
+    // Crossfade Next to 103, then let the mixer swap and play 2 s of the new
+    // voice: a sink switch (back to VB-Cable) now captures base + frames (2 s).
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 3);
+    e.handle_command(Command::Next);
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert_eq!(e.playback.track_id, Some(103));
+    assert!(e.swap_pending_for(e.current.as_ref().unwrap()));
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 2);
+    e.on_tick();
+    assert_eq!(
+        e.playback.position_ms, 2_000,
+        "after the mixer swap, frames count for the new track"
+    );
+    assert_eq!(e.current_position_ms(), 2_000);
+    e.handle_command(Command::SetAudioRoute(AudioRoute::Cable));
+    assert_eq!(audio_kinds(&w), vec!["route", "resume", "play"]);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(103));
+    assert_eq!(e.playback.position_ms, 2_000);
+    let cur = e.current.as_ref().unwrap();
+    assert_eq!(cur.track_id, 103);
+    assert_eq!(cur.base_offset_ms, 2_000);
+}
+
+#[test]
+fn paused_mid_crossfade_keeps_new_track_base_position() {
+    let dir = TestDir::new("paused-crossfade");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.track_id, Some(101));
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 8);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 8_000);
+    let _ = audio_kinds(&w);
+
+    // Crossfade Next, then pause while the outgoing voice is still fading out.
+    e.handle_command(Command::Next);
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert_eq!(e.playback.track_id, Some(102));
+    let pending = e.current.as_ref().unwrap();
+    let pending_token = pending.voice_token;
+    let pending_cancel = Arc::clone(&pending.cancel);
+    assert!(e.swap_pending_for(pending), "mixer still counts old voice");
+
+    // Pausing mid-fade replaces the pending Transition with a fresh paused voice
+    // for the incoming track at its base offset: no gate fade on the old voice,
+    // old source cancelled, state paused.
+    e.handle_command(Command::TogglePause);
+    assert_eq!(audio_kinds(&w), vec!["pause", "play"]);
+    assert!(pending_cancel.load(Ordering::Acquire));
+    assert_eq!(e.playback.state, PlayState::Paused);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 0);
+    assert!(e.playlist(1).unwrap().paused);
+    let cur = e.current.as_ref().expect("fresh paused voice");
+    assert_eq!(cur.track_id, 102);
+    assert_eq!(cur.base_offset_ms, 0);
+    assert_ne!(cur.voice_token, pending_token);
+    assert!(logs_contain(&e, "Playing (paused)"));
+
+    // The fresh `Play` (even paused) is counted by the mixer on its own token
+    // with frames_played reset; a paused voice at base 0 reports 0.
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, 0);
+    assert_eq!(e.current_position_ms(), 0);
+    e.refresh_position();
+    assert_eq!(e.playback.position_ms, 0);
+    e.save_current_to_runtime();
+    assert_eq!(
+        e.runtimes.get(&1).unwrap().saved,
+        Some(ResumePoint {
+            track_id: 102,
+            position_ms: 0
+        })
+    );
+
+    // Unpausing continues from the base offset on the same voice; no stale
+    // outgoing frames leak in.
+    e.handle_command(Command::TogglePause);
+    assert_eq!(audio_kinds(&w), vec!["fade_resume"]);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 0);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 2);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 2_000);
+    assert_eq!(e.current_position_ms(), 2_000);
+
+    // A crossfade from a non-zero base offset (e.g. Resume): pausing while the
+    // mixer still counts the outgoing voice keeps that offset as the fresh
+    // paused voice's base.
+    let _ = audio_kinds(&w);
+    e.start_track(1, 102, 4_000, false, Some(500));
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 4_000);
+    assert!(e.swap_pending_for(e.current.as_ref().unwrap()));
+    e.handle_command(Command::TogglePause);
+    assert_eq!(audio_kinds(&w), vec!["pause", "play"]);
+    assert_eq!(e.playback.state, PlayState::Paused);
+    let cur = e.current.as_ref().unwrap();
+    assert_eq!(cur.track_id, 102);
+    assert_eq!(cur.base_offset_ms, 4_000);
+    assert_eq!(e.playback.position_ms, 4_000);
+
+    // A normal paused voice (mixer token matches, frames frozen) still counts
+    // its frozen frames: base + frames_ms().
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, 0);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 2);
+    assert_eq!(e.current_position_ms(), 6_000);
+}
+
+#[test]
+fn pause_after_crossfade_swap_keeps_new_voice_position() {
+    let dir = TestDir::new("pause-after-swap");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 8);
+    e.on_tick();
+    let _ = audio_kinds(&w);
+
+    e.handle_command(Command::Next);
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert!(e.swap_pending_for(e.current.as_ref().unwrap()));
+
+    // Mixer has swapped to track 102 and played 500 ms: its token now matches
+    // the loaded voice, so pausing uses the normal gate path at the real offset.
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 / 2);
+    e.handle_command(Command::TogglePause);
+    assert_eq!(audio_kinds(&w), vec!["fade_pause"]);
+    assert_eq!(e.playback.state, PlayState::Paused);
+    let voice_token = e.current.as_ref().unwrap().voice_token;
+    assert_eq!(
+        e.mixer_voice_token.load(Ordering::Relaxed),
+        voice_token,
+        "paused loaded voice keeps its token"
+    );
+    assert_eq!(e.playback.position_ms, 500);
+    assert_eq!(e.current_position_ms(), 500);
+    e.refresh_position();
+    assert_eq!(e.playback.position_ms, 500);
+    e.save_current_to_runtime();
+    assert_eq!(
+        e.runtimes.get(&1).unwrap().saved,
+        Some(ResumePoint {
+            track_id: 102,
+            position_ms: 500
+        })
+    );
+
+    // A sink switch while paused uses base + frozen frames (500 ms), not base 0,
+    // and stays paused at that position.
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(audio_kinds(&w), vec!["route", "pause", "play"]);
+    assert_eq!(e.playback.state, PlayState::Paused);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 500);
+    assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 500);
+}
+
+#[test]
+fn set_playlist_paused_mid_crossfade_also_starts_fresh_paused_voice() {
+    let dir = TestDir::new("set-paused-crossfade");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.track_id, Some(101));
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 6);
+    e.on_tick();
+    let _ = audio_kinds(&w);
+
+    e.handle_command(Command::Next);
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    assert_eq!(e.playback.track_id, Some(102));
+    let pending_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+
+    e.handle_command(Command::SetPlaylistPaused {
+        id: 1,
+        paused: true,
+    });
+    assert_eq!(audio_kinds(&w), vec!["pause", "play"]);
+    assert!(pending_cancel.load(Ordering::Acquire));
+    assert!(e.playlist(1).unwrap().paused);
+    assert_eq!(e.playback.state, PlayState::Paused);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 0);
+    let cur = e.current.as_ref().unwrap();
+    assert_eq!(cur.base_offset_ms, 0);
+    assert!(e.swap_pending_for(cur));
+
+    // Unpausing the playlist resumes the fresh paused voice from its base.
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, 0);
+    e.handle_command(Command::SetPlaylistPaused {
+        id: 1,
+        paused: false,
+    });
+    assert_eq!(audio_kinds(&w), vec!["fade_resume"]);
+    assert!(!e.playlist(1).unwrap().paused);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.position_ms, 0);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 1_000);
+}
+
+#[test]
+fn crossfade_save_and_scene_switch_use_new_tracks_base_position() {
+    let dir = TestDir::new("scene-crossfade");
+    let lib = fixture(dir.path(), 3);
+    let pls = vec![
+        playlist(
+            1,
+            "P",
+            Some("S"),
+            PlaybackMode::Ordered,
+            OnEnter::Resume,
+            &[101, 102],
+        ),
+        playlist(
+            2,
+            "Other",
+            Some("Other"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[103],
+        ),
+    ];
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.track_id, Some(101));
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 5_000);
+
+    // Crossfade Next then immediately switch scene inside the fade window: the
+    // outgoing playlist remembers the NEW track 102 at its base (0), not 101's 5 s.
+    e.handle_command(Command::Next);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert!(e.swap_pending_for(e.current.as_ref().unwrap()));
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5); // still old voice's frames
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Other".into(),
+    }));
+    assert_eq!(
+        e.runtimes.get(&1).unwrap().saved,
+        Some(ResumePoint {
+            track_id: 102,
+            position_ms: 0
+        })
+    );
+    assert_eq!(e.playback.track_id, Some(103));
+    assert_eq!(e.playback.playlist_id, Some(2));
+
+    // Back to S (OnEnter::Resume): resumes track 102 at its base position 0.
+    set_frames(&mut e, 0);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "S".into(),
+    }));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 0);
+    assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 0);
+}
+
+#[test]
+fn route_switch_when_idle_only_swaps_sink_and_same_route_is_noop() {
+    let dir = TestDir::new("route-idle");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+    assert!(e.current.is_none());
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert!(!e.dirty.settings);
+
+    // Same-route command is a no-op: no audio command, no dirty flag, no log.
+    let logs_before = e.logs.len();
+    e.handle_command(Command::SetAudioRoute(AudioRoute::Cable));
+    assert!(w.audio_cmds().is_empty());
+    assert!(!e.dirty.settings);
+    assert_eq!(e.logs.len(), logs_before);
+
+    // Idle switch only swaps the sink.
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    let cmds = w.audio_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::SetRoute(AudioRoute::ObsPlugin)
+    ));
+    assert_eq!(e.settings.audio_route, AudioRoute::ObsPlugin);
+    assert!(e.dirty.settings);
+    assert!(e.current.is_none());
+    assert_eq!(e.playback.state, PlayState::Stopped);
+
+    // Repeating the same route after it is active changes nothing.
+    e.dirty.settings = false;
+    let logs_before = e.logs.len();
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert!(w.audio_cmds().is_empty());
+    assert!(!e.dirty.settings);
+    assert_eq!(e.logs.len(), logs_before);
+}
+
+#[test]
+fn route_switch_missing_track_or_playlist_falls_back_gracefully() {
+    // Track removed from the library while its voice is loaded.
+    let dir = TestDir::new("route-missing-track");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    let old_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = audio_kinds(&w);
+    e.library.tracks.retain(|t| t.id != 101);
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(audio_kinds(&w), vec!["route"]);
+    assert!(old_cancel.load(Ordering::Acquire));
+    assert!(e.current.is_none());
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.playback.track_id, None);
+    assert_eq!(e.playback.position_ms, 0);
+    assert_eq!(e.playback.playlist_id, Some(1));
+    assert_eq!(e.playback.scene.as_deref(), Some("S"));
+
+    // Playlist removed while its voice is loaded.
+    let dir2 = TestDir::new("route-missing-playlist");
+    let lib2 = fixture(dir2.path(), 2);
+    let pls2 = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e2, w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, pls2, Settings::default());
+    obs_scene(&mut e2, "S");
+    let old_cancel2 = Arc::clone(&e2.current.as_ref().unwrap().cancel);
+    let _ = audio_kinds(&w2);
+    e2.playlists.clear();
+    e2.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(audio_kinds(&w2), vec!["route"]);
+    assert!(old_cancel2.load(Ordering::Acquire));
+    assert!(e2.current.is_none());
+    assert_eq!(e2.playback.state, PlayState::Stopped);
+    assert_eq!(e2.playback.track_id, None);
+    assert_eq!(e2.playback.playlist_id, None);
+    assert_eq!(e2.playback.scene.as_deref(), Some("S"));
+}
+
+#[test]
+fn update_settings_audio_route_switches_and_echo_does_nothing() {
+    let dir = TestDir::new("update-route");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 3);
+    e.on_tick();
+    let _ = audio_kinds(&w);
+
+    // Unchanged settings echo: no route switch, no dirty flag.
+    e.handle_command(Command::UpdateSettings(Box::new(e.settings.clone())));
+    assert!(w.audio_cmds().is_empty());
+    assert!(!e.dirty.settings);
+
+    // Route change via UpdateSettings applies the same switch-at-position.
+    let mut changed = e.settings.clone();
+    changed.audio_route = AudioRoute::ObsPlugin;
+    e.handle_command(Command::UpdateSettings(Box::new(changed)));
+    assert_eq!(e.settings.audio_route, AudioRoute::ObsPlugin);
+    assert!(e.dirty.settings);
+    assert!(logs_contain(&e, "Audio route: OBS plugin (direct)"));
+    assert_eq!(audio_kinds(&w), vec!["route", "resume", "play"]);
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.position_ms, 3_000);
+    assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 3_000);
+
+    // A follow-up SetAudioRoute with the same route (e.g. UI command + echo) is a no-op.
+    e.dirty.settings = false;
+    let logs_before = e.logs.len();
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert!(w.audio_cmds().is_empty());
+    assert!(!e.dirty.settings);
+    assert_eq!(e.logs.len(), logs_before);
+}
+
+#[test]
+fn device_change_on_plugin_route_does_not_restart_voice() {
+    let dir = TestDir::new("plugin-route-device");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let initial = Settings {
+        audio_route: AudioRoute::ObsPlugin,
+        output_device: Some("old".into()),
+        output_device_name: "Old".into(),
+        ..Settings::default()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, initial);
+    obs_scene(&mut e, "S");
+    assert_eq!(e.settings.audio_route, AudioRoute::ObsPlugin);
+    assert_eq!(e.playback.track_id, Some(101));
+    let token = e.current.as_ref().unwrap().voice_token;
+    let generation = e.current.as_ref().unwrap().generation;
+    let cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 5_000);
+    let _ = audio_kinds(&w);
+
+    // Device change while staying on the plugin route: SetDevice only (remembered
+    // cable endpoint + friendly-name resolution); the active plugin voice is not
+    // taken/cancelled/restarted.
+    let mut changed = e.settings.clone();
+    changed.output_device = Some("new".into());
+    changed.output_device_name = "New".into();
+    e.handle_command(Command::UpdateSettings(Box::new(changed)));
+    let cmds = w.audio_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        AudioCommand::SetDevice(id) => assert_eq!(id.as_deref(), Some("new")),
+        other => panic!("expected only SetDevice, got {other:?}"),
+    }
+    assert_eq!(e.settings.output_device.as_deref(), Some("new"));
+    assert_eq!(e.settings.output_device_name, "New");
+    assert!(e.dirty.settings);
+    let cur = e.current.as_ref().expect("voice kept");
+    assert_eq!(cur.track_id, 101);
+    assert_eq!(cur.voice_token, token, "no new voice started");
+    assert_eq!(cur.generation, generation, "same source kept");
+    assert!(!cancel.load(Ordering::Acquire), "source not cancelled");
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.position_ms, 5_000);
+
+    // The untouched voice keeps advancing from the same frames.
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 6);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 6_000);
+
+    // Switching to Cable while changing the device still restarts the voice at
+    // the captured position on the new route/endpoint.
+    let mut switch = e.settings.clone();
+    switch.audio_route = AudioRoute::Cable;
+    switch.output_device = Some("cable".into());
+    switch.output_device_name = "Cable".into();
+    e.handle_command(Command::UpdateSettings(Box::new(switch)));
+    assert_eq!(audio_kinds(&w), vec!["device", "route", "resume", "play"]);
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "route switch replaces voice"
+    );
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    assert_eq!(e.playback.position_ms, 6_000);
+    assert_eq!(e.current.as_ref().unwrap().base_offset_ms, 6_000);
+}
+
+#[test]
+fn update_settings_obs_install_path_forwards_candidate_until_accepted() {
+    let dir = TestDir::new("install-path");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    // Candidate path via UpdateSettings: trimmed, forwarded, not persisted yet.
+    let mut changed = e.settings.clone();
+    changed.obs_install_path = Some("  D:/Portable OBS  ".into());
+    e.handle_command(Command::UpdateSettings(Box::new(changed)));
+    assert_eq!(e.settings.obs_install_path, None);
+    assert!(!e.dirty.settings, "unvalidated path never persists");
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        InstallCommand::SetObsPath(path) => {
+            assert_eq!(path.as_deref(), Some("D:/Portable OBS"));
+        }
+        other => panic!("expected SetObsPath, got {other:?}"),
+    }
+    assert!(logs_contain(&e, "Checking OBS folder"));
+
+    // Echo of the (still old) settings does nothing.
+    e.handle_command(Command::UpdateSettings(Box::new(e.settings.clone())));
+    assert!(w.install_cmds().is_empty());
+
+    // PathAccepted persists the validated value and saves.
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::PathAccepted(
+        Some("D:/Portable OBS".into()),
+    )));
+    assert_eq!(
+        e.settings.obs_install_path.as_deref(),
+        Some("D:/Portable OBS")
+    );
+    assert!(e.dirty.settings);
+    assert!(logs_contain(&e, "Using OBS folder D:/Portable OBS"));
+    let notice = e.notice.as_ref().expect("accepted path notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.message, "OBS folder set: D:/Portable OBS");
+
+    // Same accepted path again changes nothing (no re-dirty).
+    e.dirty.settings = false;
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::PathAccepted(
+        Some("D:/Portable OBS".into()),
+    )));
+    assert!(!e.dirty.settings);
+
+    // Clearing the candidate via UpdateSettings forwards None and keeps the old
+    // path until the installer accepts the clear.
+    let mut cleared = e.settings.clone();
+    cleared.obs_install_path = None;
+    e.handle_command(Command::UpdateSettings(Box::new(cleared)));
+    assert_eq!(
+        e.settings.obs_install_path.as_deref(),
+        Some("D:/Portable OBS")
+    );
+    assert!(!e.dirty.settings);
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(&cmds[0], InstallCommand::SetObsPath(None)));
+    assert!(logs_contain(&e, "Clearing OBS folder"));
+
+    // PathRejected keeps the previous path, publishes the error view and warns.
+    let rejected_view = PluginInstallView {
+        state: crate::api::PluginInstallState::Error,
+        detail: Some("That folder has no obs64.exe".into()),
+        ..PluginInstallView::default()
+    };
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::PathRejected {
+        message: "Not a valid OBS folder".into(),
+        view: rejected_view.clone(),
+    }));
+    assert_eq!(
+        e.settings.obs_install_path.as_deref(),
+        Some("D:/Portable OBS")
+    );
+    assert_eq!(e.plugin_install, rejected_view);
+    let notice = e.notice.as_ref().expect("rejected path warning");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, "Not a valid OBS folder");
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.level == "warn" && l.text == "Not a valid OBS folder"));
+
+    // Accepting the clear persists None and posts an Info notice.
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::PathAccepted(
+        None,
+    )));
+    assert_eq!(e.settings.obs_install_path, None);
+    assert!(e.dirty.settings);
+    assert!(logs_contain(
+        &e,
+        "Cleared the custom OBS folder; using automatic discovery"
+    ));
+    let notice = e.notice.as_ref().expect("cleared path notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(
+        notice.message,
+        "OBS folder cleared; using automatic discovery"
+    );
+}
+
+#[test]
+fn plugin_link_events_update_snapshot_context_and_log_once() {
+    let dir = TestDir::new("plugin-link");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    let connected = connect_view();
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    assert_eq!(e.snapshot().plugin_link, connected);
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        InstallCommand::Context(ctx) => {
+            assert_eq!(ctx.link, connected);
+            assert!(!ctx.obs_connected);
+            assert!(!ctx.obs_streaming);
+            assert!(!ctx.obs_recording);
+        }
+        other => panic!("expected Context, got {other:?}"),
+    }
+    assert!(logs_contain(
+        &e,
+        "OBS plugin connected: version 0.1.0 (protocol 1)"
+    ));
+    assert!(logs_contain(&e, "OBS 33.0.3"));
+
+    // Repeated identical view: no extra log, no extra context push.
+    let logs_before = e.logs.len();
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    assert_eq!(e.logs.len(), logs_before);
+    assert!(w.install_cmds().is_empty());
+
+    // Stats-only refresh updates the snapshot silently.
+    let mut refreshed = connected.clone();
+    refreshed.stats = Some(crate::api::PluginStats {
+        buffered_packets: 2,
+        underruns: 5,
+        ..Default::default()
+    });
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(refreshed.clone())));
+    assert_eq!(e.snapshot().plugin_link, refreshed);
+    assert_eq!(e.logs.len(), logs_before);
+    assert!(w.install_cmds().is_empty());
+
+    // Disconnect back to Listening logs the transition once and pushes context.
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        PluginLinkView::default(),
+    )));
+    assert!(logs_contain(&e, "OBS plugin disconnected"));
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        InstallCommand::Context(ctx) if ctx.link == PluginLinkView::default()
+    ));
+
+    // Incompatible and Error states log at warn/error with their detail.
+    let incompatible = PluginLinkView {
+        state: PluginLinkState::Incompatible,
+        plugin_version: Some("0.1.0".into()),
+        protocol: Some(2),
+        detail: Some("protocol 2 is not supported".into()),
+        ..PluginLinkView::default()
+    };
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        incompatible.clone(),
+    )));
+    assert_eq!(e.snapshot().plugin_link, incompatible);
+    assert!(e.logs.iter().any(|l| l.level == "warn"
+        && l.text.contains("OBS plugin link incompatible")
+        && l.text.contains("protocol 2 is not supported")));
+    let broken = PluginLinkView {
+        state: PluginLinkState::Error,
+        detail: Some("pipe creation failed".into()),
+        ..PluginLinkView::default()
+    };
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(broken)));
+    assert!(e.logs.iter().any(|l| l.level == "error"
+        && l.text.contains("OBS plugin link error")
+        && l.text.contains("pipe creation failed")));
+
+    // Plugin log events are appended with their level.
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Log {
+        level: "warn".into(),
+        text: "plugin says hi".into(),
+    }));
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.level == "warn" && l.text == "plugin says hi"));
+}
+
+#[test]
+fn plugin_link_loss_on_plugin_route_warns_once_and_reconnect_informs() {
+    let dir = TestDir::new("plugin-link-loss");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let settings = Settings {
+        audio_route: AudioRoute::ObsPlugin,
+        ..Settings::default()
+    };
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert!(e.notice.is_none());
+
+    let connected = connect_view();
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    assert!(
+        e.notice.is_none(),
+        "first connect is not a reconnect notice"
+    );
+
+    // Stats-only refresh stays silent.
+    let mut refreshed = connected.clone();
+    refreshed.stats = Some(crate::api::PluginStats {
+        underruns: 2,
+        ..Default::default()
+    });
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(refreshed)));
+    assert!(e.notice.is_none());
+
+    // Connected -> Listening while playing on the plugin route: one Warning.
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        PluginLinkView::default(),
+    )));
+    let notice = e.notice.as_ref().expect("link loss warning");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(
+        notice.message,
+        "OBS plugin link lost — OBS is not receiving audio"
+    );
+    let seq = notice.seq;
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.text.contains("OBS plugin disconnected")));
+
+    // Repeated Listening updates do not spam notices.
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        PluginLinkView::default(),
+    )));
+    assert_eq!(e.notice.as_ref().unwrap().seq, seq);
+    assert_eq!(e.snapshot().recent_notices.len(), 1);
+
+    // Reconnect after the loss while still playing: Info notice.
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    let notice = e.notice.as_ref().expect("reconnect notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert!(notice.message.contains("OBS plugin reconnected"));
+    let reconnect_seq = notice.seq;
+
+    // Connected -> Error: Warning naming the loss and detail.
+    let broken = PluginLinkView {
+        state: PluginLinkState::Error,
+        detail: Some("pipe broken".into()),
+        ..PluginLinkView::default()
+    };
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(broken)));
+    let notice = e.notice.as_ref().expect("link error warning");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert!(notice.message.contains("OBS plugin link error"));
+    assert!(notice.message.contains("OBS is not receiving audio"));
+    assert!(notice.message.contains("pipe broken"));
+    assert!(notice.seq > reconnect_seq);
+
+    // Reconnect then Connected -> Incompatible: Warning naming the refusal.
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    let incompatible = PluginLinkView {
+        state: PluginLinkState::Incompatible,
+        plugin_version: Some("0.1.0".into()),
+        protocol: Some(2),
+        detail: Some("protocol 2 is not supported".into()),
+        ..PluginLinkView::default()
+    };
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(incompatible)));
+    let notice = e.notice.as_ref().expect("incompatible warning");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert!(notice.message.contains("OBS plugin link incompatible"));
+    assert!(notice.message.contains("OBS is not receiving audio"));
+    assert!(notice.message.contains("protocol 2 is not supported"));
+}
+
+#[test]
+fn plugin_link_loss_has_no_notice_on_cable_route_or_when_idle() {
+    // Cable route: playing, but link loss stays log-only for the other route.
+    let dir = TestDir::new("plugin-link-loss-cable");
+    let lib = fixture(dir.path(), 1);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101],
+    )];
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    assert_eq!(e.playback.state, PlayState::Playing);
+    let connected = connect_view();
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        PluginLinkView::default(),
+    )));
+    assert!(e.notice.is_none());
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.text.contains("OBS plugin disconnected")));
+
+    // Plugin route but no active voice: no notice either.
+    let dir2 = TestDir::new("plugin-link-loss-idle");
+    let lib2 = fixture(dir2.path(), 1);
+    let settings = Settings {
+        audio_route: AudioRoute::ObsPlugin,
+        ..Settings::default()
+    };
+    let (mut e2, _w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, Vec::new(), settings);
+    e2.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected)));
+    e2.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        PluginLinkView::default(),
+    )));
+    assert!(e2.notice.is_none());
+}
+
+#[test]
+fn mixer_voice_token_gates_elapsed_time_and_ignores_stale_tokens() {
+    let dir = TestDir::new("mixer-token");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    let first_token = e.current.as_ref().unwrap().voice_token;
+    assert_eq!(e.mixer_voice_token.load(Ordering::Relaxed), first_token);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 5_000);
+    let _ = audio_kinds(&w);
+
+    // Next starts track 102 as a Transition: mixer token stays on outgoing 101
+    // (first_token), so elapsed is 0 even though frames_played still has 101's
+    // frames (and even if more old-voice frames accumulate).
+    e.handle_command(Command::Next);
+    let second_token = e.current.as_ref().unwrap().voice_token;
+    assert_ne!(second_token, first_token);
+    assert_eq!(e.mixer_voice_token.load(Ordering::Relaxed), first_token);
+    assert!(e.swap_pending_for(e.current.as_ref().unwrap()));
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 12);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 0);
+    assert_eq!(e.current_position_ms(), 0);
+
+    // A stale TrackEnded for the old voice is ignored while pending and after
+    // the swap; the loaded track stays 102.
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: first_token,
+    }));
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.current.as_ref().unwrap().voice_token, second_token);
+
+    // Mixer completes the swap: token now matches, frames count for track 102.
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 1_000);
+    assert_eq!(e.current_position_ms(), 1_000);
+    e.handle_internal(InternalEvent::Audio(AudioEvent::TrackEnded {
+        voice_token: first_token,
+    }));
+    assert_eq!(e.playback.track_id, Some(102));
+    assert_eq!(e.playback.position_ms, 1_000);
+
+    // Mixer clearing its token (0) while a fresh voice has not been counted yet
+    // also reports the voice's base offset until the mixer sets its token.
+    e.handle_command(Command::Next); // 102 -> wraps to 101
+    assert_eq!(e.playback.track_id, Some(101));
+    e.mixer_voice_token.store(0, Ordering::Relaxed);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 3);
+    assert!(e.swap_pending_for(e.current.as_ref().unwrap()));
+    assert_eq!(e.current_position_ms(), 0);
+    mark_mixer_on_current(&mut e);
+    set_frames(&mut e, audio::SAMPLE_RATE as u64 * 2);
+    e.on_tick();
+    assert_eq!(e.playback.position_ms, 2_000);
+}
+
+#[test]
+fn switching_to_plugin_route_with_unhealthy_link_warns_when_active() {
+    // Playing on Cable while the plugin link is already Listening (unhealthy):
+    // switching the route onto the plugin now surfaces one Warning.
+    let dir = TestDir::new("route-unhealthy-listening");
+    let lib = fixture(dir.path(), 2);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+    let _ = audio_kinds(&w);
+    assert!(e.notice.is_none());
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(audio_kinds(&w), vec!["route", "resume", "play"]);
+    let notice = e.notice.as_ref().expect("unhealthy route switch warning");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(
+        notice.message,
+        "OBS plugin link lost — OBS is not receiving audio"
+    );
+    let seq = notice.seq;
+
+    // Same-route no-op does not post another notice.
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(e.notice.as_ref().unwrap().seq, seq);
+
+    // Reconnect while active clears the loss flag and posts the Info notice.
+    let connected = connect_view();
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    let notice = e.notice.as_ref().unwrap();
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert!(notice.message.contains("OBS plugin reconnected"));
+
+    // Incompatible link while on Cable: silent; switching to the plugin route
+    // while active warns with the incompatibility detail.
+    let dir2 = TestDir::new("route-unhealthy-incompatible");
+    let lib2 = fixture(dir2.path(), 1);
+    let pls2 = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101],
+    )];
+    let (mut e2, _w2) =
+        Engine::for_test(dir2.path().to_path_buf(), lib2, pls2, Settings::default());
+    obs_scene(&mut e2, "S");
+    e2.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
+    let incompatible = PluginLinkView {
+        state: PluginLinkState::Incompatible,
+        plugin_version: Some("0.1.0".into()),
+        protocol: Some(2),
+        detail: Some("protocol 2 is not supported".into()),
+        ..PluginLinkView::default()
+    };
+    e2.handle_internal(InternalEvent::Plugin(PluginEvent::Link(incompatible)));
+    assert!(e2.notice.is_none(), "Cable route stays silent");
+    e2.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    let notice = e2.notice.as_ref().expect("incompatible route warning");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert!(notice.message.contains("OBS plugin link incompatible"));
+    assert!(notice.message.contains("OBS is not receiving audio"));
+    assert!(notice.message.contains("protocol 2 is not supported"));
+
+    // Idle engine switching to the plugin route with an Error link: no notice.
+    let dir3 = TestDir::new("route-unhealthy-idle");
+    let lib3 = fixture(dir3.path(), 1);
+    let (mut e3, _w3) = Engine::for_test(
+        dir3.path().to_path_buf(),
+        lib3,
+        Vec::new(),
+        Settings::default(),
+    );
+    let broken = PluginLinkView {
+        state: PluginLinkState::Error,
+        detail: Some("pipe error".into()),
+        ..PluginLinkView::default()
+    };
+    e3.handle_internal(InternalEvent::Plugin(PluginEvent::Link(broken)));
+    e3.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert!(e3.notice.is_none());
+}
+
+#[test]
+fn setup_message_clears_on_route_change_connect_and_disconnect() {
+    let dir = TestDir::new("setup-message-clear");
+    let lib = fixture(dir.path(), 1);
+    let pls = vec![playlist(
+        1,
+        "P",
+        Some("S"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101],
+    )];
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    obs_scene(&mut e, "S");
+
+    // Route change via SetAudioRoute clears the stale setup message.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
+        ok: true,
+        message: "source ready".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("source ready"));
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(e.obs.setup_message, None);
+
+    // Route change via UpdateSettings clears it too.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
+        ok: true,
+        message: "source ready again".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("source ready again"));
+    let mut s = e.settings.clone();
+    s.audio_route = AudioRoute::Cable;
+    e.handle_command(Command::UpdateSettings(Box::new(s)));
+    assert_eq!(e.obs.setup_message, None);
+
+    // Disconnect clears it.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
+        ok: false,
+        message: "source failed".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("source failed"));
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
+        reason: "gone".into(),
+    }));
+    assert_eq!(e.obs.setup_message, None);
+
+    // A fresh OBS session (Connected) also starts without a stale message.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
+        ok: true,
+        message: "old session".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("old session"));
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
+        version: "5.5.0".into(),
+    }));
+    assert_eq!(e.obs.setup_message, None);
+}
+
+#[test]
+fn installer_events_update_view_notice_and_log() {
+    let dir = TestDir::new("plugin-install-events");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    let view = PluginInstallView {
+        obs: Vec::new(),
+        selected_obs_path: Some("C:/Program Files/obs-studio".into()),
+        bundled_plugin_version: "0.1.0".into(),
+        state: crate::api::PluginInstallState::Current,
+        detail: Some("OBS plugin 0.1.0 is installed".into()),
+        targets: Vec::new(),
+        pending: None,
+    };
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(
+        view.clone(),
+    )));
+    assert_eq!(e.snapshot().plugin_install, view);
+    assert!(e.notice.is_none());
+    assert!(e.logs.is_empty());
+
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::Notice {
+        level: NoticeLevel::Success,
+        message: "Installed OBS plugin 0.1.0".into(),
+    }));
+    let notice = e.notice.as_ref().expect("installer notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, "Installed OBS plugin 0.1.0");
+    assert_eq!(e.snapshot().notice.as_ref(), Some(notice));
+
+    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::Log {
+        level: "warn".into(),
+        text: "installer warning".into(),
+    }));
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.level == "warn" && l.text == "installer warning"));
+}
+
+#[test]
+fn plugin_commands_forward_to_installer_and_shutdown() {
+    let dir = TestDir::new("plugin-cmds");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    e.handle_command(Command::SetObsInstallPath(Some("  C:/OBS  ".into())));
+    e.handle_command(Command::SetObsInstallPath(Some("   ".into())));
+    e.handle_command(Command::SetObsInstallPath(None));
+    e.handle_command(Command::InstallOrUpdatePlugin);
+    e.handle_command(Command::UninstallPlugin);
+    e.handle_command(Command::RestartObsForPlugin);
+
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 6);
+    match &cmds[0] {
+        InstallCommand::SetObsPath(path) => assert_eq!(path.as_deref(), Some("C:/OBS")),
+        other => panic!("expected SetObsPath, got {other:?}"),
+    }
+    assert!(matches!(&cmds[1], InstallCommand::SetObsPath(None)));
+    assert!(matches!(&cmds[2], InstallCommand::SetObsPath(None)));
+    assert!(matches!(&cmds[3], InstallCommand::InstallOrUpdate));
+    assert!(matches!(&cmds[4], InstallCommand::Uninstall));
+    assert!(matches!(&cmds[5], InstallCommand::RestartObs));
+    assert!(logs_contain(&e, "Checking OBS folder"));
+    assert!(logs_contain(&e, "Clearing OBS folder"));
+    assert!(logs_contain(&e, "Installing or updating the OBS plugin"));
+    assert!(logs_contain(&e, "Uninstalling the OBS plugin"));
+    assert!(logs_contain(&e, "Restarting OBS for the plugin update"));
+
+    // SetObsInstallPath never persists the raw candidate itself.
+    assert_eq!(e.settings.obs_install_path, None);
+    assert!(!e.dirty.settings);
+
+    // Shutdown tells the installer worker to stop. Tests have no real worker
+    // (`install` is None), so the engine sends `InstallCommand::Shutdown` to the
+    // injected channel; production calls `InstallHandle::shutdown(timeout)`.
+    e.shutdown();
+    let cmds = w.install_cmds();
+    assert!(cmds.iter().any(|c| matches!(c, InstallCommand::Shutdown)));
+}
+
+#[test]
+fn obs_connection_and_activity_push_install_context() {
+    let dir = TestDir::new("install-context");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        Vec::new(),
+        Settings::default(),
+    );
+
+    let connected_view = connect_view();
+    e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
+        connected_view.clone(),
+    )));
+    let _ = w.install_cmds(); // link context
+
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
+        version: "5.5.0".into(),
+    }));
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        InstallCommand::Context(ctx) => {
+            assert_eq!(ctx.link, connected_view);
+            assert!(ctx.obs_connected);
+            assert!(!ctx.obs_streaming);
+            assert!(!ctx.obs_recording);
+        }
+        other => panic!("expected Context, got {other:?}"),
+    }
+
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Activity {
+        streaming: true,
+        recording: false,
+    }));
+    assert!(e.obs.streaming);
+    assert!(!e.obs.recording);
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        InstallCommand::Context(ctx) => {
+            assert!(ctx.obs_connected);
+            assert!(ctx.obs_streaming);
+            assert!(!ctx.obs_recording);
+            assert_eq!(ctx.link, connected_view);
+        }
+        other => panic!("expected Context, got {other:?}"),
+    }
+
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Activity {
+        streaming: true,
+        recording: true,
+    }));
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        InstallCommand::Context(ctx)
+            if ctx.obs_connected && ctx.obs_streaming && ctx.obs_recording
+    ));
+
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
+        reason: "gone".into(),
+    }));
+    assert!(!e.obs.connected);
+    assert!(!e.obs.streaming);
+    assert!(!e.obs.recording);
+    let cmds = w.install_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        InstallCommand::Context(ctx)
+            if !ctx.obs_connected && !ctx.obs_streaming && !ctx.obs_recording
+                && ctx.link == connected_view
+    ));
+}
+
+#[test]
+fn setup_obs_source_uses_current_audio_route() {
+    let dir = TestDir::new("setup-route-plugin");
+    let lib = fixture(dir.path(), 1);
+    let settings = Settings {
+        audio_route: AudioRoute::ObsPlugin,
+        ..Settings::default()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
+    e.handle_command(Command::SetupObsSource);
+    let cmds = w.obs_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        ObsCommand::SetupSource {
+            route: AudioRoute::ObsPlugin
+        }
+    ));
+    assert!(logs_contain(&e, "OBS plugin (direct)"));
+
+    let dir2 = TestDir::new("setup-route-cable");
+    let lib2 = fixture(dir2.path(), 1);
+    let (mut e2, w2) = Engine::for_test(
+        dir2.path().to_path_buf(),
+        lib2,
+        Vec::new(),
+        Settings::default(),
+    );
+    e2.handle_command(Command::SetupObsSource);
+    let cmds = w2.obs_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        ObsCommand::SetupSource {
+            route: AudioRoute::Cable
+        }
+    ));
+    assert!(logs_contain(&e2, "VB-Cable"));
 }

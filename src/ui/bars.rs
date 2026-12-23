@@ -12,7 +12,92 @@ use super::{
     active_playlist_id, playlist_by_id, playlist_for_scene, sync_drafts, AppState, Screen,
     ScrubOverride, SettingsTab,
 };
-use crate::api::{Command, LogLine, PlayState, PlaybackMode};
+use crate::api::{
+    AudioRoute, Command, LogLine, PlayState, PlaybackMode, PluginLinkState, PluginLinkView,
+};
+
+/// Tone of the compact plugin-link chip on the main screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipTone {
+    Warn,
+    Error,
+}
+
+/// Compact main-screen warning when the OBS plugin route has no healthy audio flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PluginLinkChip {
+    label: &'static str,
+    tone: ChipTone,
+    tooltip: String,
+}
+
+/// Show the plugin-link chip only on the OBS plugin route when the link is not connected
+/// (waiting / incompatible / error). A connected link stays hidden regardless of playback.
+fn plugin_link_chip(route: AudioRoute, link: &PluginLinkView) -> Option<PluginLinkChip> {
+    if route != AudioRoute::ObsPlugin {
+        return None;
+    }
+    let tooltip = |fallback: &str| -> String {
+        match link
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            Some(detail) if detail.to_ascii_lowercase().contains("open settings") => {
+                detail.to_string()
+            }
+            Some(detail) => {
+                format!("{detail}\nClick or press Enter to open Settings \u{2192} OBS")
+            }
+            None => format!("{fallback} Click or press Enter to open Settings \u{2192} OBS."),
+        }
+    };
+    match link.state {
+        PluginLinkState::Listening => Some(PluginLinkChip {
+            label: "Plugin link: waiting",
+            tone: ChipTone::Warn,
+            tooltip: tooltip("Waiting for the OBS source plugin."),
+        }),
+        PluginLinkState::Incompatible => Some(PluginLinkChip {
+            label: "Plugin link: incompatible",
+            tone: ChipTone::Error,
+            tooltip: tooltip("Plugin protocol incompatible \u{2014} update the app."),
+        }),
+        PluginLinkState::Error => Some(PluginLinkChip {
+            label: "Plugin link: error",
+            tone: ChipTone::Error,
+            tooltip: tooltip("Plugin link error."),
+        }),
+        PluginLinkState::Connected => None,
+    }
+}
+
+/// Status-bar audio label for the active route; on the OBS plugin route it appends the broken
+/// link state, and stays plain `Audio: <sink>` when the plugin link is connected.
+fn audio_status_label(route: AudioRoute, state: PluginLinkState, base_dev: &str) -> String {
+    if route == AudioRoute::ObsPlugin {
+        match state {
+            PluginLinkState::Connected => format!("Audio: {base_dev}"),
+            PluginLinkState::Listening => format!("Audio: {base_dev} \u{00b7} plugin link waiting"),
+            PluginLinkState::Incompatible => {
+                format!("Audio: {base_dev} \u{00b7} plugin link incompatible")
+            }
+            PluginLinkState::Error => format!("Audio: {base_dev} \u{00b7} plugin link error"),
+        }
+    } else {
+        format!("Audio: {base_dev}")
+    }
+}
+
+/// Jump to Settings → OBS from a main-screen chip, error action or status button.
+fn open_settings_obs(s: &mut AppState) {
+    s.open_menu = None;
+    s.open_select = None;
+    s.screen = Screen::Settings;
+    s.settings_tab = SettingsTab::Obs;
+    sync_drafts(s);
+}
 
 /// Full-width transport bar below the dock workspace.
 ///
@@ -82,6 +167,36 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .help(title),
         );
+    if let Some(chip) = plugin_link_chip(snap.settings.audio_route, &snap.plugin_link) {
+        let (ink, fill, border) = match chip.tone {
+            ChipTone::Warn => (p.amber_text(), p.amber.alpha(0.16), p.amber.alpha(0.55)),
+            ChipTone::Error => (p.red_text(), p.red.alpha(0.16), p.red.alpha(0.55)),
+        };
+        let link_chip = row()
+            .key("plugin-link-chip")
+            .role("button")
+            .label(format!("{}. Open Settings \u{2192} OBS.", chip.label))
+            .shrink()
+            .gap(Space::XS)
+            .px(Space::MD)
+            .h(Heights::BUTTON_SM)
+            .center()
+            .radius(Radius::SM)
+            .fill(fill)
+            .border(1.0, border)
+            .hover(p.hover())
+            .press(p.press())
+            .cursor(Cursor::Pointer)
+            .focusable(true)
+            .help(chip.tooltip)
+            .on_press(|s: &mut AppState| open_settings_obs(s))
+            .child(icon(&widgets::WARNING, 11.0).color(ink))
+            .child(text(chip.label).font(k.ty.small_medium).color(ink).nowrap());
+        title_row = title_row.child(widgets::key_activate(
+            link_chip,
+            |s: &mut AppState, _tx: &mut Tx| open_settings_obs(s),
+        ));
+    }
     if let Some(err) = &pb.last_error {
         let error_chip = row()
             .key("transport-error")
@@ -436,24 +551,67 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
             .nowrap(),
     );
 
-    // Output device
-    let dev_text = if audio.device_name.is_empty() {
-        "Audio: default".to_string()
+    // Output device / active sink. On the OBS plugin route the status reflects the live plugin
+    // link state (waiting / incompatible / error); a connected link shows the plain sink name.
+    let base_dev = if audio.device_name.is_empty() {
+        "default".to_string()
     } else {
-        format!("Audio: {}", audio.device_name)
+        audio.device_name.clone()
     };
+    let link = &snap.plugin_link;
+    let (audio_dot, dev_text, dev_color, dev_help) =
+        if snap.settings.audio_route == AudioRoute::ObsPlugin {
+            let link_detail = |fallback: &str| -> String {
+                link.detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| fallback.to_string())
+            };
+            let (dot_color, color, fallback) = match link.state {
+                PluginLinkState::Connected => {
+                    (p.accent, p.muted, "OBS source plugin (direct) connected")
+                }
+                PluginLinkState::Listening => {
+                    (p.amber, p.amber_text(), "Waiting for the OBS source plugin")
+                }
+                PluginLinkState::Incompatible => (
+                    p.red,
+                    p.red_text(),
+                    "Plugin protocol incompatible \u{2014} update the app",
+                ),
+                PluginLinkState::Error => (p.red, p.red_text(), "Plugin link error"),
+            };
+            (
+                dot_color,
+                audio_status_label(snap.settings.audio_route, link.state, &base_dev),
+                color,
+                link_detail(fallback),
+            )
+        } else {
+            let text = format!("Audio: {base_dev}");
+            (
+                if audio.device_ok { p.accent } else { p.amber },
+                text.clone(),
+                p.muted,
+                text,
+            )
+        };
     bar = bar.child(
         row()
             .key("status-audio")
             .gap(Space::SM)
             .center_y()
-            .child(dot(if audio.device_ok { p.accent } else { p.amber }, 6.0))
+            .help(dev_help.clone())
+            .child(dot(audio_dot, 6.0))
             .child(
                 text(dev_text.clone())
+                    .key("status-audio-text")
                     .font(k.ty.small)
-                    .color(p.muted)
+                    .color(dev_color)
                     .nowrap()
-                    .help(dev_text),
+                    .help(dev_help),
             ),
     );
 
@@ -518,13 +676,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .icon(&widgets::GEAR)
-                .on_press(|s: &mut AppState| {
-                    s.open_menu = None;
-                    s.open_select = None;
-                    s.screen = Screen::Settings;
-                    s.settings_tab = SettingsTab::Obs;
-                    sync_drafts(s);
-                })
+                .on_press(|s: &mut AppState| open_settings_obs(s))
                 .build(k)
                 .key("open-settings"),
         );
@@ -629,6 +781,92 @@ mod tests {
             level: level.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn plugin_link_chip_only_warns_when_route_plugin_and_not_connected() {
+        let mut link = PluginLinkView {
+            state: PluginLinkState::Listening,
+            ..Default::default()
+        };
+        assert!(plugin_link_chip(AudioRoute::Cable, &link).is_none());
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        assert_eq!(chip.label, "Plugin link: waiting");
+        assert_eq!(chip.tone, ChipTone::Warn);
+        assert_eq!(
+            chip.tooltip
+                .to_ascii_lowercase()
+                .matches("open settings")
+                .count(),
+            1
+        );
+
+        link.state = PluginLinkState::Incompatible;
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        assert_eq!(chip.label, "Plugin link: incompatible");
+        assert_eq!(chip.tone, ChipTone::Error);
+
+        link.state = PluginLinkState::Error;
+        link.detail = Some("pipe lost".into());
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        assert_eq!(chip.label, "Plugin link: error");
+        assert_eq!(chip.tone, ChipTone::Error);
+        assert!(chip.tooltip.contains("pipe lost"));
+        assert_eq!(
+            chip.tooltip
+                .to_ascii_lowercase()
+                .matches("open settings")
+                .count(),
+            1
+        );
+        // A detail that already mentions Settings does not get a second instruction appended.
+        link.detail = Some("Link lost. Open Settings \u{2192} OBS to reconnect.".into());
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        assert_eq!(
+            chip.tooltip
+                .to_ascii_lowercase()
+                .matches("open settings")
+                .count(),
+            1
+        );
+
+        // Connected is always hidden — the app cannot detect real audio flow from its echo, so
+        // stats/playback state never drives the chip.
+        link.state = PluginLinkState::Connected;
+        link.detail = None;
+        link.stats = None;
+        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link).is_none());
+        link.stats = Some(crate::api::PluginStats {
+            streaming: true,
+            route: AudioRoute::ObsPlugin,
+            ..Default::default()
+        });
+        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link).is_none());
+        link.stats = Some(crate::api::PluginStats {
+            streaming: false,
+            route: AudioRoute::ObsPlugin,
+            ..Default::default()
+        });
+        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link).is_none());
+
+        // Status-bar label is healthy (plain sink) when connected and appends the broken link
+        // state otherwise; the cable route never shows plugin-link suffixes.
+        let base = "OBS source plugin (direct)";
+        let connected = audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Connected, base);
+        assert_eq!(connected, "Audio: OBS source plugin (direct)");
+        assert!(!connected.contains("idle"));
+        assert_eq!(
+            audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Listening, base),
+            "Audio: OBS source plugin (direct) \u{00b7} plugin link waiting"
+        );
+        assert_eq!(
+            audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Error, base),
+            "Audio: OBS source plugin (direct) \u{00b7} plugin link error"
+        );
+        assert_eq!(
+            audio_status_label(AudioRoute::Cable, PluginLinkState::Error, "cable"),
+            "Audio: cable"
+        );
     }
 
     #[test]
