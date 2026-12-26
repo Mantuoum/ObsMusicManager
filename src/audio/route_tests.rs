@@ -47,13 +47,17 @@ struct Harness {
 
 impl Harness {
     fn with_link(tag: &str) -> Self {
+        Self::with_link_on(tag, AudioRoute::Cable)
+    }
+
+    fn with_link_on(tag: &str, initial_route: AudioRoute) -> Self {
         let (link, plugin_events) = temp_link(tag);
         let AudioHandle {
             cmd_tx,
             frames_played,
             current_voice_token,
             events,
-        } = spawn_with_link(link.clone());
+        } = spawn_with_link(link.clone(), initial_route);
         Self {
             cmd: cmd_tx,
             events,
@@ -91,11 +95,20 @@ impl Harness {
             .expect("expected an audio event")
     }
 
-    /// Consumes the initial cable sink result emitted by mixer startup.
+    /// Consumes the initial sink result emitted by mixer startup on the Cable route.
     fn wait_initial_device(&self) {
         match self.wait_event(Duration::from_secs(5)) {
             AudioEvent::DeviceStarted { .. } | AudioEvent::DeviceError { .. } => {}
             other => panic!("expected initial cable sink event, got {other:?}"),
+        }
+    }
+
+    /// Consumes the initial sink result emitted by mixer startup on the plugin
+    /// route, asserting the plugin pump started directly.
+    fn wait_initial_plugin_device(&self) {
+        match self.wait_event(Duration::from_secs(5)) {
+            AudioEvent::DeviceStarted { name } => assert_eq!(name, PLUGIN_DEVICE_NAME),
+            other => panic!("expected plugin DeviceStarted, got {other:?}"),
         }
     }
 
@@ -255,6 +268,51 @@ fn plugin_route_without_client_keeps_rendering_without_errors_and_shutdown_joins
     // Shutdown while the pump is actively ticking still joins it.
     h.shutdown();
     assert!(tx.send(stereo_chunk(240)).is_err());
+}
+
+#[test]
+fn initial_plugin_route_starts_plugin_sink_directly_without_opening_cable() {
+    let h = Harness::with_link_on("plugin-initial", AudioRoute::ObsPlugin);
+    h.wait_initial_plugin_device();
+
+    // No cable device was opened (a cable failure would have arrived instead of
+    // the plugin DeviceStarted). A voice renders on the plugin route with no
+    // client connected and emits no errors.
+    let (tx, rx) = bounded(16);
+    tx.send(stereo_chunk(4800)).unwrap();
+    h.send(AudioCommand::Play { rx });
+    let first = h.wait_frames_at_least(240, Duration::from_secs(2));
+    assert_eq!(h.token(), 1, "Play publishes its voice token");
+    h.expect_quiet(Duration::from_millis(100));
+    let second = h.wait_frames_at_least(first + 240, Duration::from_secs(2));
+    assert!(second > first);
+
+    // Same route is a no-op; switching to cable drops the voice and opens cable.
+    h.send(AudioCommand::SetDevice(Some(MISSING_CABLE_ENDPOINT.into())));
+    h.send(AudioCommand::SetRoute(AudioRoute::Cable));
+    match h.wait_event(Duration::from_secs(3)) {
+        AudioEvent::DeviceError { message, .. } => {
+            assert!(message.contains("Device unavailable"), "message: {message}");
+        }
+        other => panic!("expected cable open DeviceError, got {other:?}"),
+    }
+    assert_eq!(h.token(), 0);
+    h.shutdown();
+}
+
+#[test]
+fn spawn_without_link_still_starts_on_cable() {
+    // Library preview / examples use `spawn()` and must stay on the cable path.
+    let h = Harness::without_link();
+    h.wait_initial_device();
+    h.send(AudioCommand::SetRoute(AudioRoute::ObsPlugin));
+    match h.wait_event(Duration::from_secs(3)) {
+        AudioEvent::DeviceError { message, .. } => {
+            assert_eq!(message, "OBS plugin link unavailable");
+        }
+        other => panic!("expected DeviceError for missing link, got {other:?}"),
+    }
+    h.shutdown();
 }
 
 #[test]

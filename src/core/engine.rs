@@ -329,12 +329,16 @@ impl Engine {
         }
 
         // --- audio worker + event pump ---
+        // Start on the persisted route immediately: the mixer opens the plugin
+        // sink directly for `ObsPlugin` (no transient cable device), and keeps
+        // the VB-Cable sink for `Cable`.
+        let initial_route = settings.audio_route;
         let AudioHandle {
             cmd_tx: audio_cmd,
             frames_played,
             current_voice_token: mixer_voice_token,
             events: audio_events,
-        } = audio::spawn_with_link(plugin_link_handle.clone());
+        } = audio::spawn_with_link(plugin_link_handle.clone(), initial_route);
         {
             let tx = ev_tx.clone();
             let _ = std::thread::Builder::new()
@@ -399,11 +403,6 @@ impl Engine {
 
         let _ = audio_cmd.send(AudioCommand::SetDevice(settings.output_device.clone()));
         let _ = audio_cmd.send(AudioCommand::SetVolume(settings.volume));
-        // Start on the persisted route without waiting for a Play: the mixer always
-        // boots on Cable, so switch it now when the saved route is the direct plugin.
-        if settings.audio_route == AudioRoute::ObsPlugin {
-            let _ = audio_cmd.send(AudioCommand::SetRoute(AudioRoute::ObsPlugin));
-        }
 
         // --- OBS connect (the worker retries with its own backoff) ---
         // Capture endpoint discovery runs once here at startup; it is cached on the
@@ -1065,7 +1064,7 @@ impl Engine {
     }
 
     fn after_audio_route_changed(&mut self, route: AudioRoute) {
-        self.obs.setup_message = None;
+        self.clear_setup_message();
         self.log("info", format!("Audio route: {}", audio_route_label(route)));
         self.apply_audio_route(route);
         self.warn_if_plugin_route_unhealthy(route);
@@ -1756,6 +1755,13 @@ impl Engine {
                         "Setting up OBS audio source ({})…",
                         audio_route_label(route)
                     ),
+                );
+            }
+            Command::RemoveObsSource { route } => {
+                let _ = self.obs_cmd.send(ObsCommand::RemoveSource { route });
+                self.log(
+                    "info",
+                    format!("Removing OBS audio source ({})…", audio_route_label(route)),
                 );
             }
             Command::ReconnectObs => {
@@ -2952,7 +2958,7 @@ impl Engine {
 
             if route_changed {
                 let route = self.settings.audio_route;
-                self.obs.setup_message = None;
+                self.clear_setup_message();
                 let _ = self.audio_cmd.send(AudioCommand::SetRoute(route));
                 self.log("info", format!("Audio route: {}", audio_route_label(route)));
             }
@@ -3308,13 +3314,20 @@ impl Engine {
         }
     }
 
+    /// Clears the last OBS setup/removal result message and resets `setup_ok`
+    /// to its neutral `true` state.
+    fn clear_setup_message(&mut self) {
+        self.obs.setup_message = None;
+        self.obs.setup_ok = true;
+    }
+
     fn handle_obs_event(&mut self, ev: ObsEvent) {
         match ev {
             ObsEvent::Connected { version } => {
                 self.obs.connected = true;
                 self.obs.version = version.clone();
                 self.obs.error = None;
-                self.obs.setup_message = None;
+                self.clear_setup_message();
                 self.log("info", format!("Connected to OBS (WebSocket {version})"));
                 self.sync_install_context();
             }
@@ -3330,7 +3343,7 @@ impl Engine {
                 // old cards or a false LIVE scene while disconnected.
                 self.obs.scenes.clear();
                 self.obs.current_scene = None;
-                self.obs.setup_message = None;
+                self.clear_setup_message();
                 self.obs.streaming = false;
                 self.obs.recording = false;
                 if was_connected || reason_changed {
@@ -3373,6 +3386,7 @@ impl Engine {
             }
             ObsEvent::SetupResult { ok, message } => {
                 self.obs.setup_message = Some(message.clone());
+                self.obs.setup_ok = ok;
                 if ok {
                     self.log("info", format!("OBS setup: {message}"));
                 } else {
@@ -3386,6 +3400,29 @@ impl Engine {
                     },
                     message,
                 );
+            }
+            ObsEvent::SourceRemoved {
+                ok,
+                changed,
+                message,
+            } => {
+                self.obs.setup_message = Some(message.clone());
+                self.obs.setup_ok = ok;
+                if ok {
+                    self.log("info", format!("OBS source removal: {message}"));
+                } else {
+                    self.log("warn", format!("OBS source removal: {message}"));
+                }
+                // No-ops (ok but nothing changed) are informational, never a
+                // green success toast.
+                let level = if !ok {
+                    NoticeLevel::Warning
+                } else if changed {
+                    NoticeLevel::Success
+                } else {
+                    NoticeLevel::Info
+                };
+                self.set_notice(level, message);
             }
             ObsEvent::Activity {
                 streaming,

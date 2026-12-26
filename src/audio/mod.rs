@@ -253,21 +253,32 @@ impl AudioHandle {
     }
 }
 
-/// Spawns the mixer thread. It immediately opens the Windows default output
-/// (emitting `DeviceStarted` or `DeviceError`) and waits for commands. Dropping
-/// every `AudioHandle` or sending `AudioCommand::Shutdown` stops the threads.
+/// Spawns the mixer thread on the VB-Cable route (`AudioRoute::Cable`). It
+/// immediately opens the Windows default output (emitting `DeviceStarted` or
+/// `DeviceError`) and waits for commands. Used by the independent Library preview
+/// mixer and the `audio_tone` example, neither of which has an OBS plugin link.
+/// Dropping every `AudioHandle` or sending `AudioCommand::Shutdown` stops the
+/// threads.
 pub fn spawn() -> AudioHandle {
-    spawn_mixer(None)
+    spawn_mixer(None, crate::api::AudioRoute::Cable)
 }
 
 /// Spawns the main mixer thread with the direct OBS plugin link available for
-/// `AudioRoute::ObsPlugin`. It starts on the default `AudioRoute::Cable` (the
-/// Windows default output opens immediately, like [`spawn`]).
-pub fn spawn_with_link(link: crate::plugin::LinkHandle) -> AudioHandle {
-    spawn_mixer(Some(link))
+/// `AudioRoute::ObsPlugin`, starting directly on `initial_route` (from the saved
+/// settings). On `ObsPlugin` the plugin pump starts without ever opening a cable
+/// device; on `Cable` the Windows default output opens immediately, like
+/// [`spawn`].
+pub fn spawn_with_link(
+    link: crate::plugin::LinkHandle,
+    initial_route: crate::api::AudioRoute,
+) -> AudioHandle {
+    spawn_mixer(Some(link), initial_route)
 }
 
-fn spawn_mixer(link: Option<crate::plugin::LinkHandle>) -> AudioHandle {
+fn spawn_mixer(
+    link: Option<crate::plugin::LinkHandle>,
+    initial_route: crate::api::AudioRoute,
+) -> AudioHandle {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<AudioCommand>();
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded::<AudioEvent>();
     let frames_played = Arc::new(AtomicU64::new(0));
@@ -278,8 +289,16 @@ fn spawn_mixer(link: Option<crate::plugin::LinkHandle>) -> AudioHandle {
 
     match std::thread::Builder::new()
         .name("obsmm-mixer".into())
-        .spawn(move || mixer::run(cmd_rx, thread_events, thread_frames, thread_token, link))
-    {
+        .spawn(move || {
+            mixer::run(
+                cmd_rx,
+                thread_events,
+                thread_frames,
+                thread_token,
+                link,
+                initial_route,
+            )
+        }) {
         Ok(_) => {}
         Err(err) => {
             // Nothing will ever run: report it once instead of failing silently.
@@ -315,8 +334,10 @@ pub fn list_output_devices() -> Result<Vec<AudioDevice>, String> {
     wasapi::list_output_devices()
 }
 
-/// Pick the render endpoint music should go to by default: a "cable" endpoint,
-/// preferring one whose name contains "input" (e.g. "CABLE Input (VB-Audio Virtual Cable)").
+/// Pick the VB-Cable render endpoint used by the VB-Cable audio route (also the
+/// startup fallback when no explicit output device was selected): a "cable"
+/// endpoint, preferring one whose name contains "input" (e.g. "CABLE Input
+/// (VB-Audio Virtual Cable)").
 pub fn find_cable_render_device() -> Option<AudioDevice> {
     let devices = list_output_devices().ok()?;
     pick_cable_device(&devices)

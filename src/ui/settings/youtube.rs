@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 use super::super::theme::{Pal, Space};
 use super::super::widgets;
 use super::super::{toast, toast_info, AppState};
-use super::common::{card, heading_style, note_card, section_title};
+use super::common::{card, divider, heading_style, section_title};
 use crate::api::{Command, YtdlpInstallState};
 
 fn apply_ytdlp(s: &mut AppState, tx: &mut Tx) {
@@ -21,20 +21,20 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
     let install = snap.ytdlp_install.clone();
     let saved_path = st.ytdlp_path.clone();
 
-    let downloading = matches!(
-        install.as_ref().map(|v| v.state),
-        Some(YtdlpInstallState::Downloading)
-    );
     let done = matches!(
         install.as_ref().map(|v| v.state),
         Some(YtdlpInstallState::Done)
+    );
+    let downloading = matches!(
+        install.as_ref().map(|v| v.state),
+        Some(YtdlpInstallState::Downloading)
     );
 
     let mut status = col()
         .key("ytdlp-install-status")
         .grow(1.0)
         .min_w(0.0)
-        .gap(Space::XS);
+        .gap(Space::XXS);
     match &install {
         None => {
             status = status.child(
@@ -43,8 +43,7 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
                     .color(p.muted),
             );
             let line = if saved_path.is_empty() {
-                "No path set \u{2014} will use yt-dlp.exe beside the app or on PATH if present."
-                    .to_string()
+                "No path set \u{2014} uses yt-dlp.exe beside the app or on PATH.".to_string()
             } else {
                 format!("Using: {saved_path}")
             };
@@ -127,7 +126,9 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
         ("Install yt-dlp", &widgets::IMPORT)
     };
     let install_btn = Button::new(install_label)
-        .variant(if done {
+        .variant(if downloading {
+            ButtonVariant::Outline
+        } else if done {
             ButtonVariant::Contrast
         } else {
             ButtonVariant::Submit
@@ -142,71 +143,57 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
         .build(k)
         .key("ytdlp-install");
 
+    let ytdlp_card = card(p)
+        .key("youtube-card")
+        .child(section_title(
+            k,
+            p,
+            "yt-dlp",
+            Some("Only needed for YouTube tracks."),
+        ))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::MD)
+                .center_y()
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        TextInput::new(&s.ytdlp)
+                            .label("yt-dlp path")
+                            .placeholder("yt-dlp.exe (PATH or beside the app)")
+                            .width(None)
+                            .on_edit(|s: &mut AppState| &mut s.ytdlp)
+                            .on_submit(apply_ytdlp)
+                            .build(k)
+                            .key("ytdlp-path"),
+                    ),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .icon(&widgets::CHECK)
+                        .on_press(apply_ytdlp)
+                        .build(k)
+                        .key("ytdlp-save"),
+                ),
+        )
+        .child(divider(p))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::LG)
+                .center_y()
+                .child(status)
+                .child(install_btn),
+        );
+
     col()
         .key("settings-youtube")
         .w_full()
-        .gap(Space::XL)
-        .child(text("YouTube (yt-dlp)").font(heading_style(k)).color(p.text))
-        .child(
-            card(p)
-                .key("youtube-path-card")
-                .child(section_title(
-                    k,
-                    p,
-                    "yt-dlp executable",
-                    "Leave empty to look for yt-dlp.exe beside the app first and then on PATH; automatic install below fills this field for you. Or enter an explicit path.",
-                ))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(Space::MD)
-                        .center_y()
-                        .child(
-                            el().grow(1.0).min_w(0.0).child(
-                                TextInput::new(&s.ytdlp)
-                                    .label("yt-dlp path")
-                                    .placeholder("yt-dlp.exe (PATH or beside the app)")
-                                    .width(None)
-                                    .on_edit(|s: &mut AppState| &mut s.ytdlp)
-                                    .on_submit(apply_ytdlp)
-                                    .build(k)
-                                    .key("ytdlp-path"),
-                            ),
-                        )
-                        .child(
-                            Button::new("Save")
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .icon(&widgets::CHECK)
-                                .on_press(apply_ytdlp)
-                                .build(k)
-                                .key("ytdlp-save"),
-                        ),
-                ),
-        )
-        .child(
-            card(p)
-                .key("youtube-install-card")
-                .child(section_title(
-                    k,
-                    p,
-                    "Automatic install",
-                    "Downloads the official Windows yt-dlp.exe from the latest GitHub release (https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe) into config/tools/yt-dlp.exe, verifies that it runs (--version) and links its path in Settings automatically. yt-dlp is public-domain software (Unlicense); the app downloads it only at your request and never bundles it in the repo. An internet connection is required.",
-                ))
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(Space::LG)
-                        .items_start()
-                        .child(status)
-                        .child(install_btn),
-                ),
-        )
-        .child(note_card(
-            k,
-            p,
-            "Why yt-dlp is needed",
-            "YouTube tracks are resolved with the external yt-dlp tool: single video URLs become one track; playlist URLs are expanded into one track per video (up to 300, duplicates skipped). Playback asks yt-dlp for a fresh direct audio URL and streams the AAC/MP4 audio with Range requests \u{2014} nothing is downloaded in full. Local files never use yt-dlp. Resolving runs on background worker threads; progress appears in the status bar.",
-        ))
+        .gap(Space::LG)
+        .child(text("YouTube").font(heading_style(k)).color(p.text))
+        .child(ytdlp_card)
 }

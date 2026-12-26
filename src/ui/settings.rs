@@ -3,7 +3,7 @@
 //!
 //! The view shell and tab routing live here; each tab is its own module under
 //! `ui/settings/` (`obs`, `audio`, `playback`, `youtube`, `appearance`, `about`) and shares
-//! layout helpers from `settings/common.rs`.
+//! compact layout helpers from `settings/common.rs`. Long explanations live in Help (F1).
 
 mod about;
 mod appearance;
@@ -14,11 +14,11 @@ mod playback;
 mod youtube;
 
 use rune::{col, el, icon, row, text, Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx};
-use rune_kit::{Kit, ScrollBar as _};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar as _};
 
 use super::theme::{Heights, Pal, Radius, Space, Widths};
 use super::widgets;
-use super::{spawn_devices, AppState, DeviceList, SettingsTab};
+use super::{spawn_devices, AppState, DeviceList, Screen, SettingsTab};
 
 /// Tab order for the navigation list and arrow-key navigation.
 const TAB_ORDER: [SettingsTab; 6] = [
@@ -147,6 +147,17 @@ pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         });
         nav = nav.child(item);
     }
+    nav = nav.child(el().grow(1.0)).child(
+        Button::new("Help & Guide (F1)")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Long explanations live in the Help & Guide (F1)")
+            .on_press(|s: &mut AppState| {
+                s.screen = Screen::Help;
+            })
+            .build(k)
+            .key("settings-open-help"),
+    );
 
     let content = match s.settings_tab {
         SettingsTab::Obs => obs::tab_obs(s, k, p, layer),
@@ -176,8 +187,8 @@ pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
                         .key("settings-content")
                         .w_full()
                         .max_w(Widths::SETTINGS_CONTENT)
-                        .padding(Space::XXL)
-                        .gap(Space::XL)
+                        .padding(Space::XL)
+                        .gap(Space::LG)
                         .child(content),
                 ),
         )

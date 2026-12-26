@@ -745,7 +745,8 @@ struct MixerThread {
     dev_tx: Sender<RenderMsg>,
     dev_rx: Receiver<RenderMsg>,
     events: Sender<AudioEvent>,
-    /// Active output route (default `Cable`, the original WASAPI path).
+    /// Active output route (starts on the route given to `spawn_mixer`; `Cable`
+    /// for `spawn()`/preview mixers).
     route: AudioRoute,
     /// Plugin link supplied to `spawn_with_link` (None on `spawn`/preview mixers).
     link: Option<LinkHandle>,
@@ -775,6 +776,7 @@ impl MixerThread {
         dev_tx: Sender<RenderMsg>,
         dev_rx: Receiver<RenderMsg>,
         link: Option<LinkHandle>,
+        initial_route: AudioRoute,
     ) -> Self {
         let ring = Arc::new(Ring::new(RING_FRAMES));
         let mut mixer = Self {
@@ -783,7 +785,7 @@ impl MixerThread {
             dev_tx,
             dev_rx,
             events,
-            route: AudioRoute::Cable,
+            route: initial_route,
             link,
             cable: None,
             pump: None,
@@ -791,9 +793,13 @@ impl MixerThread {
             next_generation: 0,
             last_link_state: None,
         };
-        // Open the Windows default output right away so the core learns the
-        // device name before anything plays.
-        mixer.start_cable(None);
+        // Start the sink of the initial route right away so the core learns the
+        // device name before anything plays. A plugin-route start never opens a
+        // cable WASAPI device.
+        match initial_route {
+            AudioRoute::Cable => mixer.start_cable(None),
+            AudioRoute::ObsPlugin => mixer.start_pump(),
+        }
         mixer.sync_link_state();
         mixer
     }
@@ -1068,6 +1074,7 @@ pub(crate) fn run(
     frames_played: Arc<AtomicU64>,
     current_voice_token: Arc<AtomicU64>,
     link: Option<LinkHandle>,
+    initial_route: AudioRoute,
 ) {
     let _timer = super::sink::TimerResolution::raise();
     super::raise_thread_priority();
@@ -1076,7 +1083,7 @@ pub(crate) fn run(
     let core = MixerCore::new(frames_played, current_voice_token, events.clone());
     // `dev_tx` lives in `mt` for the whole loop, so `dev_rx` never disconnects
     // while the thread is alive.
-    let mut mt = MixerThread::new(core, events, dev_tx, dev_rx, link);
+    let mut mt = MixerThread::new(core, events, dev_tx, dev_rx, link, initial_route);
 
     let mut chunk = vec![0.0f32; MIX_CHUNK_FRAMES * CHANNELS];
     let mut next = Instant::now();

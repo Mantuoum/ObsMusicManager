@@ -1,13 +1,15 @@
-//! Settings → Playback: scene-entry behaviour and transition/crossfade controls.
+//! Settings → Playback: scene-entry behaviour, scene switch and crossfade toggles.
 
-use rune::{col, el, row, text, Color, Cursor, El, Tx};
+use rune::{col, row, text, El};
 use rune_kit::{Kit, SegmentedControl, Slider, Switch};
 
-use super::super::theme::{Pal, Radius, Space, Widths};
-use super::super::widgets::{self, *};
+use super::super::theme::{Pal, Space, Widths};
 use super::super::AppState;
-use super::common::{card, divider, heading_style, note_card, section_title, toggle_row};
+use super::common::{card, divider, heading_style, section_title, setting_row};
 use crate::api::{OnEnter, SceneTransition, SCENE_TRANSITION_MAX_MS};
+
+/// Default scene-entry choices in picker order.
+const ON_ENTER_CHOICES: [OnEnter; 3] = [OnEnter::Fresh, OnEnter::Resume, OnEnter::Restart];
 
 fn on_enter_slug(choice: OnEnter) -> &'static str {
     match choice {
@@ -17,79 +19,58 @@ fn on_enter_slug(choice: OnEnter) -> &'static str {
     }
 }
 
-fn adjacent_on_enter(choice: OnEnter, delta: isize) -> OnEnter {
-    let list = OnEnter::ALL;
-    let idx = list.iter().position(|c| *c == choice).unwrap_or(0);
-    let len = list.len() as isize;
-    list[((idx as isize + delta).rem_euclid(len)) as usize]
+fn on_enter_from_index(i: usize) -> OnEnter {
+    ON_ENTER_CHOICES.get(i).copied().unwrap_or(OnEnter::Fresh)
 }
 
-/// One interactive radio option for the default scene-entry behaviour (pointer press, Enter/Space
-/// activation from `widgets::key_activate`, and Up/Down/Left/Right to move between choices).
-fn on_enter_row(k: &Kit, p: &Pal, choice: OnEnter, desc: &'static str, active: bool) -> El {
-    let slug = on_enter_slug(choice);
-    let row_el = row()
-        .key(format!("playback-onenter-{slug}"))
-        .role("radio")
-        .label(choice.label())
-        .checked(active)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .min_w(0.0)
-        .gap(Space::MD)
-        .items_start()
-        .padding(Space::MD)
-        .radius(Radius::LG)
-        .fill(if active {
-            p.selected_fill()
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, if active { p.accent } else { p.border_soft })
-        .hover(p.hover())
-        .press(p.press())
-        .on_press(move |s: &mut AppState| {
-            s.update_settings(move |st| st.default_on_enter = choice);
-        })
-        .child(
-            el().mt(Space::XXS)
-                .size(Space::XL, Space::XL)
-                .radius(Radius::PILL)
-                .border(1.5, if active { p.accent } else { p.border })
-                .center()
-                .child(if active {
-                    dot(p.accent, Space::MD)
-                } else {
-                    el()
-                }),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(Space::XXS)
-                .child(text(choice.label()).font(k.ty.ui_medium).color(p.text))
-                .child(text(desc).font(k.ty.small).color(p.muted).wrap()),
-        );
-    let row_el = widgets::key_activate(row_el, move |s: &mut AppState, _tx: &mut Tx| {
-        s.update_settings(move |st| st.default_on_enter = choice);
-    });
-    row_el.chain_on_key(move |s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| {
-        let delta = match ev.key {
-            rune::Key::Down | rune::Key::Right => 1,
-            rune::Key::Up | rune::Key::Left => -1,
-            _ => return false,
-        };
-        let target = adjacent_on_enter(choice, delta);
-        s.update_settings(move |st| st.default_on_enter = target);
-        tx.focus(format!("playback-onenter-{}", on_enter_slug(target)), true);
-        true
-    })
+fn on_enter_hint(choice: OnEnter) -> &'static str {
+    match choice {
+        OnEnter::Fresh => "Start the next track from the beginning.",
+        OnEnter::Resume => "Continue the saved track from its saved position.",
+        OnEnter::Restart => "Reset the playlist and start from the top.",
+    }
 }
 
 pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let st = s.settings();
+
+    let enter_idx = ON_ENTER_CHOICES
+        .iter()
+        .position(|c| *c == st.default_on_enter)
+        .unwrap_or(0);
+    // Short segment labels keep the control compact; the accessible name of the group explains
+    // what they choose and the hint under it describes the selected option.
+    const ENTER_LABELS: [&str; 3] = ["Fresh", "Resume", "Restart"];
+    let mut enter_seg = SegmentedControl::new(&ENTER_LABELS, Some(enter_idx))
+        .label("When a scene becomes active")
+        .fit()
+        .on_pick(|s: &mut AppState, i, _| {
+            let choice = on_enter_from_index(i);
+            s.update_settings(move |st| st.default_on_enter = choice);
+        });
+    for (i, choice) in ON_ENTER_CHOICES.iter().enumerate() {
+        enter_seg =
+            enter_seg.segment_key(i, format!("playback-onenter-{}", on_enter_slug(*choice)));
+    }
+    let enter_seg = enter_seg.build(k);
+    let default_card = card(p)
+        .key("playback-default-card")
+        .child(section_title(k, p, "When a scene becomes active", None))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::MD)
+                .center_y()
+                .child(enter_seg),
+        )
+        .child(
+            text(on_enter_hint(st.default_on_enter))
+                .key("playback-onenter-hint")
+                .font(k.ty.small)
+                .color(p.muted)
+                .wrap(),
+        );
 
     let transition_idx = if st.scene_transition == SceneTransition::Crossfade {
         1
@@ -110,6 +91,7 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
         .build(k)
         .key("settings-transition-mode");
 
+    let cut = st.scene_transition == SceneTransition::Cut;
     let ms = s
         .transition_ms_drag
         .unwrap_or(st.scene_transition_ms)
@@ -121,6 +103,7 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
         .hide_label()
         .width(Widths::SLIDER_TRANSITION)
         .value_text(format!("{ms} ms"))
+        .disabled(cut)
         .on_change(|s: &mut AppState, v, _done| {
             let ms = (v.round() as u32).min(SCENE_TRANSITION_MAX_MS);
             s.transition_ms_drag = Some(ms);
@@ -131,7 +114,7 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
 
     let pause_on = st.pause_crossfade;
     let pause_switch = Switch::new(pause_on)
-        .label("Crossfade Play / Pause")
+        .label("Fade on Play / Pause")
         .hide_label()
         .on_toggle(move |s: &mut AppState| {
             let next = !pause_on;
@@ -142,7 +125,7 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
 
     let track_on = st.track_crossfade;
     let track_switch = Switch::new(track_on)
-        .label("Crossfade track changes")
+        .label("Fade on Next / Previous")
         .hide_label()
         .on_toggle(move |s: &mut AppState| {
             let next = !track_on;
@@ -153,115 +136,52 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
 
     let transition_card = card(p)
         .key("playback-transition-card")
-        .child(section_title(
-            k,
-            p,
-            "Transitions & crossfades",
-            "All crossfades share the duration below. Scene switches use Cut or Crossfade; Play/Pause and track changes have their own switches.",
-        ))
+        .child(section_title(k, p, "Scene switch", None))
+        .child(setting_row(k, p, "Transition", None, transition_seg))
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(Space::MD)
                 .center_y()
-                .child(transition_seg),
-        )
-        .child(
-            text("Cut replaces the current audio immediately. Crossfade fades the old track out, then fades the new track in; an empty or paused target scene fades out to silence.")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::XS)
+                .child(super::common::row_label(
+                    k,
+                    p,
+                    "Duration",
+                    Some("0 disables fades"),
+                ))
+                .child(transition_slider)
                 .child(
-                    text("Transition duration (ms)")
-                        .font(k.ty.small_medium)
-                        .color(p.muted),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(Space::MD)
-                        .center_y()
-                        .child(transition_slider)
-                        .child(
-                            text(format!("{ms} ms"))
-                                .key("settings-transition-value")
-                                .font(k.ty.ui_medium)
-                                .color(p.text),
-                        )
-                        .child(el().grow(1.0))
-                        .child(
-                            text("0 ms \u{2014} 2000 ms (0 disables fades)")
-                                .font(k.ty.small)
-                                .color(p.faint),
-                        ),
+                    text(format!("{ms} ms"))
+                        .key("settings-transition-value")
+                        .font(k.ty.ui_medium)
+                        .color(if cut { p.faint } else { p.text }),
                 ),
         )
         .child(divider(p))
-        .child(toggle_row(
+        .child(setting_row(
             k,
             p,
             "Play / Pause",
-            "On pause, fade out; on resume, fade back in over the transition duration.",
+            Some("Fade out/in on Pause & Resume"),
             pause_switch,
         ))
-        .child(toggle_row(
+        .child(divider(p))
+        .child(setting_row(
             k,
             p,
             "Track changes",
-            "Next and Previous fade out the current track, then fade the next track in. A natural track end fades in the next track.",
+            Some("Fade on Next/Previous"),
             track_switch,
         ));
 
     col()
         .key("settings-playback")
         .w_full()
-        .gap(Space::XL)
+        .gap(Space::LG)
         .child(text("Playback").font(heading_style(k)).color(p.text))
-        .child(
-            card(p)
-                .key("playback-default-card")
-                .child(section_title(
-                    k,
-                    p,
-                    "When a scene becomes active",
-                    "Default behaviour for a playlist when OBS switches to its scene. Each playlist can override it in the Scene Playlist panel.",
-                ))
-                .child(on_enter_row(
-                    k,
-                    p,
-                    OnEnter::Fresh,
-                    "Start the next track (next in order, or the next pick from the shuffle bag) from the beginning. This is the default.",
-                    st.default_on_enter == OnEnter::Fresh,
-                ))
-                .child(on_enter_row(
-                    k,
-                    p,
-                    OnEnter::Resume,
-                    "Reopen the track that was playing and continue from the saved position. Falls back to Fresh if there is no saved position.",
-                    st.default_on_enter == OnEnter::Resume,
-                ))
-                .child(on_enter_row(
-                    k,
-                    p,
-                    OnEnter::Restart,
-                    "Reset the playlist and start from the top (ordered) or with a fresh shuffle bag.",
-                    st.default_on_enter == OnEnter::Restart,
-                )),
-        )
+        .child(default_card)
         .child(transition_card)
-        .child(note_card(
-            k,
-            p,
-            "Shuffle, Ordered and Pause",
-            "Shuffle draws from a per-playlist bag: every item plays once per cycle, and when the bag refills the track that just played is kept out of the first slot so it never repeats across the cycle boundary (unless it is the only item). Ordered follows the list order and wraps from the last track to the first. Switching mode keeps the current track playing. A paused playlist stays paused \u{2014} and silent \u{2014} every time its scene returns, until you unpause it.",
-        ))
 }
 
 #[cfg(test)]
@@ -269,14 +189,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_enter_arrow_navigation_wraps() {
-        assert_eq!(adjacent_on_enter(OnEnter::Fresh, 1), OnEnter::Resume);
-        assert_eq!(adjacent_on_enter(OnEnter::Resume, 1), OnEnter::Restart);
-        assert_eq!(adjacent_on_enter(OnEnter::Restart, 1), OnEnter::Fresh);
-        assert_eq!(adjacent_on_enter(OnEnter::Fresh, -1), OnEnter::Restart);
-        assert_eq!(adjacent_on_enter(OnEnter::Resume, -1), OnEnter::Fresh);
+    fn on_enter_choices_map_to_segments_and_hints() {
+        // The SegmentedControl handles arrow navigation; these helpers only map its index
+        // to the stored choice and the stable segment keys.
         assert_eq!(on_enter_slug(OnEnter::Fresh), "fresh");
         assert_eq!(on_enter_slug(OnEnter::Resume), "resume");
         assert_eq!(on_enter_slug(OnEnter::Restart), "restart");
+        assert_eq!(on_enter_from_index(0), OnEnter::Fresh);
+        assert_eq!(on_enter_from_index(1), OnEnter::Resume);
+        assert_eq!(on_enter_from_index(2), OnEnter::Restart);
+        assert_eq!(on_enter_from_index(9), OnEnter::Fresh);
+        for choice in ON_ENTER_CHOICES {
+            assert!(!on_enter_hint(choice).is_empty());
+        }
     }
 }

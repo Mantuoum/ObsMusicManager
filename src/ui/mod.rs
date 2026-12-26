@@ -141,6 +141,7 @@ pub enum Confirm {
     DeleteGroup(GroupId),
     DeleteTheme { id: String, name: String },
     UninstallPlugin,
+    RemoveObsSource { route: AudioRoute, base: String },
 }
 
 /// Severity of a transient toast notification.
@@ -448,6 +449,9 @@ pub struct AppState {
     /// Key of the currently open rune-kit `Select` listbox.
     pub open_select: Option<String>,
     pub confirm: Option<Confirm>,
+    /// Settings → OBS: connection fields are expanded while OBS is connected (default
+    /// collapsed behind the Connection summary row; ignored while OBS is offline).
+    pub obs_connection_open: bool,
     pub log_open: bool,
     pub toast: Option<ToastState>,
     /// Toasts waiting for the visible one to expire or be dismissed, in arrival order.
@@ -545,6 +549,7 @@ impl AppState {
             open_menu: None,
             open_select: None,
             confirm: None,
+            obs_connection_open: false,
             log_open: false,
             toast: None,
             toast_queue: VecDeque::new(),
@@ -3490,18 +3495,19 @@ mod tests {
         let after_theme = compose_settings(&preview, |st| st.theme = "latte".into());
         assert_eq!(after_theme.preview_volume, 1.0);
 
-        // Route changes compose on the optimistic overlay just like other settings.
-        assert_eq!(base.audio_route, AudioRoute::Cable);
-        let plugin = compose_settings(&base, |st| st.audio_route = AudioRoute::ObsPlugin);
-        assert_eq!(plugin.audio_route, AudioRoute::ObsPlugin);
-        let after_volume = compose_settings(&plugin, |st| st.volume = 0.4);
-        assert_eq!(after_volume.audio_route, AudioRoute::ObsPlugin);
+        // Fresh defaults use the OBS plugin (direct) route; route changes compose on the
+        // optimistic overlay just like other settings.
+        assert_eq!(base.audio_route, AudioRoute::ObsPlugin);
+        let cable = compose_settings(&base, |st| st.audio_route = AudioRoute::Cable);
+        assert_eq!(cable.audio_route, AudioRoute::Cable);
+        let after_volume = compose_settings(&cable, |st| st.volume = 0.4);
+        assert_eq!(after_volume.audio_route, AudioRoute::Cable);
         assert_eq!(
-            compose_settings(&plugin, |st| st.theme = "mocha".into()).audio_route,
-            AudioRoute::ObsPlugin
+            compose_settings(&cable, |st| st.theme = "mocha".into()).audio_route,
+            AudioRoute::Cable
         );
         // Route changes never touch the explicit output-device choice flag.
-        assert!(!plugin.output_device_selected);
+        assert!(!cable.output_device_selected);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
 use obs_music_manager::api::{
-    Command, OnEnter, PlayState, PlaybackMode, Playlist, Settings, Snapshot, TrackId,
+    AudioRoute, Command, OnEnter, PlayState, PlaybackMode, Playlist, Settings, Snapshot, TrackId,
 };
 use obs_music_manager::core::{spawn_core_in, CoreHandle};
 
@@ -705,6 +705,9 @@ fn write_test_settings(config_dir: &Path, obs_port: u16) {
         // (a 500 ms pause/track fade would otherwise race the position assertions).
         pause_crossfade: false,
         track_crossfade: false,
+        // Fresh installs default to the direct OBS plugin route; this test drives
+        // the VB-Cable capture/render path and cable OBS setup explicitly.
+        audio_route: AudioRoute::Cable,
         ..Settings::default()
     };
     settings.normalize();

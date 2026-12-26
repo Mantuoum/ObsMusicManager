@@ -22,7 +22,7 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
-use crate::api::AudioRoute;
+use crate::api::{obs_source_name, AudioRoute};
 
 use super::protocol::{self, Incoming, Response};
 use super::{is_plugin_input_kind, ObsCommand, ObsConfig, ObsEvent, INPUT_KIND_OBS_PLUGIN};
@@ -76,6 +76,70 @@ enum RequestOutcome {
     Failed(Response),
     Timeout,
     Exit(SessionExit),
+}
+
+/// Message for a queued `SetupSource` interrupted by a session exit. `None`
+/// while the worker is shutting down (queued commands emit nothing then).
+fn setup_exit_message(exit: &SessionExit) -> Option<String> {
+    match exit {
+        SessionExit::Lost(reason) => {
+            Some(format!("Connection to OBS was lost during setup: {reason}"))
+        }
+        SessionExit::Disconnect => Some("Disconnected from OBS during setup".to_owned()),
+        SessionExit::Reconnect(_) => {
+            Some("Reconnecting to OBS; setup cancelled, try again".to_owned())
+        }
+        SessionExit::Shutdown => None,
+    }
+}
+
+/// Message for a queued `RemoveSource` interrupted by a session exit. `None`
+/// while the worker is shutting down (queued commands emit nothing then).
+fn removal_exit_message(exit: &SessionExit) -> Option<String> {
+    match exit {
+        SessionExit::Lost(reason) => Some(format!(
+            "Connection to OBS was lost during source removal: {reason}"
+        )),
+        SessionExit::Disconnect => Some("Disconnected from OBS during source removal".to_owned()),
+        SessionExit::Reconnect(_) => {
+            Some("Reconnecting to OBS; source removal cancelled, try again".to_owned())
+        }
+        SessionExit::Shutdown => None,
+    }
+}
+
+/// User-facing result of a removal step (`SourceRemoved` fields).
+struct RemovalReport {
+    ok: bool,
+    changed: bool,
+    message: String,
+}
+
+impl RemovalReport {
+    fn no_change(ok: bool, message: impl Into<String>) -> Self {
+        RemovalReport {
+            ok,
+            changed: false,
+            message: message.into(),
+        }
+    }
+}
+
+/// A removal step ended because the OBS session ended; `changed` records
+/// whether any scene item had already been removed before the exit.
+struct RemovalExit {
+    exit: SessionExit,
+    changed: bool,
+}
+
+impl RemovalExit {
+    fn new(exit: SessionExit, changed: bool) -> Self {
+        RemovalExit { exit, changed }
+    }
+
+    fn before_any_removal(exit: SessionExit) -> Self {
+        RemovalExit::new(exit, false)
+    }
 }
 
 /// Result of a request where an OBS-level refusal is a normal, recoverable outcome.
@@ -197,7 +261,7 @@ struct Worker {
     config: Option<ObsConfig>,
     /// Delay before the next reconnect attempt (500 → 1000 → 2000 → 4000 → 8000 ms).
     backoff_ms: u64,
-    /// `RefreshScenes` / `SetupSource` that arrived while a request was in flight.
+    /// `RefreshScenes` / `SetupSource` / `RemoveSource` that arrived while a request was in flight.
     deferred: VecDeque<ObsCommand>,
 }
 
@@ -212,6 +276,34 @@ impl Worker {
         });
     }
 
+    /// Drops every still-queued deferred command, emitting one failure result
+    /// per queued `SetupSource` / `RemoveSource` so each command gets exactly
+    /// one result. On `Shutdown` the queue is dropped silently.
+    fn fail_deferred(&mut self, exit: &SessionExit) {
+        while let Some(cmd) = self.deferred.pop_front() {
+            match cmd {
+                ObsCommand::SetupSource { .. } => {
+                    if let Some(message) = setup_exit_message(exit) {
+                        self.emit(ObsEvent::SetupResult { ok: false, message });
+                    }
+                }
+                ObsCommand::RemoveSource { .. } => {
+                    if let Some(message) = removal_exit_message(exit) {
+                        self.emit(ObsEvent::SourceRemoved {
+                            ok: false,
+                            changed: false,
+                            message,
+                        });
+                    }
+                }
+                ObsCommand::Connect(_)
+                | ObsCommand::Disconnect
+                | ObsCommand::Shutdown
+                | ObsCommand::RefreshScenes => {}
+            }
+        }
+    }
+
     fn main_loop(&mut self) {
         loop {
             let Some(config) = self.config.clone() else {
@@ -219,11 +311,15 @@ impl Worker {
                 match self.cmd_rx.recv() {
                     Ok(cmd) => {
                         if matches!(self.handle_idle_command(cmd), IdleResult::Exit) {
+                            self.fail_deferred(&SessionExit::Shutdown);
                             return;
                         }
                         continue;
                     }
-                    Err(_) => return, // handle dropped
+                    Err(_) => {
+                        self.fail_deferred(&SessionExit::Shutdown);
+                        return; // handle dropped
+                    }
                 }
             };
 
@@ -244,7 +340,10 @@ impl Worker {
                             self.config = None;
                             self.backoff_ms = BACKOFF_START_MS;
                         }
-                        WaitResult::Shutdown => return,
+                        WaitResult::Shutdown => {
+                            self.fail_deferred(&SessionExit::Shutdown);
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -263,14 +362,17 @@ impl Worker {
             }
 
             match exit {
-                SessionExit::Shutdown => return,
+                SessionExit::Shutdown => {
+                    self.fail_deferred(&SessionExit::Shutdown);
+                    return;
+                }
                 SessionExit::Disconnect => {
+                    self.fail_deferred(&SessionExit::Disconnect);
                     self.emit(ObsEvent::Disconnected {
                         reason: "Disconnected from OBS".to_owned(),
                     });
                     self.config = None;
                     self.backoff_ms = BACKOFF_START_MS;
-                    self.deferred.clear();
                 }
                 SessionExit::Reconnect(cfg) => {
                     // Deferred commands survive: they are replayed in the new session.
@@ -281,6 +383,7 @@ impl Worker {
                     self.backoff_ms = BACKOFF_START_MS;
                 }
                 SessionExit::Lost(reason) => {
+                    self.fail_deferred(&SessionExit::Lost(reason.clone()));
                     self.emit(ObsEvent::Disconnected { reason });
                     match self.wait_backoff() {
                         WaitResult::Timeout => {
@@ -294,7 +397,10 @@ impl Worker {
                             self.config = None;
                             self.backoff_ms = BACKOFF_START_MS;
                         }
-                        WaitResult::Shutdown => return,
+                        WaitResult::Shutdown => {
+                            self.fail_deferred(&SessionExit::Shutdown);
+                            return;
+                        }
                     }
                 }
             }
@@ -312,6 +418,14 @@ impl Worker {
             ObsCommand::SetupSource { .. } => {
                 self.emit(ObsEvent::SetupResult {
                     ok: false,
+                    message: NOT_CONNECTED.to_owned(),
+                });
+                IdleResult::Continue
+            }
+            ObsCommand::RemoveSource { .. } => {
+                self.emit(ObsEvent::SourceRemoved {
+                    ok: false,
+                    changed: false,
                     message: NOT_CONNECTED.to_owned(),
                 });
                 IdleResult::Continue
@@ -334,6 +448,11 @@ impl Worker {
                 Ok(ObsCommand::Shutdown) => return WaitResult::Shutdown,
                 Ok(ObsCommand::SetupSource { .. }) => self.emit(ObsEvent::SetupResult {
                     ok: false,
+                    message: NOT_CONNECTED.to_owned(),
+                }),
+                Ok(ObsCommand::RemoveSource { .. }) => self.emit(ObsEvent::SourceRemoved {
+                    ok: false,
+                    changed: false,
                     message: NOT_CONNECTED.to_owned(),
                 }),
                 Ok(ObsCommand::RefreshScenes) => {}
@@ -434,6 +553,11 @@ impl Worker {
                         return Some(exit);
                     }
                 }
+                ObsCommand::RemoveSource { route } => {
+                    if let Err(exit) = self.remove_source(session, config, flags, route) {
+                        return Some(exit);
+                    }
+                }
             }
         }
     }
@@ -494,9 +618,11 @@ impl Worker {
 
     /// Sends one op 6 request and pumps the socket until its op 7 response arrives.
     ///
-    /// While waiting: events are processed as usual, `RefreshScenes` /
-    /// `SetupSource` are deferred until this request finishes, and
-    /// `Connect` / `Disconnect` / `Shutdown` abort the wait immediately.
+    /// While waiting: events are processed as usual, `RefreshScenes`,
+    /// `SetupSource` and `RemoveSource` are deferred until this request finishes, and
+    /// `Connect` / `Disconnect` / `Shutdown` abort the wait immediately. Aborting
+    /// drops the deferred queue: each queued `SetupSource` / `RemoveSource` still
+    /// receives one failure result (nothing is emitted on `Shutdown`).
     /// `timeout` bounds how long the response may take (normal requests use
     /// `REQUEST_TIMEOUT`, best-effort activity polls use `ACTIVITY_REQUEST_TIMEOUT`).
     fn request_with_timeout(
@@ -512,10 +638,11 @@ impl Worker {
 
         let message = protocol::build_request(request_type, &request_id, data);
         if let Err(error) = session.send_json(&message) {
-            self.deferred.clear();
-            return RequestOutcome::Exit(SessionExit::Lost(format!(
+            let exit = SessionExit::Lost(format!(
                 "Connection to OBS was lost while sending {request_type}: {error}"
-            )));
+            ));
+            self.fail_deferred(&exit);
+            return RequestOutcome::Exit(exit);
         }
 
         let deadline = Instant::now() + timeout;
@@ -524,21 +651,22 @@ impl Worker {
             loop {
                 match self.cmd_rx.try_recv() {
                     Ok(ObsCommand::Shutdown) => {
-                        self.deferred.clear();
+                        self.fail_deferred(&SessionExit::Shutdown);
                         return RequestOutcome::Exit(SessionExit::Shutdown);
                     }
                     Ok(ObsCommand::Disconnect) => {
-                        self.deferred.clear();
+                        self.fail_deferred(&SessionExit::Disconnect);
                         return RequestOutcome::Exit(SessionExit::Disconnect);
                     }
                     Ok(ObsCommand::Connect(cfg)) => {
-                        self.deferred.clear();
-                        return RequestOutcome::Exit(SessionExit::Reconnect(cfg));
+                        let exit = SessionExit::Reconnect(cfg);
+                        self.fail_deferred(&exit);
+                        return RequestOutcome::Exit(exit);
                     }
                     Ok(cmd) => self.deferred.push_back(cmd),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.deferred.clear();
+                        self.fail_deferred(&SessionExit::Shutdown);
                         return RequestOutcome::Exit(SessionExit::Shutdown);
                     }
                 }
@@ -561,14 +689,16 @@ impl Worker {
                     }
                 }
                 Frame::Message(Message::Close(frame)) => {
-                    self.deferred.clear();
-                    return RequestOutcome::Exit(SessionExit::Lost(describe_close_frame(frame)));
+                    let exit = SessionExit::Lost(describe_close_frame(frame));
+                    self.fail_deferred(&exit);
+                    return RequestOutcome::Exit(exit);
                 }
                 Frame::Message(_) => {}
                 Frame::Timeout => {}
                 Frame::Closed(reason) | Frame::Error(reason) => {
-                    self.deferred.clear();
-                    return RequestOutcome::Exit(SessionExit::Lost(reason));
+                    let exit = SessionExit::Lost(reason);
+                    self.fail_deferred(&exit);
+                    return RequestOutcome::Exit(exit);
                 }
             }
         }
@@ -750,17 +880,52 @@ impl Worker {
             }
             Err(SessionExit::Shutdown) => Err(SessionExit::Shutdown),
             Err(exit) => {
-                let message = match &exit {
-                    SessionExit::Lost(reason) => {
-                        format!("Connection to OBS was lost during setup: {reason}")
-                    }
-                    SessionExit::Disconnect => "Disconnected from OBS during setup".to_owned(),
-                    SessionExit::Reconnect(_) => {
-                        "Reconnecting to OBS; setup cancelled, try again".to_owned()
-                    }
-                    SessionExit::Shutdown => unreachable!("handled above"),
-                };
-                self.emit(ObsEvent::SetupResult { ok: false, message });
+                if let Some(message) = setup_exit_message(&exit) {
+                    self.emit(ObsEvent::SetupResult { ok: false, message });
+                }
+                Err(exit)
+            }
+        }
+    }
+
+    /// `ObsCommand::RemoveSource`: always emits exactly one `SourceRemoved`
+    /// (unless the worker is shutting down). `Err(exit)` means the session ended.
+    fn remove_source(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        route: AudioRoute,
+    ) -> Result<(), SessionExit> {
+        let outcome = match route {
+            AudioRoute::Cable => self.remove_cable_steps(session, config, flags),
+            AudioRoute::ObsPlugin => self.remove_plugin_steps(session, config, flags),
+        };
+        match outcome {
+            Ok(RemovalReport {
+                ok,
+                changed,
+                message,
+            }) => {
+                self.emit(ObsEvent::SourceRemoved {
+                    ok,
+                    changed,
+                    message,
+                });
+                Ok(())
+            }
+            Err(RemovalExit {
+                exit: SessionExit::Shutdown,
+                ..
+            }) => Err(SessionExit::Shutdown),
+            Err(RemovalExit { exit, changed }) => {
+                if let Some(message) = removal_exit_message(&exit) {
+                    self.emit(ObsEvent::SourceRemoved {
+                        ok: false,
+                        changed,
+                        message,
+                    });
+                }
                 Err(exit)
             }
         }
@@ -774,12 +939,8 @@ impl Worker {
         config: &ObsConfig,
         flags: &mut SessionFlags,
     ) -> Result<Result<String, String>, SessionExit> {
-        let source_name = config.source_name.trim();
-        let name = if source_name.is_empty() {
-            "Scene Music"
-        } else {
-            source_name
-        };
+        let source_name = obs_source_name(&config.source_name, AudioRoute::Cable);
+        let name = source_name.as_str();
         let want_device = config
             .capture_device_id
             .as_deref()
@@ -960,13 +1121,8 @@ impl Worker {
         config: &ObsConfig,
         flags: &mut SessionFlags,
     ) -> Result<Result<String, String>, SessionExit> {
-        let source_name = config.source_name.trim();
-        let cable_name = if source_name.is_empty() {
-            "Scene Music"
-        } else {
-            source_name
-        };
-        let derived_name = format!("{cable_name} (Direct)");
+        let cable_name = obs_source_name(&config.source_name, AudioRoute::Cable);
+        let derived_name = obs_source_name(&config.source_name, AudioRoute::ObsPlugin);
 
         // --- 1. Is the plugin source kind available in OBS? ---
         // If the server does not know GetInputKindList at all, fall through and let
@@ -1124,6 +1280,232 @@ impl Worker {
         ));
         let message = format!("{}.", parts.join("; "));
         Ok(if scenes_ok { Ok(message) } else { Err(message) })
+    }
+
+    /// `RemoveSource` for `AudioRoute::Cable`: resolve the exact
+    /// `obs_source_name(config.source_name, Cable)` input; it must be a
+    /// `wasapi_input_capture` input, otherwise report a wrong-kind collision
+    /// without touching anything. Missing exact name is an ok no-op.
+    fn remove_cable_steps(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+    ) -> Result<RemovalReport, RemovalExit> {
+        let name = obs_source_name(&config.source_name, AudioRoute::Cable);
+        let inputs = match self.fetch_inputs_for_removal(session, flags) {
+            Ok(Ok(inputs)) => inputs,
+            Ok(Err(message)) => return Ok(RemovalReport::no_change(false, message)),
+            Err(exit) => return Err(RemovalExit::before_any_removal(exit)),
+        };
+        let Some(input) = inputs.iter().find(|input| input.name == name) else {
+            return Ok(RemovalReport::no_change(
+                true,
+                format!(
+                    "No source named \u{201c}{name}\u{201d} was found in OBS \u{2014} nothing to remove."
+                ),
+            ));
+        };
+        if !input.is_kind(protocol::INPUT_KIND_WASAPI) {
+            return Ok(RemovalReport::no_change(
+                false,
+                format!(
+                    "Source \u{201c}{name}\u{201d} is not the VB-Cable audio input capture \u{2014} nothing was removed."
+                ),
+            ));
+        }
+        self.remove_scene_items_for(session, flags, &name)
+    }
+
+    /// `RemoveSource` for `AudioRoute::ObsPlugin`: resolve only the exact
+    /// `obs_source_name(config.source_name, ObsPlugin)` input (no fallback to
+    /// other plugin inputs) without requiring `GetInputKindList`. It must be a
+    /// plugin-kind input; a wrong-kind exact name is a collision that removes
+    /// nothing, and a missing exact name is an ok no-op.
+    fn remove_plugin_steps(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+    ) -> Result<RemovalReport, RemovalExit> {
+        let name = obs_source_name(&config.source_name, AudioRoute::ObsPlugin);
+        let inputs = match self.fetch_inputs_for_removal(session, flags) {
+            Ok(Ok(inputs)) => inputs,
+            Ok(Err(message)) => return Ok(RemovalReport::no_change(false, message)),
+            Err(exit) => return Err(RemovalExit::before_any_removal(exit)),
+        };
+        let Some(input) = inputs.iter().find(|input| input.name == name) else {
+            return Ok(RemovalReport::no_change(
+                true,
+                format!(
+                    "No source named \u{201c}{name}\u{201d} was found in OBS \u{2014} nothing to remove."
+                ),
+            ));
+        };
+        if !input_is_plugin_kind(input) {
+            return Ok(RemovalReport::no_change(
+                false,
+                format!(
+                    "Source \u{201c}{name}\u{201d} is not the OBS plugin source \u{2014} nothing was removed."
+                ),
+            ));
+        }
+        self.remove_scene_items_for(session, flags, &name)
+    }
+
+    /// `GetInputList` for the removal paths. Nested result mirrors the setup steps:
+    /// `Ok(Ok(inputs))`, `Ok(Err(message))` = reportable failure, `Err(exit)`.
+    fn fetch_inputs_for_removal(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+    ) -> Result<Result<Vec<protocol::InputInfo>, String>, SessionExit> {
+        match self.call(session, flags, "GetInputList", None) {
+            CallResult::Ok(response) => Ok(Ok(protocol::parse_input_list(&response.data))),
+            CallResult::Failed(response) => Ok(Err(format!(
+                "Could not read the OBS input list: {}",
+                response.error_text()
+            ))),
+            CallResult::Timeout => Ok(Err("OBS did not answer GetInputList in time".into())),
+            CallResult::Exit(exit) => Err(exit),
+        }
+    }
+
+    /// Removes every top-level scene item whose `sourceName` equals `name` from
+    /// every scene (disabled items and duplicates included) via `RemoveSceneItem`;
+    /// never touches inputs or other sources. Group children are out of scope and
+    /// left in place.
+    ///
+    /// `GetSceneItemList` failures and `RemoveSceneItem` failures are tracked
+    /// separately so the message never calls a scene read failure a scene item;
+    /// failures are collected while the other scenes/items are still attempted.
+    /// `Ok(report)` covers success, zero-item/has-no-items no-op and partial or
+    /// complete failure; `Err(RemovalExit)` means the session ended.
+    fn remove_scene_items_for(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+        name: &str,
+    ) -> Result<RemovalReport, RemovalExit> {
+        let scene_list = match self.call(session, flags, "GetSceneList", None) {
+            CallResult::Ok(response) => response,
+            CallResult::Failed(response) => {
+                return Ok(RemovalReport::no_change(
+                    false,
+                    format!(
+                        "Could not read the OBS scene list: {}",
+                        response.error_text()
+                    ),
+                ));
+            }
+            CallResult::Timeout => {
+                return Ok(RemovalReport::no_change(
+                    false,
+                    "OBS did not answer GetSceneList in time",
+                ));
+            }
+            CallResult::Exit(exit) => return Err(RemovalExit::before_any_removal(exit)),
+        };
+        let scenes = protocol::parse_scene_names(&scene_list.data);
+
+        let mut removed_items = 0usize;
+        let mut removed_scenes: Vec<String> = Vec::new();
+        let mut scene_failures: Vec<String> = Vec::new();
+        let mut item_failures: Vec<String> = Vec::new();
+        for scene in &scenes {
+            let items = match self.call(
+                session,
+                flags,
+                "GetSceneItemList",
+                Some(json!({ "sceneName": scene })),
+            ) {
+                CallResult::Ok(response) => protocol::parse_scene_items(&response.data),
+                CallResult::Failed(response) => {
+                    scene_failures.push(format!(
+                        "\u{201c}{scene}\u{201d}: {}",
+                        response.error_text()
+                    ));
+                    continue;
+                }
+                CallResult::Timeout => {
+                    scene_failures.push(format!(
+                        "\u{201c}{scene}\u{201d}: OBS did not answer GetSceneItemList in time"
+                    ));
+                    continue;
+                }
+                CallResult::Exit(exit) => {
+                    return Err(RemovalExit::new(exit, removed_items > 0));
+                }
+            };
+            let mut scene_removed = false;
+            for item in items.iter().filter(|item| item.source_name == name) {
+                let data = json!({
+                    "sceneName": scene,
+                    "sceneItemId": item.scene_item_id,
+                });
+                match self.call(session, flags, "RemoveSceneItem", Some(data)) {
+                    CallResult::Ok(_) => {
+                        removed_items += 1;
+                        if !scene_removed {
+                            scene_removed = true;
+                            removed_scenes.push(scene.clone());
+                        }
+                    }
+                    CallResult::Failed(response) => {
+                        item_failures.push(format!(
+                            "\u{201c}{scene}\u{201d}: {}",
+                            response.error_text()
+                        ));
+                    }
+                    CallResult::Timeout => {
+                        item_failures.push(format!(
+                            "\u{201c}{scene}\u{201d}: OBS did not answer RemoveSceneItem in time"
+                        ));
+                    }
+                    CallResult::Exit(exit) => {
+                        return Err(RemovalExit::new(exit, removed_items > 0));
+                    }
+                }
+            }
+        }
+
+        if scene_failures.is_empty() && item_failures.is_empty() {
+            if removed_items == 0 {
+                return Ok(RemovalReport::no_change(
+                    true,
+                    format!(
+                        "\u{201c}{name}\u{201d} has no top-level scene items \u{2014} nothing to remove."
+                    ),
+                ));
+            }
+            return Ok(RemovalReport {
+                ok: true,
+                changed: true,
+                message: format!(
+                    "Removed \u{201c}{name}\u{201d} from {} ({}). Items inside OBS groups are left in place.",
+                    scene_count(removed_scenes.len()),
+                    scene_item_count(removed_items)
+                ),
+            });
+        }
+
+        let mut details: Vec<String> = Vec::new();
+        for failure in &scene_failures {
+            details.push(format!("could not check {failure}"));
+        }
+        for failure in &item_failures {
+            details.push(format!("could not remove item in {failure}"));
+        }
+        Ok(RemovalReport {
+            ok: false,
+            changed: removed_items > 0,
+            message: format!(
+                "Could not fully remove \u{201c}{name}\u{201d}: removed from {} ({}); {}.",
+                scene_count(removed_scenes.len()),
+                scene_item_count(removed_items),
+                details.join("; ")
+            ),
+        })
     }
 
     /// Monitor type NONE, so the source never plays back into the stream mix.
@@ -1385,6 +1767,14 @@ fn scene_count(count: usize) -> String {
         "1 scene".to_owned()
     } else {
         format!("{count} scenes")
+    }
+}
+
+fn scene_item_count(count: usize) -> String {
+    if count == 1 {
+        "1 scene item".to_owned()
+    } else {
+        format!("{count} scene items")
     }
 }
 

@@ -15,7 +15,9 @@
 //! trimmed scene. Older schema versions load with defaults for fields added later
 //! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors;
 //! v5 added Library preview device/name/volume; v6 added `output_device_selected`;
-//! v7 added `audio_route` and `obs_install_path`).
+//! v7 added `audio_route` and `obs_install_path`). `audio_route` defaults to the
+//! direct OBS plugin route for fresh installs and v7 files missing the key, while
+//! pre-v7 files without the key migrate to `Cable` (those users were on VB-Audio).
 //!
 //! Custom themes are one JSON file per theme under `config/themes/{id}.json`
 //! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
@@ -31,8 +33,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    builtin_palette, is_builtin_theme_id, CustomTheme, Group, Library, Playlist, Settings,
-    ThemePalette, Track,
+    builtin_palette, is_builtin_theme_id, AudioRoute, CustomTheme, Group, Library, Playlist,
+    Settings, ThemePalette, Track,
 };
 
 /// Schema version written into every document (newer versions are rejected on load).
@@ -96,10 +98,27 @@ fn default_version() -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Load `settings.json`; defaults on missing/corrupt files; always normalized.
+///
+/// Route migration: pre-v7 settings files that predate `audio_route` load as
+/// `AudioRoute::Cable` (those users were on VB-Audio; sending them to the plugin
+/// route would silence their audio until the plugin is installed). A v7 file with
+/// the key missing behaves like a fresh install (`Settings::default()`, i.e. the
+/// direct OBS plugin route).
 pub fn load_settings(dir: &Path) -> Settings {
-    let mut settings = read_doc::<SettingsDoc>(&doc_path(dir, "settings.json"))
-        .map(|d| d.settings)
-        .unwrap_or_default();
+    let mut settings = read_doc_parsed::<SettingsDoc>(&doc_path(dir, "settings.json"), |bytes| {
+        parse_json_with(bytes, |value, doc: &mut SettingsDoc| {
+            let version = value.get("version").and_then(serde_json::Value::as_u64);
+            let route_present = value
+                .get("settings")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|settings| settings.contains_key("audio_route"));
+            if !route_present && version.is_some_and(|v| v < 7) {
+                doc.settings.audio_route = AudioRoute::Cable;
+            }
+        })
+    })
+    .map(|d| d.settings)
+    .unwrap_or_default();
     settings.normalize();
     settings
 }
@@ -427,6 +446,15 @@ fn strip_bom(bytes: &[u8]) -> &[u8] {
 /// Parse `bytes` as document `T`, rejecting documents whose schema version is newer
 /// than this build supports (missing version = current schema).
 fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    parse_json_with(bytes, |_, _| {})
+}
+
+/// Like [`parse_json`], then lets `adjust` inspect the raw JSON (version, key
+/// presence) and patch the deserialized document (used for settings migration).
+fn parse_json_with<T: DeserializeOwned>(
+    bytes: &[u8],
+    adjust: impl FnOnce(&serde_json::Value, &mut T),
+) -> Option<T> {
     let value: serde_json::Value = serde_json::from_slice(strip_bom(bytes)).ok()?;
     if value
         .get("version")
@@ -435,7 +463,9 @@ fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     {
         return None;
     }
-    serde_json::from_value(value).ok()
+    let mut doc: T = serde_json::from_value(value.clone()).ok()?;
+    adjust(&value, &mut doc);
+    Some(doc)
 }
 
 /// How an existing main document is treated when a save rotates it.
@@ -474,13 +504,13 @@ fn quarantine(path: &Path) {
     let _ = fs::rename(path, &target);
 }
 
-/// Read `path`, recovering from `<path>.bak`. A main that exists but does not parse
-/// (or has an unsupported future schema version) is quarantined to `<path>.corrupt`
-/// first. A broken `.bak` is quarantined too.
-fn read_doc<T: DeserializeOwned>(path: &Path) -> Option<T> {
+/// Read `path`, recovering from `<path>.bak`, with a custom parser. A main that
+/// exists but does not parse (or has an unsupported future schema version) is
+/// quarantined to `<path>.corrupt` first. A broken `.bak` is quarantined too.
+fn read_doc_parsed<T>(path: &Path, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     match fs::read(path) {
         Ok(bytes) => {
-            if let Some(doc) = parse_json::<T>(&bytes) {
+            if let Some(doc) = parse(&bytes) {
                 return Some(doc);
             }
             quarantine(path);
@@ -490,7 +520,7 @@ fn read_doc<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let bak = sibling(path, ".bak");
     match fs::read(&bak) {
         Ok(bytes) => {
-            if let Some(doc) = parse_json::<T>(&bytes) {
+            if let Some(doc) = parse(&bytes) {
                 return Some(doc);
             }
             quarantine(&bak);
@@ -498,6 +528,13 @@ fn read_doc<T: DeserializeOwned>(path: &Path) -> Option<T> {
         }
         Err(_) => None,
     }
+}
+
+/// Read `path`, recovering from `<path>.bak`. A main that exists but does not parse
+/// (or has an unsupported future schema version) is quarantined to `<path>.corrupt`
+/// first. A broken `.bak` is quarantined too.
+fn read_doc<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    read_doc_parsed(path, parse_json::<T>)
 }
 
 /// Atomically write `value` as UTF-8 JSON (no BOM) to `path`, skipping the write when
@@ -1505,8 +1542,13 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v6_settings_default_audio_route_and_install_path() {
-        let d = TempDir::new("v1-v6-f01-defaults");
+    fn fresh_settings_default_to_obs_plugin_and_v1_to_v6_migrate_to_cable() {
+        let d = TempDir::new("fresh-route-default");
+        // Missing settings file: fresh install uses the direct OBS plugin route.
+        assert_eq!(Settings::default().audio_route, AudioRoute::ObsPlugin);
+        assert_eq!(load_settings(d.path()).audio_route, AudioRoute::ObsPlugin);
+
+        // v1–v6 files predate the field: those users were on VB-Audio, stay there.
         for version in 1..=6 {
             raw_doc(
                 &d.path().join("settings.json"),
@@ -1520,13 +1562,29 @@ mod tests {
             assert_eq!(
                 s.audio_route,
                 AudioRoute::Cable,
-                "v{version} defaults to cable"
+                "v{version} without audio_route migrates to cable"
             );
             assert_eq!(
                 s.obs_install_path, None,
                 "v{version} has no OBS install path"
             );
         }
+    }
+
+    #[test]
+    fn v6_explicit_audio_route_key_is_respected_on_load() {
+        let d = TempDir::new("v6-route-present");
+        // Even a pre-v7 file that somehow carries the key keeps its explicit value.
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 6, "settings": { "audio_route": "obs_plugin" } }"#,
+        );
+        assert_eq!(load_settings(d.path()).audio_route, AudioRoute::ObsPlugin);
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 6, "settings": { "audio_route": "cable" } }"#,
+        );
+        assert_eq!(load_settings(d.path()).audio_route, AudioRoute::Cable);
     }
 
     #[test]
@@ -1557,16 +1615,17 @@ mod tests {
     }
 
     #[test]
-    fn v7_settings_normalize_install_path_and_unknown_route_falls_back_to_cable() {
+    fn v7_settings_normalize_install_path_and_route_defaults_and_fallbacks() {
         let d = TempDir::new("v7-normalize");
 
+        // v7 with the key missing behaves like a fresh install: ObsPlugin default.
         raw_doc(
             &d.path().join("settings.json"),
             r#"{ "version": 7, "settings": { "obs_install_path": "   " } }"#,
         );
         let s = load_settings(d.path());
         assert_eq!(s.obs_install_path, None, "blank path collapses to None");
-        assert_eq!(s.audio_route, AudioRoute::Cable);
+        assert_eq!(s.audio_route, AudioRoute::ObsPlugin);
 
         raw_doc(
             &d.path().join("settings.json"),
@@ -1578,20 +1637,62 @@ mod tests {
             Some("D:/OBS/Portable"),
             "path is trimmed but not mangled"
         );
+        assert_eq!(s.audio_route, AudioRoute::ObsPlugin);
 
+        // Unknown route falls back to the default ObsPlugin.
         raw_doc(
             &d.path().join("settings.json"),
             r#"{ "version": 7, "settings": { "audio_route": "not_a_route" } }"#,
         );
         let s = load_settings(d.path());
-        assert_eq!(s.audio_route, AudioRoute::Cable);
-
-        raw_doc(
-            &d.path().join("settings.json"),
-            r#"{ "version": 7, "settings": { "audio_route": "obs_plugin" } }"#,
-        );
-        let s = load_settings(d.path());
         assert_eq!(s.audio_route, AudioRoute::ObsPlugin);
+
+        // Explicit v7 routes stay as saved (cable, obs_plugin) and survive normalize.
+        for (raw, want) in [
+            ("cable", AudioRoute::Cable),
+            ("obs_plugin", AudioRoute::ObsPlugin),
+        ] {
+            raw_doc(
+                &d.path().join("settings.json"),
+                &format!(r#"{{ "version": 7, "settings": {{ "audio_route": "{raw}" }} }}"#),
+            );
+            let mut s = load_settings(d.path());
+            assert_eq!(s.audio_route, want, "{raw}");
+            s.normalize();
+            assert_eq!(s.audio_route, want, "{raw} survives normalize");
+        }
+    }
+
+    #[test]
+    fn non_string_audio_route_values_do_not_fail_the_whole_settings_file() {
+        let d = TempDir::new("route-non-string");
+        for value in [
+            "5",
+            "-3",
+            "1.5",
+            "true",
+            "false",
+            "[]",
+            r#"["cable"]"#,
+            "{}",
+            r#"{"cable": true}"#,
+        ] {
+            raw_doc(
+                &d.path().join("settings.json"),
+                &format!(
+                    r#"{{ "version": 7, "settings": {{ "audio_route": {value}, "volume": 0.6, "theme": "mocha", "obs_source_name": "My Tunes" }} }}"#
+                ),
+            );
+            let s = load_settings(d.path());
+            assert_eq!(s.audio_route, AudioRoute::ObsPlugin, "{value}");
+            assert_eq!(s.volume, 0.6, "{value}: rest of settings survived");
+            assert_eq!(s.theme, "mocha", "{value}");
+            assert_eq!(s.obs_source_name, "My Tunes", "{value}");
+            assert!(
+                !d.path().join("settings.json.corrupt").exists(),
+                "{value}: settings.json must not be quarantined"
+            );
+        }
     }
 
     #[test]

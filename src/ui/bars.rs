@@ -13,7 +13,8 @@ use super::{
     ScrubOverride, SettingsTab,
 };
 use crate::api::{
-    AudioRoute, Command, LogLine, PlayState, PlaybackMode, PluginLinkState, PluginLinkView,
+    AudioRoute, Command, LogLine, PlayState, PlaybackMode, PluginInstallState, PluginLinkState,
+    PluginLinkView,
 };
 
 /// Tone of the compact plugin-link chip on the main screen.
@@ -31,9 +32,48 @@ struct PluginLinkChip {
     tooltip: String,
 }
 
+/// Actionable chip label while the plugin link is listening (no handshake yet), derived from
+/// what the app already knows about the plugin install state.
+fn waiting_chip_label(install: PluginInstallState) -> &'static str {
+    match install {
+        PluginInstallState::Missing => "OBS plugin not installed \u{2014} click to install",
+        PluginInstallState::NoHandshake => "Restart OBS to load the plugin",
+        PluginInstallState::UnsupportedObs => "OBS 33+ needed for plugin \u{2014} use VB-Cable",
+        _ => "Plugin link: waiting",
+    }
+}
+
+/// Compact status-bar suffix for the same waiting state.
+fn waiting_status_suffix(install: PluginInstallState) -> &'static str {
+    match install {
+        PluginInstallState::Missing => "OBS plugin not installed \u{2014} install in Settings",
+        PluginInstallState::NoHandshake => "restart OBS to load the plugin",
+        PluginInstallState::UnsupportedObs => "OBS 33+ needed for plugin \u{2014} use VB-Cable",
+        _ => "plugin link waiting",
+    }
+}
+
+/// Tooltip fallback while the plugin link is listening (the click instruction is appended once).
+fn waiting_tooltip(install: PluginInstallState) -> &'static str {
+    match install {
+        PluginInstallState::Missing => "Install the bundled OBS plugin.",
+        PluginInstallState::NoHandshake => {
+            "OBS is running without the plugin loaded \u{2014} restart OBS."
+        }
+        PluginInstallState::UnsupportedObs => {
+            "The plugin needs OBS 33 or newer; VB-Cable works with OBS 28+."
+        }
+        _ => "Waiting for the OBS source plugin.",
+    }
+}
+
 /// Show the plugin-link chip only on the OBS plugin route when the link is not connected
 /// (waiting / incompatible / error). A connected link stays hidden regardless of playback.
-fn plugin_link_chip(route: AudioRoute, link: &PluginLinkView) -> Option<PluginLinkChip> {
+fn plugin_link_chip(
+    route: AudioRoute,
+    link: &PluginLinkView,
+    install: PluginInstallState,
+) -> Option<PluginLinkChip> {
     if route != AudioRoute::ObsPlugin {
         return None;
     }
@@ -55,14 +95,14 @@ fn plugin_link_chip(route: AudioRoute, link: &PluginLinkView) -> Option<PluginLi
     };
     match link.state {
         PluginLinkState::Listening => Some(PluginLinkChip {
-            label: "Plugin link: waiting",
+            label: waiting_chip_label(install),
             tone: ChipTone::Warn,
-            tooltip: tooltip("Waiting for the OBS source plugin."),
+            tooltip: tooltip(waiting_tooltip(install)),
         }),
         PluginLinkState::Incompatible => Some(PluginLinkChip {
             label: "Plugin link: incompatible",
             tone: ChipTone::Error,
-            tooltip: tooltip("Plugin protocol incompatible \u{2014} update the app."),
+            tooltip: tooltip("Plugin link incompatible \u{2014} update the app."),
         }),
         PluginLinkState::Error => Some(PluginLinkChip {
             label: "Plugin link: error",
@@ -75,11 +115,21 @@ fn plugin_link_chip(route: AudioRoute, link: &PluginLinkView) -> Option<PluginLi
 
 /// Status-bar audio label for the active route; on the OBS plugin route it appends the broken
 /// link state, and stays plain `Audio: <sink>` when the plugin link is connected.
-fn audio_status_label(route: AudioRoute, state: PluginLinkState, base_dev: &str) -> String {
+fn audio_status_label(
+    route: AudioRoute,
+    state: PluginLinkState,
+    install: PluginInstallState,
+    base_dev: &str,
+) -> String {
     if route == AudioRoute::ObsPlugin {
         match state {
             PluginLinkState::Connected => format!("Audio: {base_dev}"),
-            PluginLinkState::Listening => format!("Audio: {base_dev} \u{00b7} plugin link waiting"),
+            PluginLinkState::Listening => {
+                format!(
+                    "Audio: {base_dev} \u{00b7} {}",
+                    waiting_status_suffix(install)
+                )
+            }
             PluginLinkState::Incompatible => {
                 format!("Audio: {base_dev} \u{00b7} plugin link incompatible")
             }
@@ -167,7 +217,11 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .help(title),
         );
-    if let Some(chip) = plugin_link_chip(snap.settings.audio_route, &snap.plugin_link) {
+    if let Some(chip) = plugin_link_chip(
+        snap.settings.audio_route,
+        &snap.plugin_link,
+        snap.plugin_install.state,
+    ) {
         let (ink, fill, border) = match chip.tone {
             ChipTone::Warn => (p.amber_text(), p.amber.alpha(0.16), p.amber.alpha(0.55)),
             ChipTone::Error => (p.red_text(), p.red.alpha(0.16), p.red.alpha(0.55)),
@@ -585,7 +639,12 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
             };
             (
                 dot_color,
-                audio_status_label(snap.settings.audio_route, link.state, &base_dev),
+                audio_status_label(
+                    snap.settings.audio_route,
+                    link.state,
+                    snap.plugin_install.state,
+                    &base_dev,
+                ),
                 color,
                 link_detail(fallback),
             )
@@ -789,8 +848,9 @@ mod tests {
             state: PluginLinkState::Listening,
             ..Default::default()
         };
-        assert!(plugin_link_chip(AudioRoute::Cable, &link).is_none());
-        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        let ready = PluginInstallState::Current;
+        assert!(plugin_link_chip(AudioRoute::Cable, &link, ready).is_none());
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).unwrap();
         assert_eq!(chip.label, "Plugin link: waiting");
         assert_eq!(chip.tone, ChipTone::Warn);
         assert_eq!(
@@ -801,14 +861,56 @@ mod tests {
             1
         );
 
+        // Listening is state-aware: the chip names the actual blocker when the app knows it.
+        let missing =
+            plugin_link_chip(AudioRoute::ObsPlugin, &link, PluginInstallState::Missing).unwrap();
+        assert_eq!(
+            missing.label,
+            "OBS plugin not installed \u{2014} click to install"
+        );
+        let no_handshake = plugin_link_chip(
+            AudioRoute::ObsPlugin,
+            &link,
+            PluginInstallState::NoHandshake,
+        )
+        .unwrap();
+        assert_eq!(no_handshake.label, "Restart OBS to load the plugin");
+        let unsupported = plugin_link_chip(
+            AudioRoute::ObsPlugin,
+            &link,
+            PluginInstallState::UnsupportedObs,
+        )
+        .unwrap();
+        assert_eq!(
+            unsupported.label,
+            "OBS 33+ needed for plugin \u{2014} use VB-Cable"
+        );
+        assert!(unsupported.tooltip.contains("OBS 33 or newer"));
+        // Unknown/other install states keep the neutral waiting label.
+        for state in [
+            PluginInstallState::Idle,
+            PluginInstallState::Working,
+            PluginInstallState::Outdated,
+            PluginInstallState::Error,
+        ] {
+            assert_eq!(
+                plugin_link_chip(AudioRoute::ObsPlugin, &link, state)
+                    .unwrap()
+                    .label,
+                "Plugin link: waiting",
+                "{state:?}"
+            );
+        }
+
         link.state = PluginLinkState::Incompatible;
-        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).unwrap();
         assert_eq!(chip.label, "Plugin link: incompatible");
         assert_eq!(chip.tone, ChipTone::Error);
+        assert!(!chip.tooltip.contains("protocol"));
 
         link.state = PluginLinkState::Error;
         link.detail = Some("pipe lost".into());
-        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).unwrap();
         assert_eq!(chip.label, "Plugin link: error");
         assert_eq!(chip.tone, ChipTone::Error);
         assert!(chip.tooltip.contains("pipe lost"));
@@ -821,7 +923,7 @@ mod tests {
         );
         // A detail that already mentions Settings does not get a second instruction appended.
         link.detail = Some("Link lost. Open Settings \u{2192} OBS to reconnect.".into());
-        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link).unwrap();
+        let chip = plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).unwrap();
         assert_eq!(
             chip.tooltip
                 .to_ascii_lowercase()
@@ -835,36 +937,64 @@ mod tests {
         link.state = PluginLinkState::Connected;
         link.detail = None;
         link.stats = None;
-        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link).is_none());
+        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).is_none());
         link.stats = Some(crate::api::PluginStats {
             streaming: true,
             route: AudioRoute::ObsPlugin,
             ..Default::default()
         });
-        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link).is_none());
+        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).is_none());
         link.stats = Some(crate::api::PluginStats {
             streaming: false,
             route: AudioRoute::ObsPlugin,
             ..Default::default()
         });
-        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link).is_none());
+        assert!(plugin_link_chip(AudioRoute::ObsPlugin, &link, ready).is_none());
 
         // Status-bar label is healthy (plain sink) when connected and appends the broken link
         // state otherwise; the cable route never shows plugin-link suffixes.
         let base = "OBS source plugin (direct)";
-        let connected = audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Connected, base);
+        let connected = audio_status_label(
+            AudioRoute::ObsPlugin,
+            PluginLinkState::Connected,
+            ready,
+            base,
+        );
         assert_eq!(connected, "Audio: OBS source plugin (direct)");
         assert!(!connected.contains("idle"));
         assert_eq!(
-            audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Listening, base),
+            audio_status_label(
+                AudioRoute::ObsPlugin,
+                PluginLinkState::Listening,
+                ready,
+                base
+            ),
             "Audio: OBS source plugin (direct) \u{00b7} plugin link waiting"
         );
         assert_eq!(
-            audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Error, base),
+            audio_status_label(
+                AudioRoute::ObsPlugin,
+                PluginLinkState::Listening,
+                PluginInstallState::Missing,
+                base
+            ),
+            "Audio: OBS source plugin (direct) \u{00b7} OBS plugin not installed \u{2014} install in Settings"
+        );
+        assert_eq!(
+            audio_status_label(
+                AudioRoute::ObsPlugin,
+                PluginLinkState::Listening,
+                PluginInstallState::NoHandshake,
+                base
+            ),
+            "Audio: OBS source plugin (direct) \u{00b7} restart OBS to load the plugin"
+        );
+        assert_eq!(
+            audio_status_label(AudioRoute::ObsPlugin, PluginLinkState::Error, ready, base),
             "Audio: OBS source plugin (direct) \u{00b7} plugin link error"
         );
         assert_eq!(
-            audio_status_label(AudioRoute::Cable, PluginLinkState::Error, "cable"),
+            audio_status_label(AudioRoute::Cable, PluginLinkState::Error, ready, "cable"),
             "Audio: cable"
         );
     }

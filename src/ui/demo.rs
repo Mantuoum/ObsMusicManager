@@ -218,9 +218,30 @@ fn scene_demo_confirm_delete_theme(s: &mut AppState) {
     });
 }
 
+/// Confirmation dialog for uninstalling the OBS plugin, over a connected Settings → OBS on
+/// the plugin route with a current plugin.
 fn scene_demo_confirm_uninstall_plugin(s: &mut AppState) {
-    scene_demo(s);
+    scene_demo_plugin_connected(s);
     s.confirm = Some(Confirm::UninstallPlugin);
+}
+
+/// Confirmation dialog for removing the plugin route's OBS source from every scene, over a
+/// connected Settings → OBS where Remove is enabled (plugin connected/current).
+fn scene_demo_confirm_remove_obs_source(s: &mut AppState) {
+    scene_demo_plugin_connected(s);
+    s.confirm = Some(Confirm::RemoveObsSource {
+        route: AudioRoute::ObsPlugin,
+        base: "Scene Music".into(),
+    });
+}
+
+/// Same confirmation on the VB-Cable route over a connected Settings → OBS.
+fn scene_demo_confirm_remove_obs_source_cable(s: &mut AppState) {
+    scene_demo_settings_cable(s);
+    s.confirm = Some(Confirm::RemoveObsSource {
+        route: AudioRoute::Cable,
+        base: "Scene Music".into(),
+    });
 }
 
 fn jobs_fixture() -> Vec<JobView> {
@@ -299,10 +320,12 @@ fn scene_demo_settings(s: &mut AppState, tab: SettingsTab) {
 }
 
 /// Settings → Audio with synthetic output endpoints so the output and preview device pickers
-/// both render in headless snapshots; preview volume stays at its 50% default.
+/// both render in headless snapshots; preview volume stays at its 50% default. Explicitly on
+/// the VB-Cable route so the VB-Cable output device picker is in use.
 fn scene_demo_settings_audio(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Audio);
     let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::Cable;
     snap.settings.preview_volume = 0.5;
     snap.settings.output_device = Some("demo-cable-input".into());
     snap.settings.output_device_name = "CABLE Input (VB-Audio Virtual Cable)".into();
@@ -350,18 +373,33 @@ fn set_frozen_snapshot(s: &mut AppState, snap: Snapshot) {
     s.last_snapshot = Arc::new(snap);
 }
 
-/// Settings → OBS on the default VB-Cable route: connected OBS, waiting for the plugin
-/// handshake, plugin not installed yet, one detected running regular OBS install.
+/// Settings → OBS on the default OBS plugin (direct) route: connected OBS, waiting for the
+/// plugin handshake, plugin not installed yet, one detected running regular OBS install.
 fn scene_demo_settings_obs(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
-    snap.settings.audio_route = AudioRoute::Cable;
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.obs.connected = true;
     snap.obs.streaming = false;
     snap.obs.recording = false;
     snap.plugin_link = PluginLinkView::default();
     snap.plugin_install = demo_plugin_install_missing();
     set_frozen_snapshot(s, snap);
+}
+
+/// Settings → OBS on the optional VB-Cable route: connected OBS, plugin link diagnostic card
+/// hidden, plugin install card still reachable, connection collapsed.
+fn scene_demo_settings_cable(s: &mut AppState) {
+    scene_demo_settings_obs(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::Cable;
+    set_frozen_snapshot(s, snap);
+}
+
+/// Settings → OBS on the default plugin route with the Connection fields manually expanded.
+fn scene_demo_settings_obs_expanded(s: &mut AppState) {
+    scene_demo_settings_obs(s);
+    s.obs_connection_open = true;
 }
 
 /// Settings → OBS on the OBS plugin (direct) route with a connected current plugin, live
@@ -453,6 +491,7 @@ fn scene_demo_plugin_upgrade(s: &mut AppState) {
 fn scene_demo_plugin_elevation(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(true)],
         selected_obs_path: None,
@@ -518,6 +557,7 @@ fn scene_demo_plugin_deferred(s: &mut AppState) {
 fn scene_demo_plugin_error(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.obs.connected = false;
     snap.obs.version.clear();
     snap.obs.error = Some(
@@ -580,6 +620,7 @@ fn scene_demo_plugin_rejected(s: &mut AppState) {
 fn scene_demo_plugin_working(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(true)],
         selected_obs_path: None,
@@ -655,6 +696,7 @@ fn scene_demo_plugin_nohandshake(s: &mut AppState) {
 fn scene_demo_plugin_unsupported(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.plugin_install = PluginInstallView {
         obs: vec![ObsInstallView {
             path: PathBuf::from(r"C:\Program Files\obs-studio"),
@@ -783,6 +825,19 @@ fn scene_demo_plugin_route_offline(s: &mut AppState) {
     set_frozen_snapshot(s, snap);
 }
 
+/// Main screen on the OBS plugin route with the plugin not installed yet: the chip and
+/// status audio text name the install action instead of a generic waiting state.
+fn scene_demo_plugin_route_missing(s: &mut AppState) {
+    scene_demo(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
+    snap.audio.device_name = "OBS source plugin (direct)".into();
+    snap.audio.device_ok = true;
+    snap.plugin_link = PluginLinkView::default();
+    snap.plugin_install = demo_plugin_install_missing();
+    set_frozen_snapshot(s, snap);
+}
+
 /// Settings → OBS with a coherent OBS plugin (direct) setup result shown under the quick
 /// actions: connected plugin route, current plugin, running OBS and present target.
 fn scene_demo_setup_message(s: &mut AppState) {
@@ -793,6 +848,7 @@ fn scene_demo_setup_message(s: &mut AppState) {
     snap.audio.device_ok = true;
     snap.obs.connected = true;
     snap.obs.version = "5.5.0".into();
+    snap.obs.setup_ok = true;
     snap.obs.setup_message = Some(
         "Plugin source 'Scene Music (Direct)' added to 2 scenes (2 added). The VB-Cable source 'Scene Music' is left in place."
             .into(),
@@ -817,11 +873,13 @@ fn scene_demo_setup_message(s: &mut AppState) {
     set_frozen_snapshot(s, snap);
 }
 
-/// Settings → OBS clean disconnected first-run: OBS offline with no error, a valid detected
-/// (not running) OBS install and the plugin not installed yet. Fields follow the status card.
+/// Settings → OBS clean disconnected first run: OBS offline with no error, a valid detected
+/// (not running) OBS install, OBS plugin (direct) route selected (fresh default) and the plugin
+/// not installed yet. Fields follow the status card.
 fn scene_demo_settings_first_run(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.obs.connected = false;
     snap.obs.version.clear();
     snap.obs.scenes.clear();
@@ -836,6 +894,19 @@ fn scene_demo_settings_first_run(s: &mut AppState) {
         obs: vec![obs_regular_install(false)],
         ..demo_plugin_install_missing()
     };
+    set_frozen_snapshot(s, snap);
+}
+
+/// Settings → OBS with a failed source removal result (`setup_ok = false`): the setup message
+/// card renders in the failure tone with the exact-name collision message.
+fn scene_demo_setup_failed(s: &mut AppState) {
+    scene_demo_plugin_connected(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.obs.setup_ok = false;
+    snap.obs.setup_message = Some(
+        "Could not remove the OBS source \"Scene Music (Direct)\": an input with that name exists but is not the Obs Music Manager plugin source. Nothing was removed."
+            .into(),
+    );
     set_frozen_snapshot(s, snap);
 }
 
@@ -918,6 +989,14 @@ pub(super) const SCENES: &[SceneEntry] = &[
         "demo-confirm-uninstall-plugin",
         scene_demo_confirm_uninstall_plugin,
     ),
+    (
+        "demo-confirm-remove-obs-source",
+        scene_demo_confirm_remove_obs_source,
+    ),
+    (
+        "demo-confirm-remove-obs-source-cable",
+        scene_demo_confirm_remove_obs_source_cable,
+    ),
     ("demo-jobs", scene_demo_jobs),
     ("demo-offline", scene_demo_offline),
     ("demo-settings", scene_demo_settings_first_run),
@@ -927,6 +1006,11 @@ pub(super) const SCENES: &[SceneEntry] = &[
         scene_demo_settings_audio_plugin,
     ),
     ("demo-settings-obs", scene_demo_settings_obs),
+    ("demo-settings-cable", scene_demo_settings_cable),
+    (
+        "demo-settings-obs-expanded",
+        scene_demo_settings_obs_expanded,
+    ),
     ("demo-plugin-connected", scene_demo_plugin_connected),
     ("demo-plugin-upgrade", scene_demo_plugin_upgrade),
     ("demo-plugin-elevation", scene_demo_plugin_elevation),
@@ -943,7 +1027,9 @@ pub(super) const SCENES: &[SceneEntry] = &[
         scene_demo_plugin_selected_folder,
     ),
     ("demo-plugin-route-offline", scene_demo_plugin_route_offline),
+    ("demo-plugin-route-missing", scene_demo_plugin_route_missing),
     ("demo-setup-message", scene_demo_setup_message),
+    ("demo-setup-failed", scene_demo_setup_failed),
     ("demo-settings-playback", |s| {
         scene_demo_settings(s, SettingsTab::Playback)
     }),

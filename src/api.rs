@@ -790,14 +790,37 @@ pub struct Notice {
     pub message: String,
 }
 
-/// Where the main playback audio is sent: the VB-Audio cable (default) or
-/// directly into the OBS source plugin over its named pipe.
+/// Where the main playback audio is sent: directly into the OBS source plugin
+/// over its named pipe (the default) or through the VB-Audio cable.
+///
+/// Deserialization is lenient for older files: `"cable"` maps to [`Self::Cable`],
+/// `"obs_plugin"` to [`Self::ObsPlugin`], and missing/null/unknown values (including
+/// non-string JSON such as numbers, booleans, arrays or objects) fall back to the
+/// default [`Self::ObsPlugin`] instead of failing the whole settings file. Pre-v7
+/// settings files that predate the field are migrated to [`Self::Cable`] by the
+/// storage loader (they never used the plugin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioRoute {
-    #[default]
     Cable,
+    #[default]
     ObsPlugin,
+}
+
+/// Derive the exact OBS input name for `route` from the configured base name.
+///
+/// Trims `base`; a blank base becomes `"Scene Music"`. `AudioRoute::Cable` keeps
+/// the base name as-is; `AudioRoute::ObsPlugin` appends `" (Direct)"` (for
+/// example `"Scene Music (Direct)"`), matching the name the plugin setup creates.
+/// Setup, removal and confirmation copy all use this single derivation so they
+/// always target the same exact name.
+pub fn obs_source_name(base: &str, route: AudioRoute) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() { "Scene Music" } else { base };
+    match route {
+        AudioRoute::Cable => base.to_owned(),
+        AudioRoute::ObsPlugin => format!("{base} (Direct)"),
+    }
 }
 
 impl<'de> Deserialize<'de> for AudioRoute {
@@ -816,8 +839,8 @@ impl<'de> Deserialize<'de> for AudioRoute {
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<AudioRoute, E> {
                 Ok(match value {
-                    "obs_plugin" => AudioRoute::ObsPlugin,
-                    _ => AudioRoute::Cable,
+                    "cable" => AudioRoute::Cable,
+                    _ => AudioRoute::ObsPlugin,
                 })
             }
 
@@ -826,11 +849,11 @@ impl<'de> Deserialize<'de> for AudioRoute {
             }
 
             fn visit_unit<E: serde::de::Error>(self) -> Result<AudioRoute, E> {
-                Ok(AudioRoute::Cable)
+                Ok(AudioRoute::ObsPlugin)
             }
 
             fn visit_none<E: serde::de::Error>(self) -> Result<AudioRoute, E> {
-                Ok(AudioRoute::Cable)
+                Ok(AudioRoute::ObsPlugin)
             }
 
             fn visit_some<D2: serde::Deserializer<'de>>(
@@ -838,6 +861,47 @@ impl<'de> Deserialize<'de> for AudioRoute {
                 deserializer: D2,
             ) -> Result<AudioRoute, D2::Error> {
                 AudioRoute::deserialize(deserializer)
+            }
+
+            // Non-string values (numbers, booleans, arrays, objects, bytes) fall
+            // back to the default route instead of failing the whole settings file.
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::ObsPlugin)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::ObsPlugin)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::ObsPlugin)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::ObsPlugin)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<AudioRoute, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(AudioRoute::ObsPlugin)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<AudioRoute, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(AudioRoute::ObsPlugin)
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<AudioRoute, E> {
+                Ok(AudioRoute::ObsPlugin)
             }
         }
 
@@ -1027,8 +1091,9 @@ pub struct Settings {
     pub preview_device_name: String,
     /// Library preview volume (0.0..=1.0).
     pub preview_volume: f32,
-    /// Where main playback audio goes (VB-Audio cable by default, or direct to
-    /// the OBS source plugin).
+    /// Where main playback audio goes: directly to the OBS source plugin by
+    /// default, or through the VB-Audio cable. Saved pre-v7 files migrate to
+    /// `Cable` in `storage::load_settings`.
     pub audio_route: AudioRoute,
     /// User-chosen OBS installation folder (trimmed; `None` = auto-discover).
     #[serde(default)]
@@ -1062,7 +1127,7 @@ impl Default for Settings {
             preview_device: None,
             preview_device_name: String::new(),
             preview_volume: 0.5,
-            audio_route: AudioRoute::Cable,
+            audio_route: AudioRoute::ObsPlugin,
             obs_install_path: None,
         }
     }
@@ -1110,7 +1175,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObsState {
     pub connected: bool,
     /// obs-websocket server version reported in the hello message (for example
@@ -1120,10 +1185,29 @@ pub struct ObsState {
     pub current_scene: Option<String>,
     pub error: Option<String>,
     pub setup_message: Option<String>,
+    /// Whether the last `setup_message` reported success. Resets to `true` when
+    /// `setup_message` is cleared (route change, disconnect, fresh connect).
+    pub setup_ok: bool,
     /// OBS is currently streaming.
     pub streaming: bool,
     /// OBS is currently recording.
     pub recording: bool,
+}
+
+impl Default for ObsState {
+    fn default() -> Self {
+        ObsState {
+            connected: false,
+            version: String::new(),
+            scenes: Vec::new(),
+            current_scene: None,
+            error: None,
+            setup_message: None,
+            setup_ok: true,
+            streaming: false,
+            recording: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1326,10 +1410,17 @@ impl Snapshot {
                 paused: false,
             },
         ];
+        // The demo showcase is a VB-Cable happy-path fixture (AudioView below names
+        // the CABLE endpoint), so pin the route to Cable explicitly even though fresh
+        // installs now default to the direct OBS plugin route.
+        let settings = Settings {
+            audio_route: AudioRoute::Cable,
+            ..Settings::default()
+        };
         Snapshot {
             library,
             playlists,
-            settings: Settings::default(),
+            settings,
             obs: ObsState {
                 connected: true,
                 version: "5.5.0".into(),
@@ -1342,6 +1433,7 @@ impl Snapshot {
                 current_scene: Some("Scene 1".into()),
                 error: None,
                 setup_message: None,
+                setup_ok: true,
                 streaming: false,
                 recording: false,
             },
@@ -1466,6 +1558,15 @@ pub enum Command {
     },
     RefreshObsScenes,
     SetupObsSource,
+    /// Remove the app's OBS source for `route` (VB-Cable input or direct plugin
+    /// source) from every scene. `route` is explicit so the result cannot race a
+    /// concurrent audio-route change. The target input must match the exact name
+    /// derived by [`obs_source_name`] for `route`; only top-level scene items of
+    /// that exact source are removed (items inside OBS groups are left in place)
+    /// and OBS inputs or the other route's source are never deleted or touched.
+    RemoveObsSource {
+        route: AudioRoute,
+    },
     ReconnectObs,
     /// Switch where main playback audio goes (persisted in `settings.audio_route`).
     SetAudioRoute(AudioRoute),
@@ -1872,8 +1973,8 @@ mod tests {
     }
 
     #[test]
-    fn audio_route_round_trips_and_unknown_values_fall_back_to_cable() {
-        assert_eq!(AudioRoute::default(), AudioRoute::Cable);
+    fn audio_route_round_trips_and_unknown_values_fall_back_to_obs_plugin() {
+        assert_eq!(AudioRoute::default(), AudioRoute::ObsPlugin);
 
         for (route, json) in [
             (AudioRoute::Cable, "\"cable\""),
@@ -1883,31 +1984,115 @@ mod tests {
             assert_eq!(serde_json::from_str::<AudioRoute>(json).unwrap(), route);
         }
 
-        // Unknown strings fall back to Cable instead of failing deserialization.
+        // Unknown strings fall back to the default ObsPlugin instead of failing.
         for raw in [
             "\"unknown\"",
             "\"\"",
             "\"  \"",
             "\"OBS_PLUGIN\"",
             "\"obs-plugin\"",
+            "null",
         ] {
             assert_eq!(
                 serde_json::from_str::<AudioRoute>(raw).unwrap(),
-                AudioRoute::Cable,
+                AudioRoute::ObsPlugin,
                 "{raw}"
+            );
+        }
+
+        // Non-string JSON values never fail the parse (they must not quarantine
+        // the whole settings file): they fall back to ObsPlugin.
+        for raw in [
+            "5",
+            "-3",
+            "1.5",
+            "true",
+            "false",
+            "[]",
+            "[1, 2]",
+            "[null]",
+            "{}",
+            r#"{"cable": true}"#,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<AudioRoute>(raw).unwrap(),
+                AudioRoute::ObsPlugin,
+                "{raw}"
+            );
+        }
+
+        // A non-string route in a Settings object still keeps the other fields.
+        let settings: Settings = serde_json::from_str(
+            r#"{ "audio_route": 5, "volume": 0.6, "theme": "mocha", "obs_source_name": "My Tunes" }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.audio_route, AudioRoute::ObsPlugin);
+        assert_eq!(settings.volume, 0.6);
+        assert_eq!(settings.theme, "mocha");
+        assert_eq!(settings.obs_source_name, "My Tunes");
+    }
+
+    #[test]
+    fn obs_source_name_trims_and_suffixes_per_route() {
+        assert_eq!(
+            crate::api::obs_source_name("Scene Music", AudioRoute::Cable),
+            "Scene Music"
+        );
+        assert_eq!(
+            crate::api::obs_source_name("Scene Music", AudioRoute::ObsPlugin),
+            "Scene Music (Direct)"
+        );
+
+        // Surrounding whitespace is trimmed for both routes.
+        assert_eq!(
+            crate::api::obs_source_name("  Chiptune  ", AudioRoute::Cable),
+            "Chiptune"
+        );
+        assert_eq!(
+            crate::api::obs_source_name("  Chiptune  ", AudioRoute::ObsPlugin),
+            "Chiptune (Direct)"
+        );
+
+        // Blank/whitespace-only bases fall back to "Scene Music".
+        for blank in ["", "   ", "\t"] {
+            assert_eq!(
+                crate::api::obs_source_name(blank, AudioRoute::Cable),
+                "Scene Music",
+                "{blank:?}"
+            );
+            assert_eq!(
+                crate::api::obs_source_name(blank, AudioRoute::ObsPlugin),
+                "Scene Music (Direct)",
+                "{blank:?}"
             );
         }
     }
 
     #[test]
+    fn obs_state_defaults_setup_ok_true() {
+        let obs = ObsState::default();
+        assert!(obs.setup_ok);
+        assert_eq!(obs.setup_message, None);
+        assert!(Snapshot::demo().obs.setup_ok);
+    }
+
+    #[test]
     fn f01_settings_defaults_serde_and_normalize() {
         let defaults = Settings::default();
-        assert_eq!(defaults.audio_route, AudioRoute::Cable);
+        assert_eq!(defaults.audio_route, AudioRoute::ObsPlugin);
         assert_eq!(defaults.obs_install_path, None);
+        // The demo showcase fixture is a coherent VB-Cable happy path.
+        let demo = Snapshot::demo();
+        assert_eq!(demo.settings.audio_route, AudioRoute::Cable);
+        assert!(demo.audio.device_name.contains("CABLE"));
 
+        // A settings object without `audio_route` (fresh/v7 shape) uses the default.
         let old: Settings = serde_json::from_str(r#"{ "volume": 0.8 }"#).unwrap();
-        assert_eq!(old.audio_route, AudioRoute::Cable);
+        assert_eq!(old.audio_route, AudioRoute::ObsPlugin);
         assert_eq!(old.obs_install_path, None);
+
+        let cable: Settings = serde_json::from_str(r#"{ "audio_route": "cable" }"#).unwrap();
+        assert_eq!(cable.audio_route, AudioRoute::Cable);
 
         let plugin: Settings = serde_json::from_str(
             r#"{ "audio_route": "obs_plugin", "obs_install_path": "  C:/Program Files/obs-studio  " }"#,
@@ -1928,7 +2113,7 @@ mod tests {
 
         let unknown: Settings =
             serde_json::from_str(r#"{ "audio_route": "bogus_route" }"#).unwrap();
-        assert_eq!(unknown.audio_route, AudioRoute::Cable);
+        assert_eq!(unknown.audio_route, AudioRoute::ObsPlugin);
 
         for blank in ["", "   "] {
             let mut s = Settings {

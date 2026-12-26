@@ -79,6 +79,15 @@ fn playlist(
 
 use crate::api::OnEnter;
 
+/// Baseline settings for tests that exercise VB-Cable route/device behaviour
+/// (explicit Cable route; fresh installs now default to the direct OBS plugin).
+fn cable_settings() -> Settings {
+    Settings {
+        audio_route: AudioRoute::Cable,
+        ..Settings::default()
+    }
+}
+
 /// Library with `n` local tracks backed by real (empty) files + one YouTube track.
 fn fixture(dir: &Path, n: u64) -> Library {
     let mut tracks = Vec::new();
@@ -230,7 +239,7 @@ fn scene_activation_plays_bound_playlist_in_order() {
             &[103],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
 
     assert_eq!(e.playback.state, PlayState::Playing);
@@ -275,7 +284,7 @@ fn scene_without_tracks_is_silent_with_auto_created_playlist() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Nothing Here");
 
     let pid = e.live_playlist_id().expect("scene playlist auto-created");
@@ -352,7 +361,7 @@ fn scene_switch_saves_position_and_resume_continues() {
             &[102],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -444,7 +453,7 @@ fn on_enter_fresh_ignores_saved_position_and_restart_starts_over() {
         ),
     ];
     pls[1].paused = false;
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
 
     // Fresh: play 101, advance manually to 102 (cursor moves), switch away/back.
     obs_scene(&mut e, "Scene 1");
@@ -515,7 +524,7 @@ fn saved_position_of_removed_track_or_missing_file_falls_back_to_fresh() {
         OnEnter::Resume,
         &[101, 102],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     e.live_scene = Some("S".into());
     e.playback.scene = Some("S".into());
     e.playback.playlist_id = Some(1);
@@ -576,7 +585,7 @@ fn paused_playlist_stays_silent_on_scene_return_until_unpaused() {
             &[101],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     assert_eq!(e.playback.state, PlayState::Playing);
     let _ = audio_kinds(&w);
@@ -633,7 +642,7 @@ fn set_playlist_paused_reflects_live_pause_and_unpause_of_existing_voice() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let track = e.playback.track_id;
     let _ = audio_kinds(&w);
@@ -676,7 +685,7 @@ fn paused_resume_playlist_resumes_its_saved_position_when_unpaused() {
         OnEnter::Resume,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -752,7 +761,7 @@ fn pausing_a_non_live_playlist_only_persists_the_flag() {
             &[102],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S1");
     let _ = audio_kinds(&w);
     e.handle_command(Command::SetPlaylistPaused {
@@ -796,7 +805,7 @@ fn ordered_next_prev_stop_and_wrap() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -868,7 +877,7 @@ fn stop_then_toggle_pause_starts_per_on_enter() {
         OnEnter::Resume,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -908,7 +917,7 @@ fn toggle_pause_clears_paused_flag_when_starting_from_silence() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     e.playlists[0].paused = true;
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.state, PlayState::Stopped);
@@ -933,7 +942,7 @@ fn next_unpauses_and_moves_on_from_a_paused_voice() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let _ = audio_kinds(&w);
     e.handle_command(Command::TogglePause);
@@ -964,7 +973,7 @@ fn stop_then_scene_change_and_back_starts_again() {
         OnEnter::Restart,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S1");
     e.handle_command(Command::Next);
     assert_eq!(e.playback.track_id, Some(102));
@@ -1007,7 +1016,7 @@ fn seek_restarts_current_track_and_preserves_paused_state() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let gen0 = e.current.as_ref().unwrap().generation;
     let _ = audio_kinds(&w);
@@ -1071,7 +1080,7 @@ fn shuffle_next_cycles_through_all_items_without_boundary_repeat() {
         OnEnter::Fresh,
         &[101, 102, 103, 104],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let mut seq = vec![e.playback.track_id.unwrap()];
     for _ in 0..15 {
@@ -1109,7 +1118,7 @@ fn shuffle_skips_missing_files_and_removed_tracks() {
     )];
     // 104 is not in the library at all (stale item), and remove 102's file.
     std::fs::remove_file(dir.path().join("track2.mp3")).unwrap();
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let mut seen = std::collections::HashSet::new();
     for _ in 0..20 {
@@ -1161,7 +1170,7 @@ fn shuffle_prev_uses_history_and_restarts_current_when_empty() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let a = e.playback.track_id.unwrap();
     e.handle_command(Command::Next);
@@ -1199,7 +1208,7 @@ fn shuffle_prev_uses_history_and_restarts_current_when_empty() {
             dir.path().to_path_buf(),
             fixture(dir.path(), 1),
             pls2,
-            Settings::default(),
+            cable_settings(),
         )
     };
     obs_scene(&mut e2, "S");
@@ -1222,7 +1231,7 @@ fn live_mode_toggle_keeps_current_track_and_rebuilds_next() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let gen_before = e.current.as_ref().unwrap().generation;
@@ -1294,7 +1303,7 @@ fn natural_track_end_advances_and_stale_source_failure_is_ignored() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -1340,7 +1349,7 @@ fn failure_skips_to_next_then_stops_after_all_failed() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -1416,7 +1425,7 @@ fn failure_counter_resets_on_natural_end_and_scene_change() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
 
     // Fail 101 → moves to 102 (failures = 1).
@@ -1475,7 +1484,7 @@ fn failure_on_last_remaining_track_stops_when_nothing_playable() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let gen = e.current.as_ref().unwrap().generation;
     // Delete the file before the failure is processed: nothing playable is left.
@@ -1515,7 +1524,7 @@ fn stale_device_error_and_track_ended_do_not_stop_a_newer_voice() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let old_token = e.current.as_ref().unwrap().voice_token;
     assert_eq!(e.playback.state, PlayState::Playing);
@@ -1607,7 +1616,7 @@ fn device_started_and_error_update_audio_view() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let _ = audio_kinds(&w);
 
@@ -1680,7 +1689,7 @@ fn replacing_a_voice_needs_no_stop_and_stale_ends_never_swallow_real_ends() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -1732,12 +1741,7 @@ fn replacing_a_voice_needs_no_stop_and_stale_ends_never_swallow_real_ends() {
 fn import_local_files_command_adds_dedupes_and_marks_dirty() {
     let dir = TestDir::new("import-cmd");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let a = touch(dir.path(), "New Song.MP3");
     let b = touch(dir.path(), "notes.txt");
     let c = dir.path().join("nope.wav");
@@ -1784,12 +1788,7 @@ fn import_local_files_command_adds_dedupes_and_marks_dirty() {
 fn import_zero_added_publishes_error_notice_and_empty_scan_is_info() {
     let dir = TestDir::new("import-notice");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let empty = dir.path().join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let notes = touch(dir.path(), "notes.txt");
@@ -1832,12 +1831,7 @@ fn import_zero_added_publishes_error_notice_and_empty_scan_is_info() {
 fn duplicate_only_import_publishes_info_notice_and_logs() {
     let dir = TestDir::new("import-duplicate-only");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let first = touch(dir.path(), "first.mp3");
     let second = touch(dir.path(), "second.mp3");
 
@@ -1880,12 +1874,7 @@ fn duplicate_only_import_publishes_info_notice_and_logs() {
 fn local_scan_ready_applies_durations_and_marks_dirty() {
     let dir = TestDir::new("import-scan-event");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.dirty.library = false;
     let scan = lib_logic::LocalScan {
         files: vec![
@@ -1945,7 +1934,7 @@ fn local_durations_event_updates_library_and_current_playback() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     assert_eq!(e.playback.duration_ms, None);
@@ -1994,7 +1983,7 @@ fn remove_track_command_cleans_playlists_and_advances_if_playing() {
             &[102, 103],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -2044,7 +2033,7 @@ fn remove_track_of_paused_live_playlist_stays_silent() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     e.handle_command(Command::TogglePause);
     assert_eq!(e.playback.state, PlayState::Paused);
@@ -2068,7 +2057,7 @@ fn scenes_events_create_one_playlist_per_scene_and_keep_missing_ones() {
     let lib = fixture(dir.path(), 2);
     let settings = Settings {
         default_on_enter: OnEnter::Restart,
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
     e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
@@ -2187,7 +2176,7 @@ fn add_remove_move_playlist_items() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -2294,7 +2283,7 @@ fn removing_the_current_track_from_a_paused_playlist_stays_silent() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     e.handle_command(Command::TogglePause);
     let _ = audio_kinds(&w);
@@ -2313,12 +2302,7 @@ fn removing_the_current_track_from_a_paused_playlist_stays_silent() {
 fn group_commands() {
     let dir = TestDir::new("groups");
     let lib = fixture(dir.path(), 3);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::CreateGroup {
         name: "Lo-fi".into(),
         track_ids: vec![101, 102, 999],
@@ -2393,12 +2377,7 @@ fn group_commands() {
 fn create_group_notice_uses_deduplicated_name_and_plural() {
     let dir = TestDir::new("group-notice");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::CreateGroup {
         name: "Chill".into(),
         track_ids: vec![101],
@@ -2424,12 +2403,7 @@ fn create_group_notice_uses_deduplicated_name_and_plural() {
 fn set_volume_clamps_and_sends_to_audio() {
     let dir = TestDir::new("volume");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::SetVolume(2.5));
     assert_eq!(e.settings.volume, 1.0);
     assert!(e.dirty.settings);
@@ -2451,7 +2425,7 @@ fn update_settings_diffs_obs_device_and_volume() {
     let initial = Settings {
         output_device: Some("dev-old".into()),
         output_device_name: "Old Device".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), initial.clone());
 
@@ -2529,7 +2503,7 @@ fn update_settings_output_device_selection_flag() {
     let initial = Settings {
         output_device: Some("cable-id".into()),
         output_device_name: "CABLE Input".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     assert!(!initial.output_device_selected);
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), initial);
@@ -2601,7 +2575,7 @@ fn output_device_resolution_event_updates_name_for_current_device_only() {
     let initial = Settings {
         output_device: Some("dev-a".into()),
         output_device_name: String::new(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), initial);
     e.dirty.settings = false;
@@ -2663,7 +2637,7 @@ fn changing_output_device_while_playing_resumes_on_new_endpoint() {
     let initial = Settings {
         output_device: Some("old".into()),
         output_device_name: "Old".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, initial);
     obs_scene(&mut e, "S");
@@ -2761,7 +2735,7 @@ fn voice_replace_stop_end_and_device_change_cancel_sources() {
     let initial = Settings {
         output_device: Some("old".into()),
         output_device_name: "Old".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, initial);
     obs_scene(&mut e, "S");
@@ -2859,7 +2833,7 @@ fn track_crossfade_next_defers_source_cancel_and_tick_drains_expired() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
     let before = Instant::now();
@@ -2907,14 +2881,14 @@ fn immediate_replacements_and_cut_cancel_sources_immediately() {
             "no-track-fade",
             Settings {
                 track_crossfade: false,
-                ..Settings::default()
+                ..cable_settings()
             },
         ),
         (
             "zero-ms",
             Settings {
                 scene_transition_ms: 0,
-                ..Settings::default()
+                ..cable_settings()
             },
         ),
     ];
@@ -2952,7 +2926,7 @@ fn immediate_replacements_and_cut_cancel_sources_immediately() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
     let _ = audio_kinds(&w);
@@ -2983,7 +2957,7 @@ fn immediate_replacements_and_cut_cancel_sources_immediately() {
     ];
     let settings = Settings {
         scene_transition: SceneTransition::Cut,
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
     obs_scene(&mut e, "Scene 1");
@@ -3022,7 +2996,7 @@ fn scene_switch_to_silent_scene_defers_fade_out_source_cancel() {
             &[],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
     let _ = audio_kinds(&w);
@@ -3084,7 +3058,7 @@ fn shutdown_and_drop_cancel_deferred_sources() {
     };
 
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls(), Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls(), cable_settings());
     obs_scene(&mut e, "S");
     let old = Arc::clone(&e.current.as_ref().unwrap().cancel);
     e.handle_command(Command::Next);
@@ -3103,7 +3077,7 @@ fn shutdown_and_drop_cancel_deferred_sources() {
 
     // Dropping the engine also cancels any deferred source.
     let lib = fixture(dir.path(), 2);
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls(), Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls(), cable_settings());
     obs_scene(&mut e, "S");
     let dropped = Arc::clone(&e.current.as_ref().unwrap().cancel);
     e.handle_command(Command::Next);
@@ -3120,12 +3094,7 @@ fn shutdown_and_drop_cancel_deferred_sources() {
 fn obs_request_commands_forward_to_worker() {
     let dir = TestDir::new("obs-cmds");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::RefreshObsScenes);
     e.handle_command(Command::SetupObsSource);
     e.handle_command(Command::ReconnectObs);
@@ -3171,7 +3140,7 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
             &[102],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
 
     // Scenes before Connected is ignored for playback (worker always connects first).
     e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
@@ -3238,6 +3207,7 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
         message: "source ready".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("source ready"));
+    assert!(e.obs.setup_ok);
     assert!(logs_contain(&e, "OBS setup: source ready"));
     let notice = e.notice.as_ref().expect("setup success notice");
     assert_eq!(notice.level, NoticeLevel::Success);
@@ -3247,6 +3217,7 @@ fn obs_disconnect_keeps_playing_and_reconnect_resyncs() {
         message: "no scenes".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("no scenes"));
+    assert!(!e.obs.setup_ok, "failed setup marks setup_ok false");
     assert!(logs_contain(&e, "OBS setup failed: no scenes"));
     let notice = e.notice.as_ref().expect("setup failure notice");
     assert_eq!(notice.level, NoticeLevel::Warning);
@@ -3279,7 +3250,7 @@ fn obs_disconnect_clears_stale_scene_view_but_keeps_playback() {
             &[102],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     assert_eq!(
         e.obs.scenes,
@@ -3344,12 +3315,7 @@ fn repeated_disconnect_retries_do_not_spam_logs() {
     // (and any change of reason) should be logged / surfaced.
     let dir = TestDir::new("obs-retry-spam");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let disconnect_logs = |e: &Engine| {
         e.logs
             .iter()
@@ -3406,7 +3372,7 @@ fn repeated_disconnect_retries_do_not_spam_logs() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e2, w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, pls, Settings::default());
+    let (mut e2, w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, pls, cable_settings());
     obs_scene(&mut e2, "Scene 1");
     let _ = audio_kinds(&w2);
     e2.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
@@ -3444,7 +3410,7 @@ fn scenes_event_with_no_current_scene_keeps_playing() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     let _ = audio_kinds(&w);
     e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
@@ -3467,12 +3433,7 @@ fn scenes_event_with_no_current_scene_keeps_playing() {
 fn youtube_video_resolution_adds_track_and_removes_job() {
     let dir = TestDir::new("yt-video");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     // Simulate a pending job created by AddYoutubeUrl.
     e.pending_jobs
         .insert(7, "https://www.youtube.com/watch?v=v1".into());
@@ -3533,12 +3494,7 @@ fn youtube_video_resolution_adds_track_and_removes_job() {
 fn youtube_duplicate_and_pending_urls_publish_info_notices() {
     let dir = TestDir::new("yt-duplicate-url");
     let lib = fixture(dir.path(), 1); // includes YouTube track 200 (https://youtu.be/test200)
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     // URL already in the library → Info notice, no resolve job.
     let existing = "https://youtu.be/test200";
@@ -3569,12 +3525,7 @@ fn youtube_duplicate_and_pending_urls_publish_info_notices() {
 fn youtube_playlist_resolution_caps_and_skips_duplicates() {
     let dir = TestDir::new("yt-playlist");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.pending_jobs
         .insert(1, "https://www.youtube.com/playlist?list=PL1".into());
     e.jobs.push(JobView {
@@ -3629,12 +3580,7 @@ fn youtube_playlist_resolution_caps_and_skips_duplicates() {
 fn youtube_playlist_notice_pluralizes_one_track_and_reports_zero_new_as_info() {
     let dir = TestDir::new("yt-playlist-copy");
     let lib = fixture(dir.path(), 1); // includes YouTube track 200 (https://youtu.be/test200)
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     // One-entry playlist → singular "1 track", Success notice.
     e.handle_internal(InternalEvent::YoutubeResolved {
@@ -3703,12 +3649,7 @@ fn youtube_playlist_notice_pluralizes_one_track_and_reports_zero_new_as_info() {
 fn youtube_resolution_failure_sets_error_notice_and_clears_job() {
     let dir = TestDir::new("yt-fail");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.pending_jobs.insert(3, "https://youtu.be/bad".into());
     e.jobs.push(JobView {
         id: 3,
@@ -3747,7 +3688,7 @@ fn youtube_tracks_are_always_considered_playable() {
         OnEnter::Fresh,
         &[200],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.state, PlayState::Playing);
     assert_eq!(e.playback.track_id, Some(200));
@@ -3769,7 +3710,7 @@ fn tick_flushes_dirty_state_after_debounce() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, _w) = Engine::for_test(sub.clone(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(sub.clone(), lib, pls, cable_settings());
 
     // Not dirty → tick writes nothing.
     e.on_tick();
@@ -3810,7 +3751,7 @@ fn tick_updates_position_and_publishes_only_while_playing() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     e.publish();
     let snap1 = e.snap_slot.lock().unwrap().clone();
 
@@ -3851,7 +3792,7 @@ fn snapshot_reflects_full_state() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     e.publish();
     let snap = e.snap_slot.lock().unwrap().clone();
@@ -3881,12 +3822,7 @@ fn snapshot_reflects_full_state() {
 fn recent_notices_history_keeps_a_burst_in_order_with_latest_notice() {
     let dir = TestDir::new("notice-history");
     let lib = fixture(dir.path(), 0);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.set_notice(NoticeLevel::Info, "first burst notice");
     e.set_notice(NoticeLevel::Success, "second burst notice");
     assert_eq!(e.notice.as_ref().unwrap().message, "second burst notice");
@@ -3920,12 +3856,7 @@ fn recent_notices_history_keeps_a_burst_in_order_with_latest_notice() {
 fn log_ring_is_capped_at_200() {
     let dir = TestDir::new("log-cap");
     let lib = fixture(dir.path(), 0);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     for i in 0..500 {
         e.log("info", format!("line {i}"));
     }
@@ -3940,7 +3871,7 @@ fn drop_flushes_dirty_state() {
     let sub = dir.path().join("config");
     {
         let lib = fixture(dir.path(), 1);
-        let (mut e, _w) = Engine::for_test(sub.clone(), lib, Vec::new(), Settings::default());
+        let (mut e, _w) = Engine::for_test(sub.clone(), lib, Vec::new(), cable_settings());
         e.handle_command(Command::SetVolume(0.5));
         assert!(e.dirty.settings);
         // Engine dropped here without shutdown(): Drop must persist.
@@ -3967,7 +3898,7 @@ fn spawn_core_in_end_to_end_import_playlist_and_persist() {
     };
     let settings = Settings {
         obs_port: closed_port,
-        ..Settings::default()
+        ..cable_settings()
     };
     storage::save_settings(&cfg, &settings).expect("write test settings");
     // A playlist bound to a scene no real OBS instance uses. Playlist names follow
@@ -4119,7 +4050,7 @@ fn spawn_core_in_backfills_missing_local_durations() {
     };
     let settings = Settings {
         obs_port: closed_port,
-        ..Settings::default()
+        ..cable_settings()
     };
     storage::save_settings(&cfg, &settings).expect("write test settings");
     let library = Library {
@@ -4184,7 +4115,7 @@ fn next_and_prev_without_live_scene_are_harmless() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     e.handle_command(Command::Next);
     e.handle_command(Command::Prev);
     e.handle_command(Command::TogglePause);
@@ -4203,7 +4134,7 @@ fn scene_switch_with_cut_or_zero_ms_uses_immediate_play_and_stop() {
             "cut",
             Settings {
                 scene_transition: SceneTransition::Cut,
-                ..Settings::default()
+                ..cable_settings()
             },
         ),
         (
@@ -4211,7 +4142,7 @@ fn scene_switch_with_cut_or_zero_ms_uses_immediate_play_and_stop() {
             Settings {
                 scene_transition: SceneTransition::Crossfade,
                 scene_transition_ms: 0,
-                ..Settings::default()
+                ..cable_settings()
             },
         ),
     ] {
@@ -4310,7 +4241,7 @@ fn scene_switch_crossfade_uses_transition_and_fade_out() {
         ),
     ];
     pls[3].paused = true;
-    let settings = Settings::default();
+    let settings = cable_settings();
     assert_eq!(settings.scene_transition, SceneTransition::Crossfade);
     assert_eq!(settings.scene_transition_ms, 500);
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
@@ -4436,7 +4367,7 @@ fn scene_transition_setting_changes_apply_to_next_scene_switch() {
             &[102],
         ),
     ];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     let _ = audio_kinds(&w);
 
@@ -4474,12 +4405,7 @@ fn scene_transition_setting_changes_apply_to_next_scene_switch() {
 fn ytdlp_installed_updates_state_settings_and_snapshot() {
     let dir = TestDir::new("ytdlp-install");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     // Simulate the Running state + job created by Command::InstallYtdlp.
     e.ytdlp_install = Some(YtdlpInstallView {
         state: YtdlpInstallState::Downloading,
@@ -4544,12 +4470,7 @@ fn ytdlp_installed_updates_state_settings_and_snapshot() {
 fn install_ytdlp_is_ignored_while_already_downloading() {
     let dir = TestDir::new("ytdlp-busy");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let busy = YtdlpInstallView {
         state: YtdlpInstallState::Downloading,
         message: "Downloading yt-dlp…".into(),
@@ -4573,12 +4494,7 @@ fn rgba_cover(r: u8) -> Arc<CoverImage> {
 fn cover_loaded_is_cached_published_and_unknown_dropped() {
     let dir = TestDir::new("covers");
     let lib = fixture(dir.path(), 2);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     e.handle_internal(InternalEvent::CoverLoaded {
         track_id: 101,
@@ -4641,12 +4557,7 @@ fn cover_loaded_is_cached_published_and_unknown_dropped() {
 fn request_cover_falls_back_to_showcase_when_real_cover_is_missing() {
     let dir = TestDir::new("covers-fallback");
     let lib = fixture(dir.path(), 1); // 101 points at an empty local file
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     e.handle_command(Command::RequestCover(101));
     assert!(e.cover_inflight.contains(&101));
@@ -4692,12 +4603,7 @@ fn request_cover_falls_back_to_showcase_when_real_cover_is_missing() {
 fn cover_cache_is_capped_and_ejects_oldest() {
     let dir = TestDir::new("covers-cap");
     let lib = fixture(dir.path(), 70); // local ids 101..=170
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     for id in 101..=170u64 {
         e.handle_internal(InternalEvent::CoverLoaded {
             track_id: id,
@@ -4718,12 +4624,7 @@ fn cover_cache_is_capped_and_ejects_oldest() {
 fn remove_track_clears_cover_caches() {
     let dir = TestDir::new("covers-remove");
     let lib = fixture(dir.path(), 2);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_internal(InternalEvent::CoverLoaded {
         track_id: 101,
         cover: Some(rgba_cover(5)),
@@ -4752,12 +4653,7 @@ fn remove_track_clears_cover_caches() {
 fn remove_track_removes_cover_disk_cache_unless_shared() {
     let dir = TestDir::new("covers-remove-disk");
     let lib = fixture(dir.path(), 2); // 101, 102 local + 200 yt
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let covers_dir = dir.path().join("covers");
     std::fs::create_dir_all(&covers_dir).unwrap();
     let t101 = e.library.track(101).unwrap().clone();
@@ -4800,7 +4696,7 @@ fn remove_track_removes_cover_disk_cache_unless_shared() {
         dir.path().to_path_buf(),
         shared_lib,
         Vec::new(),
-        Settings::default(),
+        cable_settings(),
     );
     let t1 = e2.library.track(1).unwrap().clone();
     let prefix = crate::covers::cache_prefix(&t1);
@@ -4821,12 +4717,7 @@ fn remove_track_removes_cover_disk_cache_unless_shared() {
 fn import_local_files_scans_directories_recursively() {
     let dir = TestDir::new("import-dir");
     let lib = fixture(dir.path(), 1); // 101 + yt 200
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let album = dir.path().join("album");
     let disc = album.join("disc1");
     std::fs::create_dir_all(&disc).unwrap();
@@ -4871,12 +4762,12 @@ fn import_local_files_scans_directories_recursively() {
 #[test]
 fn pause_and_resume_use_fade_commands_when_enabled_and_cut_when_disabled() {
     for (tag, settings, pause_kind, resume_kind) in [
-        ("default", Settings::default(), "fade_pause", "fade_resume"),
+        ("default", cable_settings(), "fade_pause", "fade_resume"),
         (
             "toggle-off",
             Settings {
                 pause_crossfade: false,
-                ..Settings::default()
+                ..cable_settings()
             },
             "pause",
             "resume",
@@ -4886,7 +4777,7 @@ fn pause_and_resume_use_fade_commands_when_enabled_and_cut_when_disabled() {
             Settings {
                 pause_crossfade: true,
                 scene_transition_ms: 0,
-                ..Settings::default()
+                ..cable_settings()
             },
             "pause",
             "resume",
@@ -4942,7 +4833,7 @@ fn pause_and_resume_use_fade_commands_when_enabled_and_cut_when_disabled() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let _ = audio_kinds(&w);
     e.handle_command(Command::TogglePause);
@@ -4977,7 +4868,7 @@ fn paused_playlist_track_ended_during_pause_fade_does_not_advance() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -5028,7 +4919,7 @@ fn track_fade_applies_to_next_prev_and_natural_advance() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let _ = audio_kinds(&w);
 
@@ -5124,7 +5015,7 @@ fn track_fade_applies_to_next_prev_and_natural_advance() {
             "off",
             Settings {
                 track_crossfade: false,
-                ..Settings::default()
+                ..cable_settings()
             },
         ),
         (
@@ -5132,7 +5023,7 @@ fn track_fade_applies_to_next_prev_and_natural_advance() {
             Settings {
                 track_crossfade: true,
                 scene_transition_ms: 0,
-                ..Settings::default()
+                ..cable_settings()
             },
         ),
     ] {
@@ -5173,7 +5064,7 @@ fn next_while_paused_replaces_held_voice_without_transition() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let _ = audio_kinds(&w);
     e.handle_command(Command::TogglePause);
@@ -5249,7 +5140,7 @@ fn scene_switch_from_paused_voice_does_not_wake_it() {
         ),
     ];
     pls[3].paused = true;
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "Scene 1");
     assert_eq!(e.playback.track_id, Some(101));
     let _ = audio_kinds(&w);
@@ -5352,7 +5243,7 @@ fn theme_initial_load_loads_custom_themes_and_skips_corrupt_files() {
     let lib = fixture(dir.path(), 1);
     let settings = Settings {
         theme: "ocean".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
     e.dirty.settings = false;
@@ -5389,7 +5280,7 @@ fn theme_missing_selected_theme_falls_back_to_graphite() {
     let lib = fixture(dir.path(), 1);
     let settings = Settings {
         theme: "ghost".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
     e.dirty.settings = false;
@@ -5408,12 +5299,7 @@ fn theme_missing_selected_theme_falls_back_to_graphite() {
 fn theme_import_reload_template_delete_commands_publish_notices() {
     let dir = TestDir::new("theme-cmds");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let incoming = dir.path().join("incoming");
     std::fs::create_dir_all(&incoming).unwrap();
 
@@ -5564,7 +5450,7 @@ fn theme_reload_missing_selection_and_update_settings_validation() {
     .unwrap();
     let settings = Settings {
         theme: "goner".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
     e.dirty.settings = false;
@@ -5622,7 +5508,7 @@ fn preview_track_starts_on_injected_channel_independently_of_main_playback() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.state, PlayState::Playing);
     assert_eq!(e.playback.track_id, Some(101));
@@ -5670,12 +5556,7 @@ fn preview_track_starts_on_injected_channel_independently_of_main_playback() {
 fn preview_restart_reuses_channel_and_stop_preview_shuts_down() {
     let dir = TestDir::new("preview-restart");
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     e.handle_command(Command::PreviewTrack(101));
     let _ = w.preview_cmds();
@@ -5719,12 +5600,7 @@ fn preview_restart_reuses_channel_and_stop_preview_shuts_down() {
 fn preview_stop_replace_and_device_change_cancel_sources() {
     let dir = TestDir::new("cancel-preview");
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     e.handle_command(Command::PreviewTrack(101));
     let first = Arc::clone(&e.preview_current.as_ref().unwrap().cancel);
@@ -5772,12 +5648,7 @@ fn preview_stop_replace_and_device_change_cancel_sources() {
 fn preview_missing_local_file_warns_without_spawning_audio() {
     let dir = TestDir::new("preview-missing");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     let missing = dir.path().join("track1.mp3");
     // Start preview while the file exists, then remove it and preview again.
     e.handle_command(Command::PreviewTrack(101));
@@ -5822,12 +5693,7 @@ fn preview_missing_local_file_warns_without_spawning_audio() {
 fn remove_track_while_previewing_stops_preview() {
     let dir = TestDir::new("preview-remove");
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::PreviewTrack(101));
     let _ = w.preview_cmds();
     e.handle_command(Command::RemoveTrack(101));
@@ -5848,12 +5714,7 @@ fn remove_track_while_previewing_stops_preview() {
 fn set_preview_volume_clamps_persists_and_updates_active_preview() {
     let dir = TestDir::new("preview-volume");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     assert_eq!(e.settings.preview_volume, 0.5);
 
     e.handle_command(Command::SetPreviewVolume(1.7));
@@ -5894,7 +5755,7 @@ fn update_settings_preview_device_and_volume() {
         preview_device: Some("prev-old".into()),
         preview_device_name: "Old Speakers".into(),
         preview_volume: 0.5,
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), initial.clone());
     e.handle_command(Command::PreviewTrack(101));
@@ -5966,12 +5827,7 @@ fn update_settings_preview_device_and_volume() {
 fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
     let dir = TestDir::new("preview-audio-ev");
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::PreviewTrack(101));
     let _ = w.preview_cmds();
     let token = e.preview_current.as_ref().unwrap().voice_token;
@@ -6058,12 +5914,7 @@ fn preview_audio_events_match_tokens_and_ignore_stale_or_none() {
 fn preview_audio_events_from_stale_mixer_session_are_ignored() {
     let dir = TestDir::new("preview-session");
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::PreviewTrack(101));
     let _ = w.preview_cmds();
     let first_session = e.preview_audio_session;
@@ -6132,12 +5983,7 @@ fn preview_audio_events_from_stale_mixer_session_are_ignored() {
 fn preview_source_failure_warns_only_for_matching_generation() {
     let dir = TestDir::new("preview-source-fail");
     let lib = fixture(dir.path(), 2);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     e.handle_command(Command::PreviewTrack(101));
     let _ = w.preview_cmds();
     let gen = e.preview_current.as_ref().unwrap().generation;
@@ -6199,7 +6045,7 @@ fn playlist_all_missing_local_files_warns_on_scene_start() {
     )];
     std::fs::remove_file(dir.path().join("track1.mp3")).unwrap();
     std::fs::remove_file(dir.path().join("track2.mp3")).unwrap();
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert_eq!(e.playback.playlist_id, Some(1));
@@ -6240,7 +6086,7 @@ fn route_switch_while_playing_restarts_same_track_at_captured_position() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     assert_eq!(
@@ -6342,7 +6188,7 @@ fn route_switch_on_paused_voice_stays_paused_at_same_position() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 4);
     e.handle_command(Command::TogglePause);
@@ -6400,7 +6246,7 @@ fn sink_switch_during_in_flight_crossfade_uses_new_tracks_base_offset() {
         OnEnter::Fresh,
         &[101, 102, 103],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     assert_eq!(
@@ -6495,7 +6341,7 @@ fn paused_mid_crossfade_keeps_new_track_base_position() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 8);
@@ -6592,7 +6438,7 @@ fn pause_after_crossfade_swap_keeps_new_voice_position() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 8);
     e.on_tick();
@@ -6651,7 +6497,7 @@ fn set_playlist_paused_mid_crossfade_also_starts_fresh_paused_voice() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 6);
@@ -6715,7 +6561,7 @@ fn crossfade_save_and_scene_switch_use_new_tracks_base_position() {
             &[103],
         ),
     ];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.track_id, Some(101));
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 5);
@@ -6756,12 +6602,7 @@ fn crossfade_save_and_scene_switch_use_new_tracks_base_position() {
 fn route_switch_when_idle_only_swaps_sink_and_same_route_is_noop() {
     let dir = TestDir::new("route-idle");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
     assert!(e.current.is_none());
     assert_eq!(e.playback.state, PlayState::Stopped);
     assert!(!e.dirty.settings);
@@ -6808,7 +6649,7 @@ fn route_switch_missing_track_or_playlist_falls_back_gracefully() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let old_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
     let _ = audio_kinds(&w);
@@ -6834,7 +6675,7 @@ fn route_switch_missing_track_or_playlist_falls_back_gracefully() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e2, w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, pls2, Settings::default());
+    let (mut e2, w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, pls2, cable_settings());
     obs_scene(&mut e2, "S");
     let old_cancel2 = Arc::clone(&e2.current.as_ref().unwrap().cancel);
     let _ = audio_kinds(&w2);
@@ -6861,7 +6702,7 @@ fn update_settings_audio_route_switches_and_echo_does_nothing() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     set_frames(&mut e, audio::SAMPLE_RATE as u64 * 3);
     e.on_tick();
@@ -6910,7 +6751,7 @@ fn device_change_on_plugin_route_does_not_restart_voice() {
         audio_route: AudioRoute::ObsPlugin,
         output_device: Some("old".into()),
         output_device_name: "Old".into(),
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, initial);
     obs_scene(&mut e, "S");
@@ -6976,12 +6817,7 @@ fn device_change_on_plugin_route_does_not_restart_voice() {
 fn update_settings_obs_install_path_forwards_candidate_until_accepted() {
     let dir = TestDir::new("install-path");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     // Candidate path via UpdateSettings: trimmed, forwarded, not persisted yet.
     let mut changed = e.settings.clone();
@@ -7084,12 +6920,7 @@ fn update_settings_obs_install_path_forwards_candidate_until_accepted() {
 fn plugin_link_events_update_snapshot_context_and_log_once() {
     let dir = TestDir::new("plugin-link");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     let connected = connect_view();
     e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
@@ -7191,7 +7022,7 @@ fn plugin_link_loss_on_plugin_route_warns_once_and_reconnect_informs() {
     )];
     let settings = Settings {
         audio_route: AudioRoute::ObsPlugin,
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
     obs_scene(&mut e, "S");
@@ -7288,7 +7119,7 @@ fn plugin_link_loss_has_no_notice_on_cable_route_or_when_idle() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     assert_eq!(e.playback.state, PlayState::Playing);
     let connected = connect_view();
@@ -7307,7 +7138,7 @@ fn plugin_link_loss_has_no_notice_on_cable_route_or_when_idle() {
     let lib2 = fixture(dir2.path(), 1);
     let settings = Settings {
         audio_route: AudioRoute::ObsPlugin,
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e2, _w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, Vec::new(), settings);
     e2.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected)));
@@ -7329,7 +7160,7 @@ fn mixer_voice_token_gates_elapsed_time_and_ignores_stale_tokens() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let first_token = e.current.as_ref().unwrap().voice_token;
     assert_eq!(e.mixer_voice_token.load(Ordering::Relaxed), first_token);
@@ -7399,7 +7230,7 @@ fn switching_to_plugin_route_with_unhealthy_link_warns_when_active() {
         OnEnter::Fresh,
         &[101, 102],
     )];
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
     let _ = audio_kinds(&w);
     assert!(e.notice.is_none());
@@ -7436,8 +7267,7 @@ fn switching_to_plugin_route_with_unhealthy_link_warns_when_active() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e2, _w2) =
-        Engine::for_test(dir2.path().to_path_buf(), lib2, pls2, Settings::default());
+    let (mut e2, _w2) = Engine::for_test(dir2.path().to_path_buf(), lib2, pls2, cable_settings());
     obs_scene(&mut e2, "S");
     e2.handle_internal(InternalEvent::Plugin(PluginEvent::Link(connected.clone())));
     let incompatible = PluginLinkView {
@@ -7463,7 +7293,7 @@ fn switching_to_plugin_route_with_unhealthy_link_warns_when_active() {
         dir3.path().to_path_buf(),
         lib3,
         Vec::new(),
-        Settings::default(),
+        cable_settings(),
     );
     let broken = PluginLinkView {
         state: PluginLinkState::Error,
@@ -7487,28 +7317,32 @@ fn setup_message_clears_on_route_change_connect_and_disconnect() {
         OnEnter::Fresh,
         &[101],
     )];
-    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, Settings::default());
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
     obs_scene(&mut e, "S");
 
     // Route change via SetAudioRoute clears the stale setup message.
     e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
-        ok: true,
+        ok: false,
         message: "source ready".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("source ready"));
+    assert!(!e.obs.setup_ok);
     e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
     assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok, "clearing resets setup_ok to true");
 
     // Route change via UpdateSettings clears it too.
     e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
-        ok: true,
+        ok: false,
         message: "source ready again".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("source ready again"));
+    assert!(!e.obs.setup_ok);
     let mut s = e.settings.clone();
     s.audio_route = AudioRoute::Cable;
     e.handle_command(Command::UpdateSettings(Box::new(s)));
     assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok);
 
     // Disconnect clears it.
     e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
@@ -7516,33 +7350,176 @@ fn setup_message_clears_on_route_change_connect_and_disconnect() {
         message: "source failed".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("source failed"));
+    assert!(!e.obs.setup_ok);
     e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
         reason: "gone".into(),
     }));
     assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok);
 
     // A fresh OBS session (Connected) also starts without a stale message.
     e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
-        ok: true,
+        ok: false,
         message: "old session".into(),
     }));
     assert_eq!(e.obs.setup_message.as_deref(), Some("old session"));
+    assert!(!e.obs.setup_ok);
     e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
         version: "5.5.0".into(),
     }));
     assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok);
+
+    // Source-removal results share `setup_message` and clear on the same events.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: true,
+        changed: true,
+        message: "source removed".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("source removed"));
+    assert!(e.obs.setup_ok);
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: false,
+        changed: false,
+        message: "removal failed".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("removal failed"));
+    assert!(!e.obs.setup_ok);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
+        version: "5.5.0".into(),
+    }));
+    assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: true,
+        changed: false,
+        message: "removed again".into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some("removed again"));
+    assert!(e.obs.setup_ok);
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
+        reason: "gone".into(),
+    }));
+    assert_eq!(e.obs.setup_message, None);
+    assert!(e.obs.setup_ok);
+}
+
+#[test]
+fn remove_obs_source_command_forwards_explicit_route_and_logs() {
+    let dir = TestDir::new("remove-source-cmd");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
+    assert_eq!(e.settings.audio_route, AudioRoute::Cable);
+
+    // The route comes from the command, not from `settings.audio_route`.
+    e.handle_command(Command::RemoveObsSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    let cmds = w.obs_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        ObsCommand::RemoveSource { route } => assert_eq!(*route, AudioRoute::ObsPlugin),
+        other => panic!("expected RemoveSource, got {other:?}"),
+    }
+    assert!(logs_contain(
+        &e,
+        "Removing OBS audio source (OBS plugin (direct))"
+    ));
+
+    // Even after the saved route switches to the plugin, an explicit Cable
+    // removal request still forwards Cable.
+    e.handle_command(Command::SetAudioRoute(AudioRoute::ObsPlugin));
+    let _ = w.audio_cmds();
+    e.handle_command(Command::RemoveObsSource {
+        route: AudioRoute::Cable,
+    });
+    let cmds = w.obs_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        ObsCommand::RemoveSource { route } => assert_eq!(*route, AudioRoute::Cable),
+        other => panic!("expected RemoveSource, got {other:?}"),
+    }
+    assert!(logs_contain(&e, "Removing OBS audio source (VB-Cable)"));
+}
+
+#[test]
+fn source_removed_event_sets_setup_message_logs_and_notice() {
+    let dir = TestDir::new("remove-source-event");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
+
+    let success = "Removed \u{201c}Scene Music\u{201d} from 2 scenes (3 scene items). Items inside OBS groups are left in place.";
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: true,
+        changed: true,
+        message: success.into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some(success));
+    assert!(e.obs.setup_ok);
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.level == "info" && l.text == format!("OBS source removal: {success}")));
+    let notice = e.notice.as_ref().expect("success notice");
+    assert_eq!(notice.level, NoticeLevel::Success);
+    assert_eq!(notice.message, success);
+
+    // An ok no-op (nothing changed) is informational, never a green success.
+    let noop =
+        "No source named \u{201c}Scene Music\u{201d} was found in OBS \u{2014} nothing to remove.";
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: true,
+        changed: false,
+        message: noop.into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some(noop));
+    assert!(e.obs.setup_ok);
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.level == "info" && l.text == format!("OBS source removal: {noop}")));
+    let notice = e.notice.as_ref().expect("info notice");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert_eq!(notice.message, noop);
+
+    let failure = "Source \u{201c}Scene Music\u{201d} is not the VB-Cable audio input capture \u{2014} nothing was removed.";
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: false,
+        changed: false,
+        message: failure.into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some(failure));
+    assert!(!e.obs.setup_ok, "failed removal marks setup_ok false");
+    assert!(e
+        .logs
+        .iter()
+        .any(|l| l.level == "warn" && l.text == format!("OBS source removal: {failure}")));
+    let notice = e.notice.as_ref().expect("warning notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, failure);
+
+    // A partial failure that did remove some items still warns.
+    let partial = "Could not fully remove \u{201c}Scene Music\u{201d}: removed from 1 scene (1 scene item); could not remove item in \u{201c}Scene 2\u{201d}: scene item is locked (code 608).";
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceRemoved {
+        ok: false,
+        changed: true,
+        message: partial.into(),
+    }));
+    assert_eq!(e.obs.setup_message.as_deref(), Some(partial));
+    assert!(!e.obs.setup_ok);
+    let notice = e.notice.as_ref().expect("partial warning notice");
+    assert_eq!(notice.level, NoticeLevel::Warning);
+    assert_eq!(notice.message, partial);
 }
 
 #[test]
 fn installer_events_update_view_notice_and_log() {
     let dir = TestDir::new("plugin-install-events");
     let lib = fixture(dir.path(), 1);
-    let (mut e, _w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, _w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     let view = PluginInstallView {
         obs: Vec::new(),
@@ -7583,12 +7560,7 @@ fn installer_events_update_view_notice_and_log() {
 fn plugin_commands_forward_to_installer_and_shutdown() {
     let dir = TestDir::new("plugin-cmds");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     e.handle_command(Command::SetObsInstallPath(Some("  C:/OBS  ".into())));
     e.handle_command(Command::SetObsInstallPath(Some("   ".into())));
@@ -7630,12 +7602,7 @@ fn plugin_commands_forward_to_installer_and_shutdown() {
 fn obs_connection_and_activity_push_install_context() {
     let dir = TestDir::new("install-context");
     let lib = fixture(dir.path(), 1);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        Vec::new(),
-        Settings::default(),
-    );
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), cable_settings());
 
     let connected_view = connect_view();
     e.handle_internal(InternalEvent::Plugin(PluginEvent::Link(
@@ -7710,7 +7677,7 @@ fn setup_obs_source_uses_current_audio_route() {
     let lib = fixture(dir.path(), 1);
     let settings = Settings {
         audio_route: AudioRoute::ObsPlugin,
-        ..Settings::default()
+        ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, Vec::new(), settings);
     e.handle_command(Command::SetupObsSource);
@@ -7730,7 +7697,7 @@ fn setup_obs_source_uses_current_audio_route() {
         dir2.path().to_path_buf(),
         lib2,
         Vec::new(),
-        Settings::default(),
+        cable_settings(),
     );
     e2.handle_command(Command::SetupObsSource);
     let cmds = w2.obs_cmds();

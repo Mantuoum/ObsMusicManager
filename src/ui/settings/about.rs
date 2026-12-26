@@ -1,4 +1,4 @@
-//! Settings → About: app description, repository link, credits and license notes.
+//! Settings → About: app info, repository link and credits/license notes.
 
 use rune::{col, icon, row, text, Align, El, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
@@ -40,74 +40,72 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
                 .key("about-open-repo"),
         );
 
+    let app_actions = row()
+        .w_full()
+        .gap(Space::MD)
+        .center_y()
+        .child(
+            Button::new("Open Help & Guide")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.screen = Screen::Help;
+                })
+                .build(k)
+                .key("about-open-help"),
+        )
+        .child(
+            Button::new("Open OBS settings")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.settings_tab = SettingsTab::Obs;
+                    sync_drafts(s);
+                })
+                .build(k)
+                .key("about-open-obs"),
+        );
+
     let credits = card(p)
         .key("about-credits-card")
-        .child(section_title(
-            k,
-            p,
-            "Credits & open-source components",
-            "Obs Music Manager is MIT-licensed. It builds on these projects:",
-        ))
+        .child(section_title(k, p, "Credits & open-source components", None))
         .child(credit_group(
             k,
             p,
             "User interface",
-            "Window, widgets, dock workspace, dialogs and theme palettes.",
-            &[
-                ("Rune", "MIT", "UI framework"),
-                ("rune-kit", "MIT", "Widgets, dock workspace and dialogs"),
-            ],
+            &[("Rune", "MIT"), ("rune-kit", "MIT")],
         ))
         .child(divider(p))
         .child(credit_group(
             k,
             p,
             "Audio",
-            "Streaming decode and Windows audio output.",
             &[
-                ("Symphonia", "MPL-2.0", "Streaming audio decoding"),
-                ("windows-rs", "MIT OR Apache-2.0", "WASAPI and Windows APIs"),
+                ("Symphonia", "MPL-2.0"),
+                ("windows-rs", "MIT OR Apache-2.0"),
             ],
         ))
         .child(divider(p))
         .child(credit_group(
             k,
             p,
+            "Bundled OBS plugin",
+            &[("Obs Music Manager OBS plugin", "GPL-2.0-or-later")],
+        ))
+        .child(divider(p))
+        .child(credit_group(
+            k,
+            p,
             "Networking & data",
-            "OBS control, HTTP streaming, storage and media metadata.",
             &[
-                ("ureq", "MIT OR Apache-2.0", "HTTP and Range streaming"),
-                (
-                    "tungstenite",
-                    "MIT OR Apache-2.0",
-                    "obs-websocket WebSocket client",
-                ),
-                (
-                    "serde / serde_json",
-                    "MIT OR Apache-2.0",
-                    "Config, library and playlist storage",
-                ),
-                (
-                    "crossbeam-channel",
-                    "MIT OR Apache-2.0",
-                    "Worker channels",
-                ),
-                (
-                    "sha2",
-                    "MIT OR Apache-2.0",
-                    "OBS WebSocket auth hashing and cache keys",
-                ),
-                (
-                    "base64",
-                    "MIT OR Apache-2.0",
-                    "WebSocket auth encoding",
-                ),
-                ("image", "MIT OR Apache-2.0", "Cover decoding and cropping"),
-                (
-                    "lofty",
-                    "MIT OR Apache-2.0",
-                    "Embedded audio metadata and cover art",
-                ),
+                ("ureq", "MIT OR Apache-2.0"),
+                ("tungstenite", "MIT OR Apache-2.0"),
+                ("serde / serde_json", "MIT OR Apache-2.0"),
+                ("crossbeam-channel", "MIT OR Apache-2.0"),
+                ("sha2", "MIT OR Apache-2.0"),
+                ("base64", "MIT OR Apache-2.0"),
+                ("image", "MIT OR Apache-2.0"),
+                ("lofty", "MIT OR Apache-2.0"),
             ],
         ))
         .child(divider(p))
@@ -115,28 +113,14 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
             k,
             p,
             "External tools (not bundled)",
-            "Downloaded or installed separately by you.",
             &[
-                (
-                    "yt-dlp",
-                    "Unlicense",
-                    "YouTube metadata and stream resolution; auto-installed from the official release",
-                ),
-                (
-                    "VB-Audio Virtual Cable",
-                    "Donationware",
-                    "Virtual audio routing to OBS",
-                ),
-                (
-                    "OBS Studio",
-                    "GPL-2.0",
-                    "Scene source and obs-websocket host",
-                ),
+                ("yt-dlp", "Unlicense"),
+                ("VB-Audio Virtual Cable", "Donationware"),
+                ("OBS Studio", "GPL-2.0"),
             ],
         ))
-        .child(divider(p))
         .child(
-            text("License identifiers and dependency notices are listed in THIRD_PARTY_NOTICES.md; full license texts live in each package's repository.")
+            text("Obs Music Manager is MIT-licensed; the bundled OBS plugin is a separate GPL-2.0-or-later component that is not linked into the app. License identifiers and dependency notices are listed in THIRD_PARTY_NOTICES.md; full license texts live in each package's repository.")
                 .font(k.ty.small)
                 .color(p.faint)
                 .wrap(),
@@ -145,7 +129,7 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
     col()
         .key("settings-about")
         .w_full()
-        .gap(Space::XL)
+        .gap(Space::LG)
         .child(text("About").font(heading_style(k)).color(p.text))
         .child(
             card(p)
@@ -153,58 +137,32 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
                 .child(
                     row()
                         .w_full()
-                        .gap(Space::LG)
+                        .gap(Space::MD)
                         .center_y()
-                        .child(icon(&widgets::MUSIC, 22.0).color(p.accent))
+                        .child(icon(&widgets::MUSIC, 20.0).color(p.accent))
                         .child(
-                            col()
-                                .gap(Space::XXS)
-                                .child(text("Obs Music Manager").font(k.ty.ui_medium).color(p.text))
-                                .child(
-                                    text(format!("Version {version}"))
-                                        .font(k.ty.small)
-                                        .color(p.muted),
-                                ),
+                            text("Obs Music Manager")
+                                .font(k.ty.ui_medium)
+                                .color(p.text),
+                        )
+                        .child(
+                            text(format!("Version {version}"))
+                                .font(k.ty.small)
+                                .color(p.muted),
                         ),
                 )
                 .child(
-                    text("A lightweight Windows tray app that follows OBS Studio\u{2019}s program scene and plays that scene\u{2019}s playlist through one OBS audio source, with every track streamed from disk or YouTube without holding whole files in memory.")
-                        .font(k.ty.ui)
+                    text("Follows OBS Studio\u{2019}s program scene and plays its playlist through one OBS audio source.")
+                        .font(k.ty.small)
                         .color(p.muted)
                         .wrap(),
                 )
-                .child(link_row),
+                .child(link_row)
+                .child(app_actions),
         )
         .child(credits)
         .child(
-            row()
-                .w_full()
-                .gap(Space::MD)
-                .center_y()
-                .child(
-                    Button::new("Open Help & Guide")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| {
-                            s.screen = Screen::Help;
-                        })
-                        .build(k)
-                        .key("about-open-help"),
-                )
-                .child(
-                    Button::new("Open OBS settings")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| {
-                            s.settings_tab = SettingsTab::Obs;
-                            sync_drafts(s);
-                        })
-                        .build(k)
-                        .key("about-open-obs"),
-                ),
-        )
-        .child(
-            text("Settings are stored in config/settings.json beside the executable. Built-in palettes (graphite, macchiato, mocha, frappe, latte) can be extended with custom themes in config/themes/.")
+            text("Settings live in config/settings.json beside the executable.")
                 .font(k.ty.small)
                 .color(p.faint)
                 .wrap()

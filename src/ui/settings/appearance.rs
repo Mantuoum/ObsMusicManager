@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 use super::super::theme::{self, Heights, Pal, Radius, Space, Widths, THEMES};
 use super::super::widgets::{self, *};
 use super::super::{apply_theme, toast_error, toast_info, AppState, Confirm};
-use super::common::{card, divider, heading_style, section_title, toggle_row};
+use super::common::{card, divider, heading_style, section_title, setting_row};
 use crate::api::{Command, ItemScale, ItemView};
 
 fn choose_theme(s: &mut AppState, name: impl Into<String>) {
@@ -40,24 +40,16 @@ fn import_theme_dialog(_s: &mut AppState, tx: &mut Tx) {
 pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let snap = s.snap();
     let st = s.settings();
-    let mut entries: Vec<_> = THEMES
-        .iter()
-        .map(|(id, label)| ((*id).to_string(), (*label).to_string(), theme::palette(id)))
-        .collect();
-    for t in &snap.custom_themes {
-        if let Some(pal) = theme::custom_palette(t) {
-            entries.push((t.id.clone(), t.palette.display_name(&t.id), pal));
-        }
-    }
 
+    // Built-in palettes: five compact swatch cards in one row (no 4+1 orphan at 960/1280).
     let mut swatches = row()
         .key("theme-swatches")
         .w_full()
-        .gap(Space::LG)
-        .flex_wrap()
+        .gap(Space::SM)
         .items_start();
-    for (id, label, tp) in entries {
-        let active = s.theme_name.eq_ignore_ascii_case(&id);
+    for (id, label) in THEMES {
+        let tp = theme::palette(id);
+        let active = s.theme_name.eq_ignore_ascii_case(id);
         let preview = row()
             .w_full()
             .h(Heights::ROW)
@@ -86,7 +78,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             .child(dot(tp.amber, 9.0))
             .child(dot(tp.red, 9.0));
 
-        // Every theme card has the same title-row height (built-in and custom alike).
+        // Every theme card has the same title-row height.
         let title_row = row()
             .w_full()
             .h(Heights::BUTTON_SM)
@@ -94,7 +86,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             .gap(Space::XS)
             .center_y()
             .child(
-                text(label.clone())
+                text(label.to_string())
                     .font(k.ty.ui_medium)
                     .color(if active { p.text } else { p.muted })
                     .grow(1.0)
@@ -107,8 +99,8 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
                 el()
             });
 
-        let choose_id = id.clone();
-        let key_id = id.clone();
+        let choose_id = id.to_string();
+        let key_id = id.to_string();
         let card_el = col()
             .key(format!("theme-card-{id}"))
             .role("button")
@@ -138,69 +130,94 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         ));
     }
 
-    // Custom themes are listed below the cards with a sibling delete control (never nested
-    // inside a card button) so selecting a theme and deleting one are separate, unambiguous
-    // actions; deletion goes through a confirmation dialog.
+    // Custom themes are compact rows below the built-ins (never duplicated as cards): active
+    // state, a Use button when not current, and a sibling delete control outside any card
+    // button; deletion goes through a confirmation dialog.
     let mut custom_rows = col().key("theme-custom-rows").w_full().gap(Space::XS);
     for t in &snap.custom_themes {
+        let Some(tp) = theme::custom_palette(t) else {
+            continue;
+        };
         let label = t.palette.display_name(&t.id);
+        let active = s.theme_name.eq_ignore_ascii_case(&t.id);
+        let choose_id = t.id.clone();
         let del_id = t.id.clone();
         let del_name = label.clone();
-        custom_rows = custom_rows.child(
-            row()
-                .key(format!("theme-custom-row-{}", t.id))
-                .w_full()
-                .min_w(0.0)
-                .h(Heights::ROW)
-                .px(Space::MD)
-                .gap(Space::MD)
-                .center_y()
-                .radius(Radius::MD)
-                .fill(p.card)
-                .border(1.0, p.border_soft)
-                .child(
-                    text(label.clone())
-                        .font(k.ty.ui_medium)
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    icon_btn(&widgets::TRASH, &format!("Delete custom theme {label}"))
-                        .on_press(move |s: &mut AppState| {
-                            s.confirm = Some(Confirm::DeleteTheme {
-                                id: del_id.clone(),
-                                name: del_name.clone(),
-                            });
-                        })
-                        .build(k)
-                        .key(format!("theme-delete-{}", t.id)),
-                ),
+        let mut row_el = row()
+            .key(format!("theme-custom-row-{}", t.id))
+            .w_full()
+            .min_w(0.0)
+            .h(Heights::ROW)
+            .px(Space::MD)
+            .gap(Space::MD)
+            .center_y()
+            .radius(Radius::MD)
+            .fill(if active { p.selected_fill() } else { p.card })
+            .border(
+                if active { 1.5 } else { 1.0 },
+                if active { p.accent } else { p.border_soft },
+            )
+            .child(
+                row()
+                    .h(Space::XL)
+                    .px(Space::XXS)
+                    .gap(Space::XXS)
+                    .center_y()
+                    .radius(Radius::SM)
+                    .fill(tp.bg)
+                    .border(1.0, tp.border_soft)
+                    .child(dot(tp.accent, 7.0))
+                    .child(dot(tp.purple, 7.0)),
+            )
+            .child(
+                text(label.clone())
+                    .font(k.ty.ui_medium)
+                    .color(if active { p.text } else { p.muted })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if active {
+            row_el = row_el
+                .child(icon(&widgets::CHECK, 13.0).color(p.accent))
+                .child(pill("Active", p.accent_soft, p.accent_text(), k.ty.small));
+        } else {
+            row_el = row_el.child(
+                Button::new("Use")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .help(format!("Apply the {label} theme"))
+                    .on_press(move |s: &mut AppState| choose_theme(s, choose_id.clone()))
+                    .build(k)
+                    .key(format!("theme-use-{}", t.id)),
+            );
+        }
+        row_el = row_el.child(
+            icon_btn(&widgets::TRASH, &format!("Delete custom theme {label}"))
+                .on_press(move |s: &mut AppState| {
+                    s.confirm = Some(Confirm::DeleteTheme {
+                        id: del_id.clone(),
+                        name: del_name.clone(),
+                    });
+                })
+                .build(k)
+                .key(format!("theme-delete-{}", t.id)),
         );
+        custom_rows = custom_rows.child(row_el);
     }
     let custom_themes = col()
         .key("theme-custom-themes")
         .w_full()
         .gap(Space::SM)
-        .child(
-            text("Custom themes")
-                .font(k.ty.small_medium)
-                .color(p.muted),
-        )
-        .child(custom_rows)
-        .child(
-            text("Deleting a custom theme asks for confirmation and removes its file from config/themes.")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        );
+        .child(text("Custom themes").font(k.ty.small_medium).color(p.muted))
+        .child(custom_rows);
 
     let theme_controls = row()
         .key("theme-actions")
         .w_full()
         .gap(Space::MD)
         .center_y()
+        .flex_wrap()
         .child(
             Button::new("Import theme\u{2026}")
                 .variant(ButtonVariant::Outline)
@@ -319,7 +336,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             k,
             p,
             "Theme",
-            "Five built-in palettes (Graphite, Macchiato, Mocha, Frappe, Latte) plus custom themes. The choice is saved in settings and applies to every screen immediately. Custom themes live in config/themes/*.json using the same palette tokens (name, light, bg, panel, panel_deep, card, card_hover, field, border, border_soft, text, muted, faint, accent, accent_soft, purple, amber, red); import a JSON file, start from the template, or reload without restarting.",
+            Some("Built-in palettes and custom themes."),
         ))
         .child(swatches);
     if !snap.custom_themes.is_empty() {
@@ -330,92 +347,54 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
     col()
         .key("settings-appearance")
         .w_full()
-        .gap(Space::XL)
+        .gap(Space::LG)
         .child(text("Appearance").font(heading_style(k)).color(p.text))
         .child(theme_card)
         .child(
             card(p)
                 .key("appearance-views-card")
-                .child(section_title(
+                .child(section_title(k, p, "Panels", None))
+                .child(setting_row(
                     k,
                     p,
-                    "Panel views",
-                    "How tracks are laid out in the Library and Scene Playlist panels. Changes apply immediately and are saved in settings.",
+                    "Library view",
+                    Some("How library tracks are laid out."),
+                    lib_seg,
                 ))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(Space::MD)
-                        .center_y()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(Space::XXS)
-                                .child(text("Library view").font(k.ty.ui_medium).color(p.text))
-                                .child(
-                                    text("List: compact rows with a small cover thumbnail. Box: cover-card grid.")
-                                        .font(k.ty.small)
-                                        .color(p.muted)
-                                        .wrap(),
-                                ),
-                        )
-                        .child(lib_seg),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(Space::MD)
-                        .center_y()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(Space::XXS)
-                                .child(
-                                    text("Scene Playlist view")
-                                        .font(k.ty.ui_medium)
-                                        .color(p.text),
-                                )
-                                .child(
-                                    text("List: compact rows with a small cover thumbnail. Box: cover-card grid.")
-                                        .font(k.ty.small)
-                                        .color(p.muted)
-                                        .wrap(),
-                                ),
-                        )
-                        .child(pl_seg),
-                )
                 .child(divider(p))
-                .child(toggle_row(
+                .child(setting_row(
+                    k,
+                    p,
+                    "Scene Playlist view",
+                    Some("How playlist items are laid out."),
+                    pl_seg,
+                ))
+                .child(divider(p))
+                .child(setting_row(
                     k,
                     p,
                     "Item scale",
-                    "Scales item rows, cards, covers, titles, tags and metadata in both the Library and Scene Playlist panels together. Applies immediately and is saved in settings.",
+                    Some("Item size in both panels."),
                     scale_seg,
                 )),
         )
         .child(
             card(p)
                 .key("appearance-window-card")
-                .child(section_title(
-                    k,
-                    p,
-                    "Window",
-                    "How the app behaves when its window is closed or when it starts.",
-                ))
-                .child(toggle_row(
+                .child(section_title(k, p, "Window", None))
+                .child(setting_row(
                     k,
                     p,
                     "Minimize to tray when closing",
-                    "Closing the window keeps playback and scene following alive in the tray. Use File \u{2192} Exit to quit.",
+                    Some("Closing hides the window; File \u{2192} Exit quits."),
                     tray_switch,
                 ))
-                .child(toggle_row(
+                .child(divider(p))
+                .child(setting_row(
                     k,
                     p,
                     "Start minimized",
-                    "Launch hidden in the tray (start with Windows is configured on the shortcut or startup folder).",
+                    Some("Launch hidden in the tray."),
                     start_switch,
                 )),
         )

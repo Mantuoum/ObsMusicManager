@@ -27,6 +27,28 @@
 //!     create it in the current program scene, monitor type NONE best effort, and
 //!     cover every scene with an enabled scene item. The cable input and its scene
 //!     items are left untouched.
+//! - `ObsCommand::RemoveSource { route }`: route-aware cleanup mirroring
+//!   `SetupSource`. Emits exactly one `SourceRemoved { ok, changed, message }` and
+//!   never deletes OBS inputs. Only top-level scene items are removed; scene items
+//!   inside OBS groups are out of scope and left in place. Both routes resolve the
+//!   target input by exact name via `crate::api::obs_source_name` — no fallback to
+//!   another input:
+//!   - `AudioRoute::Cable`: target `"<base>"` (blank base -> `"Scene Music"`). No
+//!     input with that exact name -> `ok: true, changed: false` no-op. Exact name
+//!     present with another kind -> `ok: false` collision (nothing removed).
+//!     Otherwise every top-level scene item of that exact source is removed from
+//!     every scene (disabled items and duplicates included).
+//!   - `AudioRoute::ObsPlugin`: target `"<base> (Direct)"` (blank base ->
+//!     `"Scene Music (Direct)"`), matched as a plugin-kind input
+//!     (`obs_music_manager_source`, optional `_v<digits>` suffix) without requiring
+//!     `GetInputKindList`. Exact-name absence -> `ok: true, changed: false` no-op;
+//!     exact name with another kind -> `ok: false` collision (nothing removed). A
+//!     differently named plugin input is never adopted or removed. The cable source
+//!     is left untouched.
+//!   - `changed` is true iff at least one scene item was actually removed.
+//!     `GetSceneItemList` scene failures and `RemoveSceneItem` item failures are
+//!     tracked and reported separately; failures are collected while the remaining
+//!     scenes/items are still attempted.
 //! - While connected, the worker polls `GetStreamStatus` / `GetRecordStatus`
 //!   (`outputActive`) every 500 ms and emits
 //!   `ObsEvent::Activity { streaming, recording }` after the first poll and whenever
@@ -92,7 +114,16 @@ pub enum ObsCommand {
     Connect(ObsConfig),
     Disconnect,
     RefreshScenes,
-    SetupSource { route: AudioRoute },
+    SetupSource {
+        route: AudioRoute,
+    },
+    /// Remove the app's OBS source for `route` from every scene. The input must
+    /// match the exact name from `api::obs_source_name` for `route`; only
+    /// top-level scene items of that exact source are removed (items inside OBS
+    /// groups are left in place; inputs are never deleted).
+    RemoveSource {
+        route: AudioRoute,
+    },
     Shutdown,
 }
 
@@ -113,6 +144,15 @@ pub enum ObsEvent {
     },
     SetupResult {
         ok: bool,
+        message: String,
+    },
+    /// Result of `ObsCommand::RemoveSource` (one per command; never emitted when
+    /// the worker is shutting down). Shown in `ObsState.setup_message`.
+    /// `changed` is true iff at least one scene item was actually removed; no-ops
+    /// (`ok: true, changed: false`) must not be presented as a success.
+    SourceRemoved {
+        ok: bool,
+        changed: bool,
         message: String,
     },
     /// OBS streaming/recording state (`GetStreamStatus` / `GetRecordStatus`).

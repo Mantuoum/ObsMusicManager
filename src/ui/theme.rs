@@ -50,7 +50,9 @@
 //! screen can be rendered in all five themes without a live core.
 
 use rune::{color::hex, Color, TextStyle};
-use rune_kit::{Kit, PaletteSeed, Radius as KitRadius, StateColors};
+use rune_kit::{
+    ButtonMetrics, ControlSize, DialogMetrics, Kit, PaletteSeed, Radius as KitRadius, StateColors,
+};
 
 use crate::api::{builtin_palette, BuiltinPalette, CustomTheme, BUILTIN_PALETTES};
 
@@ -107,7 +109,7 @@ impl Widths {
     pub const SETTINGS_CONTENT: f32 = 760.0;
     pub const FIELD_PORT: f32 = 120.0;
     pub const SELECT_DEVICE: f32 = 360.0;
-    pub const THEME_CARD: f32 = 168.0;
+    pub const THEME_CARD: f32 = 132.0;
     pub const SLIDER_TRANSITION: f32 = 260.0;
     pub const SLIDER_AUDIO: f32 = 260.0;
     pub const SLIDER_VOLUME: f32 = 88.0;
@@ -475,6 +477,17 @@ pub fn make_kit(p: &Pal) -> Kit {
         border: p.purple.alpha(0.55),
         icon: p.purple,
     };
+
+    // Hit targets: every Small push button in the app is at least `Heights::BUTTON_SM`
+    // (26 pts, >= the 24 pt minimum) instead of rune-kit's 20 pt default, and dialog header
+    // close buttons use the regular 24 pt icon-button box instead of the compact 20 pt one.
+    let mut button = ButtonMetrics::kit(&k);
+    button.small.height = Heights::BUTTON_SM;
+    k.metrics.button = Some(button);
+    k.metrics.dialog = Some(DialogMetrics {
+        close_button_size: Some(ControlSize::Regular),
+        ..DialogMetrics::kit(&k)
+    });
     k
 }
 
@@ -779,13 +792,14 @@ mod tests {
         assert_eq!(Widths::DIALOG_LOG_W, 760.0);
         assert_eq!(Heights::DIALOG_LOG_H, 480.0);
         assert_eq!(Widths::PLAYLIST_ON_ENTER, 210.0);
-        // Four 168 px theme cards plus three LG gaps stay within the settings content width
-        // (inside the padded card the 680 px swatch row wraps them three per row at 960/1280).
-        assert_eq!(Widths::THEME_CARD, 168.0);
-        let row_width: f32 = [Widths::THEME_CARD; 4].iter().sum::<f32>() + 3.0 * Space::LG;
+        // Five 132 px built-in theme cards plus four SM gaps fit one row inside the padded
+        // settings card at both 960 and 1280 (no 4+1 orphan).
+        assert_eq!(Widths::THEME_CARD, 132.0);
+        let row_width: f32 = [Widths::THEME_CARD; 5].iter().sum::<f32>() + 4.0 * Space::SM;
+        let inner_width = Widths::SETTINGS_CONTENT - 2.0 * Space::XL - 2.0 * Space::LG;
         assert!(
-            row_width <= Widths::SETTINGS_CONTENT,
-            "theme card row width {row_width}"
+            row_width <= inner_width,
+            "theme card row width {row_width} > card inner width {inner_width}"
         );
     }
 

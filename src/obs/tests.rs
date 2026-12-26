@@ -343,6 +343,15 @@ struct MockInput {
     device_id: Option<String>,
 }
 
+/// One scene item with a stable id (like OBS: ids never renumber after another
+/// item is removed). Duplicates of the same source are separate items.
+#[derive(Clone, Debug)]
+struct MockSceneItem {
+    id: i64,
+    source: String,
+    enabled: bool,
+}
+
 #[derive(Default)]
 struct MockState {
     /// Connections that completed the WebSocket handshake.
@@ -355,14 +364,20 @@ struct MockState {
     /// Scene names in OBS UI order.
     scenes: Vec<String>,
     current_scene: String,
-    /// Scene name → source names of its items. Duplicates allowed, like real OBS.
-    scene_items: HashMap<String, Vec<String>>,
-    /// Scene name → indices (into `scene_items[scene]`) of items OBS reports with
-    /// `sceneItemEnabled: false`.
-    disabled_items: HashMap<String, Vec<usize>>,
+    /// Scene name → scene items with stable ids. Duplicates allowed, like real OBS.
+    scene_items: HashMap<String, Vec<MockSceneItem>>,
+    /// Next stable `sceneItemId` handed out.
+    next_scene_item_id: i64,
     /// When set, `SetSceneItemEnabled` fails with this code/comment instead of
     /// updating the item state.
     set_scene_item_enabled_error: Option<(i64, String)>,
+    /// Per-scene failure injected for `RemoveSceneItem` (code/comment).
+    remove_scene_item_errors: HashMap<String, (i64, String)>,
+    /// Per-scene failure injected for `GetSceneItemList` (code/comment).
+    scene_item_list_errors: HashMap<String, (i64, String)>,
+    /// Request types that are recorded but never answered, so a test can queue
+    /// commands behind a request that stays in flight.
+    silent_requests: Vec<String>,
     monitor_types: HashMap<String, String>,
     /// `GetInputKindList` response (plugin availability); empty unless a test sets it.
     input_kinds: Vec<String>,
@@ -383,32 +398,88 @@ struct MockState {
 }
 
 impl MockState {
-    /// Marks the first item named `source` in `scene` as disabled; returns its
-    /// `sceneItemId` (the 1-based index OBS uses).
-    fn disable_item(&mut self, scene: &str, source: &str) -> i64 {
-        let items = self
-            .scene_items
-            .get(scene)
-            .unwrap_or_else(|| panic!("scene {scene} has no items"));
-        let index = items
-            .iter()
-            .position(|item| item == source)
-            .unwrap_or_else(|| panic!("scene {scene} has no item {source}"));
-        self.disable_item_at(scene, index);
-        index as i64 + 1
+    /// Adds an item with a fresh stable id to `scene`; returns its id.
+    fn add_scene_item(&mut self, scene: &str, source: &str) -> i64 {
+        self.next_scene_item_id += 1;
+        let id = self.next_scene_item_id;
+        self.scene_items
+            .entry(scene.to_owned())
+            .or_default()
+            .push(MockSceneItem {
+                id,
+                source: source.to_owned(),
+                enabled: true,
+            });
+        id
     }
 
-    fn disable_item_at(&mut self, scene: &str, index: usize) {
-        let disabled = self.disabled_items.entry(scene.to_owned()).or_default();
-        if !disabled.contains(&index) {
-            disabled.push(index);
+    /// Replaces a scene's items with fresh stable ids (all enabled).
+    fn insert_scene_items(&mut self, scene: &str, sources: &[&str]) {
+        self.scene_items.remove(scene);
+        for source in sources {
+            self.add_scene_item(scene, source);
         }
     }
 
-    fn item_disabled(&self, scene: &str, index: usize) -> bool {
-        self.disabled_items
+    /// Source names in the scene, in OBS item order.
+    fn scene_sources(&self, scene: &str) -> Vec<String> {
+        self.scene_items
             .get(scene)
-            .is_some_and(|disabled| disabled.contains(&index))
+            .map(|items| items.iter().map(|item| item.source.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn count_source(&self, scene: &str, source: &str) -> usize {
+        self.scene_items
+            .get(scene)
+            .map(|items| items.iter().filter(|item| item.source == source).count())
+            .unwrap_or(0)
+    }
+
+    fn item_id(&self, scene: &str, source: &str) -> i64 {
+        self.scene_items
+            .get(scene)
+            .and_then(|items| items.iter().find(|item| item.source == source))
+            .map(|item| item.id)
+            .unwrap_or_else(|| panic!("scene {scene} has no item {source}"))
+    }
+
+    /// Marks the first item named `source` in `scene` as disabled; returns its
+    /// stable `sceneItemId`.
+    fn disable_item(&mut self, scene: &str, source: &str) -> i64 {
+        let id = self.item_id(scene, source);
+        self.set_item_enabled(scene, id, false);
+        id
+    }
+
+    /// Disables the item at `index` in `scene`; returns its stable id.
+    fn disable_item_at(&mut self, scene: &str, index: usize) -> i64 {
+        let id = self
+            .scene_items
+            .get(scene)
+            .and_then(|items| items.get(index))
+            .unwrap_or_else(|| panic!("scene {scene} has no item at index {index}"))
+            .id;
+        self.set_item_enabled(scene, id, false);
+        id
+    }
+
+    fn set_item_enabled(&mut self, scene: &str, id: i64, enabled: bool) {
+        if let Some(item) = self
+            .scene_items
+            .get_mut(scene)
+            .and_then(|items| items.iter_mut().find(|item| item.id == id))
+        {
+            item.enabled = enabled;
+        }
+    }
+
+    fn item_disabled(&self, scene: &str, id: i64) -> bool {
+        self.scene_items
+            .get(scene)
+            .and_then(|items| items.iter().find(|item| item.id == id))
+            .map(|item| !item.enabled)
+            .unwrap_or(true)
     }
 }
 
@@ -676,6 +747,15 @@ fn serve_session(
                         continue;
                     }
                 }
+                let silent = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .silent_requests
+                    .iter()
+                    .any(|kind| kind == &request_type);
+                if silent {
+                    continue;
+                }
 
                 let reply = handle_mock_request(&request_type, &request_data, state);
                 let mut d = serde_json::Map::new();
@@ -792,7 +872,7 @@ fn handle_mock_request(
             "availableRequests": [
                 "GetVersion", "GetSceneList", "GetCurrentProgramScene", "GetInputList",
                 "CreateInput", "SetInputSettings", "SetInputAudioMonitorType",
-                "CreateSceneItem", "GetSceneItemList"
+                "CreateSceneItem", "RemoveSceneItem", "GetSceneItemList"
             ],
             "supportedImageFormats": ["png"],
             "platform": "windows",
@@ -892,8 +972,10 @@ fn handle_mock_request(
                 device_id,
             });
             // CreateInput also adds the input as a scene item to that scene.
-            st.scene_items.entry(scene).or_default().push(name);
-            MockReply::ok(Some(json!({ "inputUuid": "input-uuid", "sceneItemId": 1 })))
+            let scene_item_id = st.add_scene_item(&scene, &name);
+            MockReply::ok(Some(
+                json!({ "inputUuid": "input-uuid", "sceneItemId": scene_item_id }),
+            ))
         }
         "SetInputSettings" => {
             let name = data["inputName"].as_str().unwrap_or("").to_owned();
@@ -930,28 +1012,30 @@ fn handle_mock_request(
             if !st.scenes.iter().any(|known| known == &scene) {
                 return MockReply::err(600, "The specified scene does not exist.");
             }
+            if let Some((code, comment)) = st.scene_item_list_errors.get(&scene).cloned() {
+                return MockReply::err(code, &comment);
+            }
             let scene_items = st.scene_items.get(&scene).cloned().unwrap_or_default();
-            let disabled = st.disabled_items.get(&scene).cloned().unwrap_or_default();
             let items: Vec<Value> = scene_items
                 .iter()
                 .enumerate()
-                .map(|(index, source)| {
+                .map(|(index, item)| {
                     let kind = st
                         .inputs
                         .iter()
-                        .find(|input| input.name == *source)
+                        .find(|input| input.name == item.source)
                         .map(|input| input.kind.clone())
                         .unwrap_or_else(|| "wasapi_input_capture".to_owned());
                     json!({
                         "inputKind": kind,
                         "isGroup": false,
-                        "sceneItemId": index as i64 + 1,
+                        "sceneItemId": item.id,
                         "sceneItemIndex": index,
-                        "sceneItemEnabled": !disabled.contains(&index),
+                        "sceneItemEnabled": item.enabled,
                         "sceneItemLocked": false,
-                        "sourceName": source,
+                        "sourceName": item.source,
                         "sourceType": "Input",
-                        "sourceUuid": format!("uuid-{source}"),
+                        "sourceUuid": format!("uuid-{}", item.source),
                     })
                 })
                 .collect();
@@ -962,27 +1046,23 @@ fn handle_mock_request(
                 return MockReply::err(code, &comment);
             }
             let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
-            let Some(item_count) = st.scene_items.get(&scene).map(Vec::len) else {
+            if !st.scene_items.contains_key(&scene) {
                 return MockReply::err(600, "The specified scene does not exist.");
-            };
+            }
             let Some(item_id) = data.get("sceneItemId").and_then(Value::as_i64) else {
                 return MockReply::err(600, "sceneItemId is required.");
             };
             let Some(enabled) = data.get("sceneItemEnabled").and_then(Value::as_bool) else {
                 return MockReply::err(600, "sceneItemEnabled is required.");
             };
-            let Some(index) = item_id.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
+            let Some(item) = st
+                .scene_items
+                .get_mut(&scene)
+                .and_then(|items| items.iter_mut().find(|item| item.id == item_id))
+            else {
                 return MockReply::err(600, "The specified scene item does not exist.");
             };
-            if index >= item_count {
-                return MockReply::err(600, "The specified scene item does not exist.");
-            }
-            let disabled = st.disabled_items.entry(scene).or_default();
-            if enabled {
-                disabled.retain(|&i| i != index);
-            } else if !disabled.contains(&index) {
-                disabled.push(index);
-            }
+            item.enabled = enabled;
             MockReply::ok(None)
         }
         "CreateSceneItem" => {
@@ -995,9 +1075,28 @@ fn handle_mock_request(
                 return MockReply::err(600, "No source was found by the name of `sourceName`.");
             }
             // Like real OBS: adds the item even if the source is already in the scene.
-            let items = st.scene_items.entry(scene).or_default();
-            items.push(source);
-            MockReply::ok(Some(json!({ "sceneItemId": items.len() as i64 })))
+            let scene_item_id = st.add_scene_item(&scene, &source);
+            MockReply::ok(Some(json!({ "sceneItemId": scene_item_id })))
+        }
+        "RemoveSceneItem" => {
+            let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
+            if !st.scenes.iter().any(|known| known == &scene) {
+                return MockReply::err(600, "The specified scene does not exist.");
+            }
+            if let Some((code, comment)) = st.remove_scene_item_errors.get(&scene).cloned() {
+                return MockReply::err(code, &comment);
+            }
+            let Some(item_id) = data.get("sceneItemId").and_then(Value::as_i64) else {
+                return MockReply::err(600, "sceneItemId is required.");
+            };
+            let Some(items) = st.scene_items.get_mut(&scene) else {
+                return MockReply::err(600, "The specified scene item does not exist.");
+            };
+            let Some(index) = items.iter().position(|item| item.id == item_id) else {
+                return MockReply::err(600, "The specified scene item does not exist.");
+            };
+            items.remove(index);
+            MockReply::ok(None)
         }
         other => MockReply::err(
             204,
@@ -1093,6 +1192,24 @@ impl Events {
         }
     }
 
+    fn expect_removal(&self, ok: bool, changed: bool, message: &str) {
+        match self.next_non_activity(Duration::from_secs(5)) {
+            ObsEvent::SourceRemoved {
+                ok: got_ok,
+                changed: got_changed,
+                message: got_message,
+            } => {
+                assert_eq!(got_ok, ok, "SourceRemoved message: {got_message}");
+                assert_eq!(
+                    got_changed, changed,
+                    "SourceRemoved changed flag: {got_message}"
+                );
+                assert_eq!(got_message, message);
+            }
+            other => panic!("expected SourceRemoved, got {other:?}"),
+        }
+    }
+
     fn expect_disconnected_containing(&self, needle: &str) {
         match self.next_non_activity(Duration::from_secs(3)) {
             ObsEvent::Disconnected { reason } => {
@@ -1130,12 +1247,6 @@ fn plugin_state(scenes: &[&str], current: &str) -> MockState {
     let mut state = mock_state(scenes, current);
     state.input_kinds = vec!["wasapi_input_capture".into(), INPUT_KIND_OBS_PLUGIN.into()];
     state
-}
-
-fn count_item(items: &Option<&Vec<String>>, name: &str) -> usize {
-    items
-        .map(|list| list.iter().filter(|item| item.as_str() == name).count())
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,9 +1359,12 @@ fn auth_connect_events_and_setup_end_to_end() {
 
         // Every scene has the source exactly once (no duplicate on the create scene).
         for scene in &state.scenes {
-            let items = state.scene_items.get(scene);
+            let items = state.scene_sources(scene);
             assert_eq!(
-                count_item(&items, "Scene Music"),
+                items
+                    .iter()
+                    .filter(|item| item.as_str() == "Scene Music")
+                    .count(),
                 1,
                 "scene {scene} should have exactly one 'Scene Music' item: {items:?}"
             );
@@ -1278,9 +1392,12 @@ fn auth_connect_events_and_setup_end_to_end() {
         let state = mock.state();
         assert_eq!(state.inputs.len(), 1);
         for scene in &state.scenes {
-            let items = state.scene_items.get(scene);
+            let items = state.scene_sources(scene);
             assert_eq!(
-                count_item(&items, "Scene Music"),
+                items
+                    .iter()
+                    .filter(|item| item.as_str() == "Scene Music")
+                    .count(),
                 1,
                 "scene {scene} after second setup: {items:?}"
             );
@@ -1348,9 +1465,12 @@ fn connect_without_auth_and_setup_without_a_device() {
             Some("OBS_MONITORING_TYPE_NONE")
         );
         for scene in &state.scenes {
-            let items = state.scene_items.get(scene);
+            let items = state.scene_sources(scene);
             assert_eq!(
-                count_item(&items, "Scene Music"),
+                items
+                    .iter()
+                    .filter(|item| item.as_str() == "Scene Music")
+                    .count(),
                 1,
                 "scene {scene}: {items:?}"
             );
@@ -1419,13 +1539,8 @@ fn setup_updates_device_and_adds_only_missing_scene_items() {
         kind: "wasapi_input_capture".into(),
         device_id: Some("old-device".into()),
     });
-    state.scene_items.insert(
-        "Scene 1".into(),
-        vec!["Display Capture".into(), "Scene Music".into()],
-    );
-    state
-        .scene_items
-        .insert("Scene 3".into(), vec!["Scene Music".into()]);
+    state.insert_scene_items("Scene 1", &["Display Capture", "Scene Music"]);
+    state.insert_scene_items("Scene 3", &["Scene Music"]);
     let mock = MockObs::start(None, state);
     let obs = spawn();
     let events = Events::new(obs.events.clone());
@@ -1453,18 +1568,9 @@ fn setup_updates_device_and_adds_only_missing_scene_items() {
             .find(|input| input.name == "Scene Music")
             .unwrap();
         assert_eq!(input.device_id.as_deref(), Some("new-device"));
-        assert_eq!(
-            state.scene_items["Scene 2"],
-            vec!["Scene Music".to_string()]
-        );
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 1"), "Scene Music"),
-            1
-        );
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 3"), "Scene Music"),
-            1
-        );
+        assert_eq!(state.scene_sources("Scene 2"), vec!["Scene Music"]);
+        assert_eq!(state.count_source("Scene 1", "Scene Music"), 1);
+        assert_eq!(state.count_source("Scene 3", "Scene Music"), 1);
         assert_eq!(
             state
                 .requests
@@ -1496,13 +1602,8 @@ fn setup_reenables_a_disabled_existing_scene_item() {
         kind: "wasapi_input_capture".into(),
         device_id: Some("dev".into()),
     });
-    state.scene_items.insert(
-        "Scene 1".into(),
-        vec!["Display Capture".into(), "Scene Music".into()],
-    );
-    state
-        .scene_items
-        .insert("Scene 2".into(), vec!["Scene Music".into()]);
+    state.insert_scene_items("Scene 1", &["Display Capture", "Scene Music"]);
+    state.insert_scene_items("Scene 2", &["Scene Music"]);
     let disabled_id = state.disable_item("Scene 1", "Scene Music");
     assert_eq!(disabled_id, 2);
     let mock = MockObs::start(None, state);
@@ -1523,12 +1624,12 @@ fn setup_reenables_a_disabled_existing_scene_item() {
     {
         let state = mock.state();
         assert!(
-            !state.item_disabled("Scene 1", 1),
+            !state.item_disabled("Scene 1", disabled_id),
             "the disabled Scene Music item must be enabled again"
         );
         for scene in ["Scene 1", "Scene 2"] {
             assert_eq!(
-                count_item(&state.scene_items.get(scene), "Scene Music"),
+                state.count_source(scene, "Scene Music"),
                 1,
                 "scene {scene} should still have exactly one Scene Music item"
             );
@@ -1565,12 +1666,9 @@ fn setup_reenables_every_disabled_copy_in_a_scene() {
         kind: "wasapi_input_capture".into(),
         device_id: Some("dev".into()),
     });
-    state.scene_items.insert(
-        "Scene 1".into(),
-        vec!["Scene Music".into(), "Scene Music".into()],
-    );
-    state.disable_item_at("Scene 1", 0);
-    state.disable_item_at("Scene 1", 1);
+    state.insert_scene_items("Scene 1", &["Scene Music", "Scene Music"]);
+    let first_id = state.disable_item_at("Scene 1", 0);
+    let second_id = state.disable_item_at("Scene 1", 1);
     let mock = MockObs::start(None, state);
     let obs = spawn();
     let events = Events::new(obs.events.clone());
@@ -1588,16 +1686,16 @@ fn setup_reenables_every_disabled_copy_in_a_scene() {
     );
     {
         let state = mock.state();
-        assert!(!state.item_disabled("Scene 1", 0));
-        assert!(!state.item_disabled("Scene 1", 1));
+        assert!(!state.item_disabled("Scene 1", first_id));
+        assert!(!state.item_disabled("Scene 1", second_id));
         let enables: Vec<_> = state
             .requests
             .iter()
             .filter(|(request_type, _)| request_type == "SetSceneItemEnabled")
             .collect();
         assert_eq!(enables.len(), 2, "every disabled copy must be enabled");
-        assert_eq!(enables[0].1["sceneItemId"], 1);
-        assert_eq!(enables[1].1["sceneItemId"], 2);
+        assert_eq!(enables[0].1["sceneItemId"], first_id);
+        assert_eq!(enables[1].1["sceneItemId"], second_id);
         assert!(enables
             .iter()
             .all(|(_, data)| data["sceneName"] == "Scene 1" && data["sceneItemEnabled"] == true));
@@ -1614,10 +1712,8 @@ fn setup_reports_a_reenable_failure_as_not_ok() {
         kind: "wasapi_input_capture".into(),
         device_id: Some("dev".into()),
     });
-    state
-        .scene_items
-        .insert("Scene 1".into(), vec!["Scene Music".into()]);
-    state.disable_item_at("Scene 1", 0);
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let disabled_id = state.disable_item_at("Scene 1", 0);
     state.set_scene_item_enabled_error = Some((608, "scene item is locked".into()));
     let mock = MockObs::start(None, state);
     let obs = spawn();
@@ -1637,7 +1733,7 @@ fn setup_reports_a_reenable_failure_as_not_ok() {
     {
         let state = mock.state();
         assert!(
-            state.item_disabled("Scene 1", 0),
+            state.item_disabled("Scene 1", disabled_id),
             "the failed enable must leave the mock item disabled"
         );
         assert_eq!(
@@ -1909,9 +2005,7 @@ fn plugin_setup_creates_derived_name_and_leaves_cable_untouched() {
         kind: "wasapi_input_capture".into(),
         device_id: Some("cable-device".into()),
     });
-    state
-        .scene_items
-        .insert("Scene 1".into(), vec!["Scene Music".into()]);
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
     let mock = MockObs::start(None, state);
     let obs = spawn();
     let events = Events::new(obs.events.clone());
@@ -1979,24 +2073,15 @@ fn plugin_setup_creates_derived_name_and_leaves_cable_untouched() {
         );
         for scene in ["Scene 1", "Scene 2", "Scene 3"] {
             assert_eq!(
-                count_item(&state.scene_items.get(scene), "Scene Music (Direct)"),
+                state.count_source(scene, "Scene Music (Direct)"),
                 1,
                 "scene {scene} should have exactly one plugin source item"
             );
         }
         // The cable input's scene items are untouched: still only in Scene 1.
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 1"), "Scene Music"),
-            1
-        );
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 2"), "Scene Music"),
-            0
-        );
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 3"), "Scene Music"),
-            0
-        );
+        assert_eq!(state.count_source("Scene 1", "Scene Music"), 1);
+        assert_eq!(state.count_source("Scene 2", "Scene Music"), 0);
+        assert_eq!(state.count_source("Scene 3", "Scene Music"), 0);
     }
 
     obs.send(ObsCommand::Shutdown);
@@ -2015,12 +2100,8 @@ fn plugin_setup_reuses_exact_derived_name_over_other_plugin_inputs() {
         kind: INPUT_KIND_OBS_PLUGIN.into(),
         device_id: None,
     });
-    state
-        .scene_items
-        .insert("Scene 1".into(), vec!["Scene Music (Direct)".into()]);
-    state
-        .scene_items
-        .insert("Scene 2".into(), vec!["Scene Music (Direct)".into()]);
+    state.insert_scene_items("Scene 1", &["Scene Music (Direct)"]);
+    state.insert_scene_items("Scene 2", &["Scene Music (Direct)"]);
     let mock = MockObs::start(None, state);
     let obs = spawn();
     let events = Events::new(obs.events.clone());
@@ -2056,7 +2137,7 @@ fn plugin_setup_reuses_exact_derived_name_over_other_plugin_inputs() {
         );
         for scene in ["Scene 1", "Scene 2"] {
             assert_eq!(
-                count_item(&state.scene_items.get(scene), "AAA Plugin"),
+                state.count_source(scene, "AAA Plugin"),
                 0,
                 "the exact derived name wins over alphabetical order"
             );
@@ -2080,9 +2161,7 @@ fn plugin_setup_reuses_first_sorted_plugin_input_and_accepts_v2_kind() {
         kind: "obs_music_manager_source_v2".into(),
         device_id: None,
     });
-    state
-        .scene_items
-        .insert("Scene 1".into(), vec!["Alpha Direct".into()]);
+    state.insert_scene_items("Scene 1", &["Alpha Direct"]);
     let mock = MockObs::start(None, state);
     let obs = spawn();
     let events = Events::new(obs.events.clone());
@@ -2118,18 +2197,9 @@ fn plugin_setup_reuses_first_sorted_plugin_input_and_accepts_v2_kind() {
         assert_eq!(create_items[0].1["sceneName"], "Scene 2");
         assert_eq!(create_items[0].1["sourceName"], "Alpha Direct");
         assert_eq!(create_items[0].1["sceneItemEnabled"], true);
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 2"), "Alpha Direct"),
-            1
-        );
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 1"), "Zeta Direct"),
-            0
-        );
-        assert_eq!(
-            count_item(&state.scene_items.get("Scene 2"), "Zeta Direct"),
-            0
-        );
+        assert_eq!(state.count_source("Scene 2", "Alpha Direct"), 1);
+        assert_eq!(state.count_source("Scene 1", "Zeta Direct"), 0);
+        assert_eq!(state.count_source("Scene 2", "Zeta Direct"), 0);
         assert_eq!(
             state.monitor_types.get("Alpha Direct").map(String::as_str),
             Some("OBS_MONITORING_TYPE_NONE")
@@ -2201,13 +2271,8 @@ fn plugin_setup_reenables_disabled_scene_item() {
         kind: INPUT_KIND_OBS_PLUGIN.into(),
         device_id: None,
     });
-    state.scene_items.insert(
-        "Scene 1".into(),
-        vec!["Display Capture".into(), "Scene Music (Direct)".into()],
-    );
-    state
-        .scene_items
-        .insert("Scene 2".into(), vec!["Scene Music (Direct)".into()]);
+    state.insert_scene_items("Scene 1", &["Display Capture", "Scene Music (Direct)"]);
+    state.insert_scene_items("Scene 2", &["Scene Music (Direct)"]);
     let disabled_id = state.disable_item("Scene 1", "Scene Music (Direct)");
     assert_eq!(disabled_id, 2);
     let mock = MockObs::start(None, state);
@@ -2228,7 +2293,7 @@ fn plugin_setup_reenables_disabled_scene_item() {
     {
         let state = mock.state();
         assert!(
-            !state.item_disabled("Scene 1", 1),
+            !state.item_disabled("Scene 1", disabled_id),
             "the disabled plugin source item must be enabled again"
         );
         let enables: Vec<_> = state
@@ -2262,9 +2327,7 @@ fn plugin_setup_monitor_failure_still_succeeds() {
         kind: INPUT_KIND_OBS_PLUGIN.into(),
         device_id: None,
     });
-    state
-        .scene_items
-        .insert("Scene 1".into(), vec!["Scene Music (Direct)".into()]);
+    state.insert_scene_items("Scene 1", &["Scene Music (Direct)"]);
     state.monitor_error = Some((608, "monitor type not supported".into()));
     let mock = MockObs::start(None, state);
     let obs = spawn();
@@ -2373,6 +2436,788 @@ fn plugin_setup_falls_back_to_create_input_when_kind_list_is_unsupported() {
     }
 
     obs.send(ObsCommand::Shutdown);
+}
+
+// ---------------------------------------------------------------------------
+// Source removal (`ObsCommand::RemoveSource`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remove_cable_source_removes_all_matching_items_across_scenes_and_leaves_others() {
+    let mut state = mock_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("cable".into()),
+    });
+    state.inputs.push(MockInput {
+        name: "Mic".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("mic".into()),
+    });
+    // Duplicate item in Scene 1 (one disabled), one in Scene 2, none in Scene 3.
+    state.insert_scene_items(
+        "Scene 1",
+        &["Display Capture", "Scene Music", "Scene Music"],
+    );
+    state.insert_scene_items("Scene 2", &["Scene Music", "Webcam"]);
+    state.insert_scene_items("Scene 3", &["Mic"]);
+    let disabled_id = state.disable_item_at("Scene 1", 2);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        true,
+        true,
+        "Removed \u{201c}Scene Music\u{201d} from 2 scenes (3 scene items). Items inside OBS groups are left in place.",
+    );
+    {
+        let state = mock.state();
+        // Disabled item and duplicates are all removed; other items stay.
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Display Capture"]);
+        assert_eq!(state.scene_sources("Scene 2"), vec!["Webcam"]);
+        assert_eq!(state.scene_sources("Scene 3"), vec!["Mic"]);
+        assert!(
+            !state.scene_items["Scene 1"]
+                .iter()
+                .any(|item| item.id == disabled_id),
+            "the disabled duplicate item is removed too"
+        );
+        // Inputs are never deleted, and the other source's items are untouched.
+        assert!(state.inputs.iter().any(|input| input.name == "Scene Music"));
+        assert!(state.inputs.iter().any(|input| input.name == "Mic"));
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "RemoveSceneItem")
+                .count(),
+            3
+        );
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveInput"));
+    }
+
+    // Second removal resolves the still-existing input with zero scene items.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        true,
+        false,
+        "\u{201c}Scene Music\u{201d} has no top-level scene items \u{2014} nothing to remove.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Display Capture"]);
+        assert_eq!(state.scene_sources("Scene 2"), vec!["Webcam"]);
+        assert_eq!(state.scene_sources("Scene 3"), vec!["Mic"]);
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_cable_source_without_input_is_ok_noop() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Mic".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Mic"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        true,
+        false,
+        "No source named \u{201c}Scene Music\u{201d} was found in OBS \u{2014} nothing to remove.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Mic"]);
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"
+                && request_type != "RemoveInput"));
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_cable_source_wrong_kind_collision_removes_nothing() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "ffmpeg_source".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        false,
+        false,
+        "Source \u{201c}Scene Music\u{201d} is not the VB-Cable audio input capture \u{2014} nothing was removed.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"
+                && request_type != "RemoveInput"));
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_plugin_source_resolves_derived_name_and_leaves_cable_untouched() {
+    // No GetInputKindList configured: plugin removal must not depend on it.
+    let mut state = mock_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("cable".into()),
+    });
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "AAA Plugin".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music", "Scene Music (Direct)"]);
+    state.insert_scene_items("Scene 2", &["Scene Music (Direct)", "AAA Plugin"]);
+    state.insert_scene_items("Scene 3", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(
+        true,
+        true,
+        "Removed \u{201c}Scene Music (Direct)\u{201d} from 2 scenes (2 scene items). Items inside OBS groups are left in place.",
+    );
+    {
+        let state = mock.state();
+        // Only the exact derived name is targeted; the other plugin input stays.
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert_eq!(state.scene_sources("Scene 2"), vec!["AAA Plugin"]);
+        assert_eq!(state.scene_sources("Scene 3"), vec!["Scene Music"]);
+        assert!(state.inputs.iter().any(|input| input.name == "Scene Music"));
+        assert!(state
+            .inputs
+            .iter()
+            .any(|input| input.name == "Scene Music (Direct)"));
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "GetInputKindList"
+                && request_type != "RemoveInput"));
+    }
+
+    // Second plugin removal: the input still exists but has no scene items.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(
+        true,
+        false,
+        "\u{201c}Scene Music (Direct)\u{201d} has no top-level scene items \u{2014} nothing to remove.",
+    );
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_plugin_source_does_not_fall_back_to_another_plugin_input() {
+    let mut state = mock_state(&["Scene 1", "Scene 2"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Zeta Direct".into(),
+        kind: "obs_music_manager_source_v2".into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Alpha Direct".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Zeta Direct", "Alpha Direct", "Alpha Direct"]);
+    state.insert_scene_items("Scene 2", &["Zeta Direct"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+
+    // The derived name "Scene Music (Direct)" does not exist: never adopt or
+    // remove a differently named plugin input.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(
+        true,
+        false,
+        "No source named \u{201c}Scene Music (Direct)\u{201d} was found in OBS \u{2014} nothing to remove.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(
+            state.scene_sources("Scene 1"),
+            vec!["Zeta Direct", "Alpha Direct", "Alpha Direct"]
+        );
+        assert_eq!(state.scene_sources("Scene 2"), vec!["Zeta Direct"]);
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"
+                && request_type != "RemoveInput"));
+    }
+    obs.send(ObsCommand::Shutdown);
+
+    // No plugin input at all (only the cable input): same ok no-op.
+    let mut dir_state = mock_state(&["Scene 1"], "Scene 1");
+    dir_state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    dir_state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock2 = MockObs::start(None, dir_state);
+    let obs2 = spawn();
+    let events2 = Events::new(obs2.events.clone());
+    obs2.send(ObsCommand::Connect(mock2.config("", "Scene Music", None)));
+    events2.expect_connected("5.5.0");
+    events2.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    obs2.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events2.expect_removal(
+        true,
+        false,
+        "No source named \u{201c}Scene Music (Direct)\u{201d} was found in OBS \u{2014} nothing to remove.",
+    );
+    {
+        let state = mock2.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"
+                && request_type != "RemoveInput"));
+    }
+    obs2.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_plugin_source_exact_name_wrong_kind_removes_nothing() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: "ffmpeg_source".into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Alpha Direct".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music (Direct)", "Alpha Direct"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    // Exact derived name exists with the wrong kind: collision, nothing removed
+    // even though another plugin-kind input exists.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(
+        false,
+        false,
+        "Source \u{201c}Scene Music (Direct)\u{201d} is not the OBS plugin source \u{2014} nothing was removed.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(
+            state.scene_sources("Scene 1"),
+            vec!["Scene Music (Direct)", "Alpha Direct"]
+        );
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"
+                && request_type != "RemoveInput"));
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_source_reports_partial_failure_and_continues() {
+    let mut state = mock_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    state.insert_scene_items("Scene 2", &["Scene Music"]);
+    state.insert_scene_items("Scene 3", &["Scene Music"]);
+    state
+        .remove_scene_item_errors
+        .insert("Scene 2".into(), (608, "scene item is locked".into()));
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        false,
+        true,
+        "Could not fully remove \u{201c}Scene Music\u{201d}: removed from 2 scenes (2 scene items); could not remove item in \u{201c}Scene 2\u{201d}: scene item is locked (code 608).",
+    );
+    {
+        let state = mock.state();
+        assert!(state.scene_sources("Scene 1").is_empty());
+        assert_eq!(state.scene_sources("Scene 2"), vec!["Scene Music"]);
+        assert!(state.scene_sources("Scene 3").is_empty());
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "RemoveSceneItem")
+                .count(),
+            3,
+            "the failing scene must not stop the remaining scenes"
+        );
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_source_reports_scene_list_read_failure_separately_from_items() {
+    let mut state = mock_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    state.insert_scene_items("Scene 2", &["Scene Music"]);
+    state.insert_scene_items("Scene 3", &["Scene Music"]);
+    state.scene_item_list_errors.insert(
+        "Scene 2".into(),
+        (500, "scene item list unavailable".into()),
+    );
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        false,
+        true,
+        "Could not fully remove \u{201c}Scene Music\u{201d}: removed from 2 scenes (2 scene items); could not check \u{201c}Scene 2\u{201d}: scene item list unavailable (code 500).",
+    );
+    {
+        let state = mock.state();
+        assert!(state.scene_sources("Scene 1").is_empty());
+        assert_eq!(
+            state.scene_sources("Scene 2"),
+            vec!["Scene Music"],
+            "an unreadable scene keeps its items (never reported as removal failures)"
+        );
+        assert!(state.scene_sources("Scene 3").is_empty());
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "RemoveSceneItem")
+                .count(),
+            2,
+            "only the readable scenes' items are targeted"
+        );
+        assert!(
+            !state
+                .requests
+                .iter()
+                .any(|(request_type, data)| request_type == "RemoveSceneItem"
+                    && data["sceneName"] == "Scene 2"),
+            "no RemoveSceneItem is sent for a scene that could not be read"
+        );
+    }
+
+    obs.send(ObsCommand::Shutdown);
+
+    // When every scene read fails, nothing was removed and changed stays false.
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    state.scene_item_list_errors.insert(
+        "Scene 1".into(),
+        (500, "scene item list unavailable".into()),
+    );
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        false,
+        false,
+        "Could not fully remove \u{201c}Scene Music\u{201d}: removed from 0 scenes (0 scene items); could not check \u{201c}Scene 1\u{201d}: scene item list unavailable (code 500).",
+    );
+    assert_eq!(mock.state().scene_sources("Scene 1"), vec!["Scene Music"]);
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_source_all_removals_failing_reports_zero_removed() {
+    let mut state = mock_state(&["Scene 1", "Scene 2"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    state.insert_scene_items("Scene 2", &["Scene Music", "Scene Music"]);
+    state
+        .remove_scene_item_errors
+        .insert("Scene 1".into(), (608, "scene item is locked".into()));
+    state
+        .remove_scene_item_errors
+        .insert("Scene 2".into(), (608, "scene item is locked".into()));
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(
+        false,
+        false,
+        "Could not fully remove \u{201c}Scene Music\u{201d}: removed from 0 scenes (0 scene items); could not remove item in \u{201c}Scene 1\u{201d}: scene item is locked (code 608); could not remove item in \u{201c}Scene 2\u{201d}: scene item is locked (code 608); could not remove item in \u{201c}Scene 2\u{201d}: scene item is locked (code 608).",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert_eq!(
+            state.scene_sources("Scene 2"),
+            vec!["Scene Music", "Scene Music"]
+        );
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(request_type, _)| request_type == "RemoveSceneItem")
+                .count(),
+            3,
+            "every matching item is still attempted"
+        );
+    }
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_source_while_disconnected_and_during_backoff_reports_not_connected() {
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    // Idle: no Connect sent yet.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(false, false, "Not connected to OBS");
+
+    // Port with nothing listening: worker enters reconnect backoff.
+    let dead_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let bad_config = ObsConfig {
+        host: "127.0.0.1".into(),
+        port: dead_port,
+        password: String::new(),
+        source_name: "Scene Music".into(),
+        capture_device_id: None,
+    };
+    obs.send(ObsCommand::Connect(bad_config));
+    match events.next(Duration::from_secs(3)) {
+        ObsEvent::Disconnected { reason } => assert!(
+            reason.contains("Could not connect to OBS"),
+            "reason: {reason}"
+        ),
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+    // Still inside the 0.5 s backoff: RemoveSource reports "Not connected" at once.
+    let sent_at = Instant::now();
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    events.expect_removal(false, false, "Not connected to OBS");
+    assert!(
+        sent_at.elapsed() < Duration::from_millis(400),
+        "removal during backoff must answer immediately ({:?})",
+        sent_at.elapsed()
+    );
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+/// Waits until the mock has recorded at least `count` requests of `kind`.
+fn wait_for_requests(mock: &MockObs, kind: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let seen = mock
+            .state()
+            .requests
+            .iter()
+            .filter(|(request_type, _)| request_type == kind)
+            .count();
+        if seen >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} {kind} request(s)"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn deferred_commands_fail_once_when_disconnect_aborts_an_in_flight_request() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    // Make the next GetSceneList stay in flight for the 5 s request timeout.
+    mock.state().silent_requests.push("GetSceneList".into());
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(request_type, _)| request_type == "GetSceneList")
+        .count();
+    obs.send(ObsCommand::RefreshScenes);
+    wait_for_requests(&mock, "GetSceneList", before + 1);
+
+    // These two commands arrive while the refresh request is still awaiting
+    // OBS, so they are deferred behind it.
+    obs.send(ObsCommand::SetupSource {
+        route: AudioRoute::Cable,
+    });
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    // Give the worker time to pick both up into its deferred queue.
+    std::thread::sleep(Duration::from_millis(250));
+    obs.send(ObsCommand::Disconnect);
+
+    // Each queued command still gets exactly one failure result, then the
+    // session ends.
+    events.expect_setup(false, "Disconnected from OBS during setup");
+    events.expect_removal(false, false, "Disconnected from OBS during source removal");
+    events.expect_disconnected_containing("Disconnected from OBS");
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"
+                && request_type != "CreateInput"));
+    }
+    events.assert_quiet(Duration::from_millis(150));
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn deferred_remove_source_fails_once_when_connect_aborts_an_in_flight_request() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    mock.state().silent_requests.push("GetSceneList".into());
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(request_type, _)| request_type == "GetSceneList")
+        .count();
+    obs.send(ObsCommand::RefreshScenes);
+    wait_for_requests(&mock, "GetSceneList", before + 1);
+
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    std::thread::sleep(Duration::from_millis(250));
+
+    // A new Connect aborts the in-flight request: the queued removal still gets
+    // one failure result and is not replayed in the new session.
+    mock.state().silent_requests.clear();
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_removal(
+        false,
+        false,
+        "Reconnecting to OBS; source removal cancelled, try again",
+    );
+    events.expect_disconnected_containing("Reconnecting to OBS with new settings");
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveSceneItem"));
+    }
+    events.assert_quiet(Duration::from_millis(150));
+
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn deferred_commands_emit_nothing_on_shutdown() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    mock.state().silent_requests.push("GetSceneList".into());
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(request_type, _)| request_type == "GetSceneList")
+        .count();
+    obs.send(ObsCommand::RefreshScenes);
+    wait_for_requests(&mock, "GetSceneList", before + 1);
+
+    obs.send(ObsCommand::SetupSource {
+        route: AudioRoute::Cable,
+    });
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    obs.send(ObsCommand::Shutdown);
+
+    // Shutdown drops queued commands silently: no result events at all.
+    events.assert_quiet(Duration::from_millis(300));
 }
 
 // ---------------------------------------------------------------------------

@@ -12,7 +12,7 @@ use super::{
     toggle_menu, toggle_pane_maximize, AppState, Confirm, Screen, SettingsTab, ToastKind,
     TOP_BAR_H,
 };
-use crate::api::{Command, ShortcutAction, Snapshot};
+use crate::api::{obs_source_name, Command, ShortcutAction, Snapshot};
 
 /// Custom in-app title bar: File/Docks menus and app title on the main screen, a Back button
 /// and screen title elsewhere, plus either the native trailing inset or our caption buttons.
@@ -348,11 +348,23 @@ pub(super) fn confirm_dialog(
         ),
         Confirm::UninstallPlugin => (
             "confirm-uninstall-plugin",
-            "Uninstall plugin?".to_string(),
-            "Remove the Obs Music Manager OBS plugin files from the active OBS target folder (installed ProgramData or portable folder) and legacy plugin copies? OBS scenes, sources and config are untouched, and VB-Cable playback is unaffected.".to_string(),
+            "Uninstall the OBS plugin?".to_string(),
+            "Remove the Obs Music Manager plugin files from OBS? Direct audio to OBS stops until you reinstall the plugin or switch Settings \u{2192} OBS \u{2192} Audio route to VB-Cable. OBS scenes and other plugins are not touched.".to_string(),
             "Uninstall plugin",
             "confirm-uninstall-plugin-ok",
         ),
+        Confirm::RemoveObsSource { route, base } => {
+            let name = obs_source_name(base, *route);
+            (
+                "confirm-remove-obs-source",
+                "Remove OBS source?".to_string(),
+                format!(
+                    "Remove the OBS source \"{name}\" from every scene? This removes its top-level scene items only (items inside OBS groups are left in place). Other sources and inputs are left alone, and nothing is deleted from disk."
+                ),
+                "Remove from all scenes",
+                "confirm-remove-obs-source-ok",
+            )
+        }
     };
     let (key, title, desc, ok_label, ok_key) = tracked;
     let action = confirm.clone();
@@ -384,6 +396,10 @@ pub(super) fn confirm_dialog(
                         Confirm::UninstallPlugin => {
                             s.send(Command::UninstallPlugin);
                             toast_info(s, tx, "Uninstalling the OBS plugin\u{2026}");
+                        }
+                        Confirm::RemoveObsSource { route, .. } => {
+                            s.send(Command::RemoveObsSource { route: *route });
+                            toast_info(s, tx, "Removing the OBS source\u{2026}");
                         }
                     }
                     s.confirm = None;

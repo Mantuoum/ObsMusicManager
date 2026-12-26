@@ -192,7 +192,7 @@ pub fn spawn_core_in(config_dir: std::path::PathBuf) -> CoreHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::Settings;
+    use crate::api::{AudioRoute, Settings};
 
     #[test]
     fn startup_settings_returns_loaded_settings_promptly() {
@@ -215,6 +215,7 @@ mod tests {
             obs_port: closed_port,
             volume: 0.42,
             start_minimized: true,
+            audio_route: AudioRoute::Cable,
             ..Settings::default()
         };
         crate::storage::save_settings(&dir, &settings).expect("write test settings");
@@ -253,6 +254,7 @@ mod tests {
         let settings = Settings {
             obs_port: closed_port,
             volume: 0.42,
+            audio_route: AudioRoute::Cable,
             ..Settings::default()
         };
         crate::storage::save_settings(&dir, &settings).expect("write test settings");
@@ -290,6 +292,7 @@ mod tests {
         let settings = Settings {
             obs_port: closed_port,
             volume: 0.3,
+            audio_route: AudioRoute::Cable,
             ..Settings::default()
         };
         crate::storage::save_settings(&dir, &settings).expect("write test settings");
