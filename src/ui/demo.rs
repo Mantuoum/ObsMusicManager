@@ -1121,10 +1121,11 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-plugin-route-missing", scene_demo_plugin_route_missing),
     ("demo-setup-message", scene_demo_setup_message),
     ("demo-setup-failed", scene_demo_setup_failed),
-    // Guided setup wizard states (Layout B). Aliases name the flow steps explicitly; the
-    // wizard derives its step from the snapshot (Connect offline, Route once connected on the
-    // default route, Plugin once confirmed, Source when the plugin is ready, Done when the
-    // source setup succeeded) unless a fixture pins one.
+    // Guided OBS setup states (numbered checklist + step-by-step wizard + Done action tiles).
+    // Aliases name the flow steps explicitly; the setup card derives its expanded step from
+    // the snapshot (Connect offline, Route once connected on the default route, Plugin once
+    // confirmed, Source when the plugin is ready, Done when the source setup succeeded) unless
+    // a fixture pins one.
     ("demo-wizard-connect", scene_demo_settings_first_run),
     ("demo-wizard-route", scene_demo_settings_obs),
     ("demo-wizard-install", scene_wizard_install),

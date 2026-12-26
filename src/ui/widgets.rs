@@ -176,6 +176,31 @@ ic!(
     "omm-headphones",
     r#"<path d="M3 9.4V8a5 5 0 0110 0v1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><rect x="2.2" y="8.8" width="2.8" height="4.4" rx="1.2" fill="currentColor"/><rect x="11" y="8.8" width="2.8" height="4.4" rx="1.2" fill="currentColor"/>"#
 );
+ic!(
+    PLUG,
+    "omm-plug",
+    r#"<path d="M6 2.2v2.9M10 2.2v2.9M4.2 5.1h7.6v2.2a3.8 3.8 0 01-7.6 0zM8 11.1v2.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+ic!(
+    CABLE,
+    "omm-cable",
+    r#"<path d="M3.4 2.4v4.1a4.6 4.6 0 009.2 0V2.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M2.2 2.4h2.4M11.4 2.4h2.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#
+);
+ic!(
+    MONITOR,
+    "omm-monitor",
+    r#"<rect x="1.9" y="2.7" width="12.2" height="7.9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.6 13.3h4.8M8 10.6v2.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#
+);
+ic!(
+    PACKAGE,
+    "omm-package",
+    r#"<path d="M8 1.9l5.3 2.8v6.6L8 14.1l-5.3-2.8V4.7z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M2.9 4.8L8 7.6l5.1-2.8M8 7.6v6.3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>"#
+);
+ic!(
+    LAYERS,
+    "omm-layers",
+    r#"<path d="M8 2.2l6 3.1-6 3.1-6-3.1z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M2.4 8.5L8 11.4l5.6-2.9M2.4 11.3L8 14.2l5.6-2.9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
 
 /// Icon-only, ghost-muted, small glyph with a `Heights::BUTTON_SM` square hit target:
 /// the standard secondary action button.

@@ -112,16 +112,23 @@ impl Heights {
     pub const SETTINGS_NAV_ROW: f32 = 40.0;
     /// Wizard primary call-to-action button (the one big action on the current step).
     pub const WIZARD_CTA: f32 = 44.0;
-    /// Wizard stepper pill hit height.
-    pub const WIZARD_STEP: f32 = 34.0;
-    /// Connector line thickness between two wizard stepper pills.
-    pub const WIZARD_CONNECTOR: f32 = 2.0;
-    /// Numbered circle inside a wizard stepper pill.
-    pub const WIZARD_STEP_NUM: f32 = 24.0;
     /// Round step badge in the wizard panel header (step number or completed check).
     pub const WIZARD_BADGE: f32 = 44.0;
     /// Completed "You're set up" check badge on the summary card.
     pub const WIZARD_DONE_BADGE: f32 = 48.0;
+    /// Compact checklist row and quiet tile action hit height (32 px, same as the minimum
+    /// standard button target).
+    pub const SETUP_ROW: f32 = 32.0;
+    /// Checklist number/check circle and selected-route check disc (22 px).
+    pub const CHECK_BADGE: f32 = 22.0;
+    /// Status pill height on setup card badges and Done action tiles (24 px).
+    pub const STATUS_PILL: f32 = 24.0;
+    /// Done action-tile header icon badge (32 px square).
+    pub const TILE_BADGE: f32 = 32.0;
+    /// Audio-route tile header icon badge (36 px square).
+    pub const ROUTE_BADGE: f32 = 36.0;
+    /// Setup card progress bar segment height (4 px).
+    pub const PROGRESS_BAR: f32 = 4.0;
 }
 
 /// Fixed layout widths in points (navigation, pickers, sliders, labels, content columns and
@@ -396,6 +403,17 @@ impl Pal {
             hexc(LIGHT_RED_TEXT)
         } else {
             self.red
+        }
+    }
+
+    /// Ink that sits on an accent-filled surface (selected check discs, completed-step
+    /// badges): a near-black ink derived from the surface colour on dark palettes so even the
+    /// lighter dark palettes clear WCAG AA on the accent, white on light palettes.
+    pub fn on_accent(&self) -> Color {
+        if self.light {
+            Color::WHITE
+        } else {
+            self.bg.mix(Color::BLACK, 0.6)
         }
     }
 }
@@ -879,19 +897,11 @@ mod tests {
         assert!(set_b.regular.height > set_b.small.height);
         assert!(set_b.large.height > set_b.regular.height);
         assert!(set_b.extra_large.height > set_b.large.height);
-        // The stepper pill and step badge stay inside the button/CTA scale.
-        let wizard_sizes = [
-            Heights::SETTINGS_BUTTON,
-            Heights::WIZARD_STEP,
-            Heights::WIZARD_STEP_NUM,
-            Heights::WIZARD_BADGE,
-            Heights::WIZARD_CTA,
-            Heights::WIZARD_DONE_BADGE,
-        ];
-        assert_eq!(wizard_sizes[0], wizard_sizes[1]);
-        assert!(wizard_sizes[1] > wizard_sizes[2]);
-        assert!(wizard_sizes[3] >= wizard_sizes[4]);
-        assert!(wizard_sizes[5] >= wizard_sizes[3]);
+        // The panel step badge and the Done summary badge stay inside the button/CTA scale.
+        const {
+            assert!(Heights::WIZARD_BADGE >= Heights::WIZARD_CTA);
+            assert!(Heights::WIZARD_DONE_BADGE >= Heights::WIZARD_BADGE);
+        }
         // Matching square icon buttons for Settings row actions.
         let set_i = sk.metrics.icon_button.expect("settings icon metrics");
         assert_eq!(set_i.regular.size, Heights::SETTINGS_ICON_BUTTON);
@@ -899,6 +909,56 @@ mod tests {
         // Other screens keep their compact kit: the app kit is not mutated.
         assert_eq!(base_b.small.height, Heights::BUTTON_SM);
         assert!(sk.metrics.dialog.is_some());
+    }
+
+    #[test]
+    fn setup_checklist_and_tile_tokens_keep_hit_targets_and_scale() {
+        // Compact checklist rows and quiet tile actions clear the 32 px standard target.
+        assert_eq!(Heights::SETUP_ROW, 32.0);
+        // Check circles sit inside the row; pills and badges step up from there.
+        assert_eq!(Heights::CHECK_BADGE, 22.0);
+        assert_eq!(Heights::STATUS_PILL, 24.0);
+        assert_eq!(Heights::TILE_BADGE, 32.0);
+        // The tile action rung (Large = 40 px) stays in the 38–44 px window between the
+        // standard Settings button and the wizard call to action.
+        assert_eq!(Heights::SETTINGS_BUTTON, 34.0);
+        assert_eq!(Heights::SETTINGS_BUTTON_LG, 40.0);
+        assert_eq!(Heights::WIZARD_CTA, 44.0);
+        const {
+            assert!(Heights::SETUP_ROW >= 32.0);
+            assert!(Heights::CHECK_BADGE < Heights::SETUP_ROW);
+            assert!(Heights::STATUS_PILL <= Heights::SETUP_ROW);
+            assert!(Heights::TILE_BADGE > Heights::CHECK_BADGE);
+            assert!(Heights::ROUTE_BADGE > Heights::TILE_BADGE);
+            assert!(Heights::SETTINGS_BUTTON_LG >= 38.0);
+            assert!(Heights::SETTINGS_BUTTON_LG <= 44.0);
+            assert!(Heights::PROGRESS_BAR < Space::SM);
+        }
+    }
+
+    #[test]
+    fn on_accent_ink_contrasts_with_the_accent_fill() {
+        fn lum(c: Color) -> f64 {
+            // Color channels are linear-light, so WCAG relative luminance is the direct
+            // weighted sum (no sRGB decode).
+            let l = |v: f32| v.clamp(0.0, 1.0) as f64;
+            0.2126 * l(c.r) + 0.7152 * l(c.g) + 0.0722 * l(c.b)
+        }
+        fn contrast(a: Color, b: Color) -> f64 {
+            let (la, lb) = (lum(a), lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        for (id, _) in THEMES {
+            let p = palette(id);
+            let ratio = contrast(p.accent, p.on_accent());
+            assert!(
+                ratio >= 3.0,
+                "{id} accent/on_accent contrast {ratio:.2}:1 (need >= 3:1 for a glyph)"
+            );
+        }
+        assert_eq!(palette("latte").on_accent(), Color::WHITE);
+        // Dark palettes derive a dark ink from the surface colour, not the light accent.
+        assert_ne!(palette("graphite").on_accent(), Color::WHITE);
     }
 
     #[test]
