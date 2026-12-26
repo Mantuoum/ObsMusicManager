@@ -59,9 +59,22 @@ TEXT_SURFACES = ("bg", "panel", "panel_deep", "card", "card_hover")
 ALL_SURFACES = TEXT_SURFACES + ("field",)
 SEMANTIC = ("accent", "purple", "amber", "red")
 
-BUILTIN_IDS = {"graphite", "macchiato", "mocha", "frappe", "latte"}
-EXPECTED_FILES = 20
-EXPECTED_DARK = 12
+# App built-in ids (five originals + the six themes promoted from this pack).
+BUILTIN_IDS = {
+    "graphite",
+    "macchiato",
+    "mocha",
+    "frappe",
+    "latte",
+    "ember",
+    "mosslight",
+    "foundry",
+    "nordic-frost",
+    "oatgrass",
+    "lavender-haze",
+}
+EXPECTED_FILES = 14
+EXPECTED_DARK = 9
 
 MAX_THEME_BYTES = 256 * 1024
 MAX_NAME_CHARS = 40
