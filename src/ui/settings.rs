@@ -11,6 +11,7 @@ mod audio;
 mod common;
 mod obs;
 mod playback;
+mod source_management;
 mod youtube;
 
 use rune::{col, el, icon, row, text, Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx};

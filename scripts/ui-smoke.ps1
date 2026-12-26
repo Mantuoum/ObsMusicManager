@@ -488,6 +488,34 @@ $scenes = @(
         Text = @{ 'status-audio-text' = @('OBS plugin not installed') }
     },
     @{
+        Scene = 'demo-settings-source-management'
+        Keys = @('settings-tab-obs', 'settings-obs', 'obs-done-card', 'obs-audio-tracks-card', 'obs-audio-tracks', 'obs-audio-track-1', 'obs-audio-track-2', 'obs-audio-track-3', 'obs-audio-track-4', 'obs-audio-track-5', 'obs-audio-track-6', 'obs-audio-tracks-summary', 'obs-auto-source-card', 'obs-auto-source-manage', 'obs-source-exclusions', 'obs-source-scene-0', 'obs-source-status-0', 'obs-source-exclude-0', 'obs-source-scene-1', 'obs-source-status-1', 'obs-source-exclude-1', 'obs-source-scene-2', 'obs-source-status-2', 'obs-source-exclude-2', 'obs-source-scene-3', 'obs-source-status-3', 'obs-source-exclude-3')
+        Absent = @('obs-source-exclusion-empty')
+        Text = @{
+            'obs-audio-tracks-summary' = @('Mixed into: Track 1, Track 2, Track 4')
+            'obs-source-status-0' = @('Present')
+            'obs-source-status-1' = @('Disabled in OBS')
+            'obs-source-status-2' = @('Excluded')
+            'obs-source-status-3' = @('Not present')
+        }
+        Checked = @{ 'obs-auto-source-manage' = $true; 'obs-audio-track-1' = $true; 'obs-audio-track-2' = $true; 'obs-audio-track-3' = $false; 'obs-audio-track-4' = $true; 'obs-audio-track-5' = $false; 'obs-audio-track-6' = $false; 'obs-source-exclude-0' = $false; 'obs-source-exclude-1' = $false; 'obs-source-exclude-2' = $true; 'obs-source-exclude-3' = $false }
+        Label = @{ 'obs-source-exclude-2' = @('Exclude Scene 3'); 'obs-audio-track-4' = @('Track 4') }
+        MinHeight = @{ 'obs-source-exclude-0' = 30; 'obs-audio-track-1' = 30 }
+        AnyText = @("Excluded scenes aren't auto-managed or auto-started.", 'Keeps the active source in scenes with songs')
+        A11yRoles = @('check-box')
+    },
+    @{
+        Scene = 'demo-settings-source-management-offline'
+        Keys = @('settings-tab-obs', 'settings-obs', 'obs-done-card', 'obs-auto-source-card', 'obs-auto-source-manage', 'obs-audio-tracks-card', 'obs-audio-track-6', 'obs-source-exclusion-empty')
+        Absent = @('obs-source-exclusions', 'obs-source-exclude-0', 'obs-source-status-0')
+        Text = @{
+            'obs-source-exclusion-empty' = @('Connect to OBS to list scenes.')
+            'obs-audio-tracks-summary' = @('Mixed into: Track 6')
+        }
+        Checked = @{ 'obs-auto-source-manage' = $false; 'obs-audio-track-6' = $true; 'obs-audio-track-1' = $false }
+        MinHeight = @{ 'obs-audio-track-6' = 30 }
+    },
+    @{
         Scene = 'demo-setup-failed'
         Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-source', 'obs-source-ready', 'obs-setup-message', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-next', 'obs-wizard-helper')
         Absent = @('obs-done-card', 'obs-edit-setup', 'obs-plugin-install')
@@ -566,10 +594,15 @@ $scenes = @(
         Keys = @('screen-help', 'help-scroll', 'help-open-shortcuts', 'help-open-settings', 'help-plugin-direct', 'help-plugin-routing')
         Absent = @('shortcut-rows', 'shortcuts-play-toggle')
         AnyText = @(
-            'The app only changes OBS when you click Set up OBS source, Remove source from all scenes (after confirmation), the plugin Install / Update / Reinstall button, confirm Uninstall plugin, or click Restart OBS now.',
+            'The app changes OBS automatically only for source management',
+            'Automatic management never installs the plugin.',
             'OBS plugin (direct), the default',
             'Nothing is installed automatically',
-            'Remove source from all scenes'
+            'Remove source from all scenes',
+            'Automatic source management',
+            'Excluded scenes',
+            'OBS audio tracks (1–6)',
+            'Two-way sync with OBS'
         )
         AnyNotText = @('OBS plugin (direct) (default)', 'Install / Upgrade plugin for OBS', 'VB-Cable stays the default', 'VB-Cable (default)', 'Keep VB-Cable as the default', 'VB-Cable is the default', 'buffered/underrun/overflow stats')
     },

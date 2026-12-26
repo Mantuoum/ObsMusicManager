@@ -11,6 +11,7 @@
 //!   `on_enter` planning, resume points)
 //! - `engine` — the engine thread: commands, internal events, tick, saves, snapshots
 
+pub mod auto_source;
 pub mod engine;
 pub mod library;
 pub mod player;
