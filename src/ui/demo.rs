@@ -50,6 +50,8 @@ fn demo_plugin_install_missing() -> PluginInstallView {
 /// shared showcase gradient covers for every library track that has no cover yet.
 fn load_demo(s: &mut AppState) {
     s.demo_frozen = true;
+    s.theme_editor = None;
+    s.open_select = None;
     let mut snap = Snapshot::demo();
     snap.plugin_install = demo_plugin_install_missing();
     let missing: Vec<TrackId> = snap
@@ -1057,6 +1059,42 @@ fn scene_demo_theme(s: &mut AppState, name: &str) {
     apply_theme(s, name);
 }
 
+/// Settings → Appearance with the Theme maker open for a new theme, prefilled from the
+/// active built-in palette (Nordic Frost light so the light editor/preview is exercised)
+/// and a blank name.
+fn scene_demo_theme_maker(s: &mut AppState) {
+    scene_demo(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.theme = "nordic-frost".into();
+    s.last_snapshot = Arc::new(snap);
+    s.applied_custom_themes = s.last_snapshot.custom_themes.clone();
+    apply_theme(s, "nordic-frost");
+    s.screen = Screen::Settings;
+    s.settings_tab = SettingsTab::Appearance;
+    super::theme_editor::open_new_theme(s);
+}
+
+/// Settings → Appearance with the Theme maker editing the existing custom Ocean Custom
+/// theme, prefilled with its name, dark mode and colours.
+fn scene_demo_theme_maker_edit(s: &mut AppState) {
+    scene_demo_custom_theme(s);
+    let _ = super::theme_editor::open_edit_theme(s, "ocean-custom");
+}
+
+/// Theme maker validation state: blank name, an invalid accent hex (red input/swatch,
+/// fallback preview colour), the inline error banner and no contrast hint.
+fn scene_demo_theme_maker_error(s: &mut AppState) {
+    scene_demo_theme_maker_edit(s);
+    if let Some(ed) = s.theme_editor.as_mut() {
+        ed.name = TextEdit::new("  ");
+        ed.colors[11] = TextEdit::new("#12");
+        ed.error = Some(
+            "Theme name is required. Invalid colours: Accent (accent). Use #RRGGBB hex values."
+                .into(),
+        );
+    }
+}
+
 fn scene_demo_box_theme(s: &mut AppState) {
     scene_demo_box(s);
     apply_theme(s, "latte");
@@ -1155,10 +1193,23 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-shortcuts-recording", scene_demo_shortcuts_recording),
     ("demo-shortcuts-error", scene_demo_shortcuts_error),
     ("demo-custom-theme", scene_demo_custom_theme),
+    ("demo-theme-maker", scene_demo_theme_maker),
+    ("demo-theme-maker-edit", scene_demo_theme_maker_edit),
+    ("demo-theme-maker-error", scene_demo_theme_maker_error),
     ("demo-theme-macchiato", |s| scene_demo_theme(s, "macchiato")),
     ("demo-theme-mocha", |s| scene_demo_theme(s, "mocha")),
     ("demo-theme-frappe", |s| scene_demo_theme(s, "frappe")),
+    ("demo-theme-ember", |s| scene_demo_theme(s, "ember")),
+    ("demo-theme-mosslight", |s| scene_demo_theme(s, "mosslight")),
+    ("demo-theme-foundry", |s| scene_demo_theme(s, "foundry")),
     ("demo-theme-latte", |s| scene_demo_theme(s, "latte")),
+    ("demo-theme-nordic-frost", |s| {
+        scene_demo_theme(s, "nordic-frost")
+    }),
+    ("demo-theme-oatgrass", |s| scene_demo_theme(s, "oatgrass")),
+    ("demo-theme-lavender-haze", |s| {
+        scene_demo_theme(s, "lavender-haze")
+    }),
     ("demo-box", scene_demo_box),
     ("demo-box-scaled", scene_demo_box_scaled),
     ("demo-scaled", scene_demo_scaled),

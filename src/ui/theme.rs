@@ -22,7 +22,8 @@
 //!
 //! # Palettes and how they are applied
 //!
-//! The five built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `latte`) live in
+//! The eleven built-in palettes (`graphite`, `macchiato`, `mocha`, `frappe`, `ember`,
+//! `mosslight`, `foundry`, `latte`, `nordic-frost`, `oatgrass`, `lavender-haze`) live in
 //! `crate::api::BUILTIN_PALETTES` (single source of truth shared with the custom-theme template
 //! and the settings UI), each with the exact hex tokens (`bg`, `panel`, `panel_deep`, `card`,
 //! `card_hover`, `field`, `border`, `border_soft`, `text`, `muted`, `faint`, `accent`,
@@ -47,7 +48,7 @@
 //! `AppState` caches `pal`, `kit` and `theme_name`; `poll` rebuilds them whenever
 //! `Snapshot::settings.theme` changes (or a theme click applies locally at once, see
 //! `pending_theme`). Headless `--scene theme-*` snapshots override the same fields so every
-//! screen can be rendered in all five themes without a live core.
+//! screen can be rendered in every built-in theme without a live core.
 
 use rune::{color::hex, Color, TextStyle};
 use rune_kit::{
@@ -142,7 +143,14 @@ impl Widths {
     pub const SETTINGS_CONTENT: f32 = 760.0;
     pub const FIELD_PORT: f32 = 120.0;
     pub const SELECT_DEVICE: f32 = 360.0;
-    pub const THEME_CARD: f32 = 132.0;
+    /// One built-in theme card in the 4-column Appearance grid (4 + 4 + 3 cards).
+    pub const THEME_CARD: f32 = 160.0;
+    /// Hex colour input in the Theme maker editor rows.
+    pub const FIELD_HEX: f32 = 96.0;
+    /// "Start from" palette picker in the Theme maker editor.
+    pub const SELECT_THEME_BASE: f32 = 200.0;
+    /// Mini sidebar width inside the Theme maker live preview.
+    pub const THEME_PREVIEW_SIDE: f32 = 88.0;
     pub const SLIDER_TRANSITION: f32 = 260.0;
     pub const SLIDER_AUDIO: f32 = 260.0;
     pub const SLIDER_VOLUME: f32 = 88.0;
@@ -261,14 +269,20 @@ pub struct Pal {
     pub red: Color,
 }
 
-/// `(id, display name)` of the five built-in themes, in picker order, from the API palette
+/// `(id, display name)` of the eleven built-in themes, in picker order, from the API palette
 /// table. `graphite` is the default.
-pub const THEMES: [(&str, &str); 5] = [
+pub const THEMES: [(&str, &str); 11] = [
     (BUILTIN_PALETTES[0].id, BUILTIN_PALETTES[0].name),
     (BUILTIN_PALETTES[1].id, BUILTIN_PALETTES[1].name),
     (BUILTIN_PALETTES[2].id, BUILTIN_PALETTES[2].name),
     (BUILTIN_PALETTES[3].id, BUILTIN_PALETTES[3].name),
     (BUILTIN_PALETTES[4].id, BUILTIN_PALETTES[4].name),
+    (BUILTIN_PALETTES[5].id, BUILTIN_PALETTES[5].name),
+    (BUILTIN_PALETTES[6].id, BUILTIN_PALETTES[6].name),
+    (BUILTIN_PALETTES[7].id, BUILTIN_PALETTES[7].name),
+    (BUILTIN_PALETTES[8].id, BUILTIN_PALETTES[8].name),
+    (BUILTIN_PALETTES[9].id, BUILTIN_PALETTES[9].name),
+    (BUILTIN_PALETTES[10].id, BUILTIN_PALETTES[10].name),
 ];
 
 fn hexc(s: &str) -> Color {
@@ -305,7 +319,7 @@ pub fn palette(name: &str) -> Pal {
     pal_from_builtin(bp)
 }
 
-/// Whether `name` is one of the five built-in theme ids (trimmed, case-insensitive).
+/// Whether `name` is one of the eleven built-in theme ids (trimmed, case-insensitive).
 pub fn is_builtin(name: &str) -> bool {
     builtin_palette(name).is_some()
 }
@@ -676,18 +690,50 @@ mod tests {
         }
         assert_eq!(
             THEMES.map(|(id, _)| id),
-            ["graphite", "macchiato", "mocha", "frappe", "latte"]
+            [
+                "graphite",
+                "macchiato",
+                "mocha",
+                "frappe",
+                "ember",
+                "mosslight",
+                "foundry",
+                "latte",
+                "nordic-frost",
+                "oatgrass",
+                "lavender-haze"
+            ]
         );
         assert_eq!(
             THEMES.map(|(_, label)| label),
-            ["Graphite", "Macchiato", "Mocha", "Frappe", "Latte"]
+            [
+                "Graphite",
+                "Macchiato",
+                "Mocha",
+                "Frappe",
+                "Ember",
+                "Mosslight",
+                "Foundry",
+                "Latte",
+                "Nordic Frost",
+                "Oatgrass",
+                "Lavender Haze"
+            ]
         );
         assert!(!is_builtin("custom"));
         assert!(!is_builtin(""));
         assert!(palette("latte").light);
+        assert!(palette("nordic-frost").light);
+        assert!(palette("oatgrass").light);
+        assert!(palette("lavender-haze").light);
         assert!(!palette("graphite").light);
+        assert!(!palette("ember").light);
+        assert!(!palette("mosslight").light);
+        assert!(!palette("foundry").light);
         // Every built-in id resolves case-insensitively in the API lookup.
         assert!(pal_eq(&palette("LATTE"), &palette("latte")));
+        assert!(pal_eq(&palette("NORDIC-FROST"), &palette("nordic-frost")));
+        assert!(pal_eq(&palette(" Ember "), &palette("ember")));
     }
 
     #[test]
@@ -768,63 +814,114 @@ mod tests {
         assert!(k.radius.lg < k.radius.xl);
     }
 
-    #[test]
-    fn light_derived_inks_meet_wcag_aa_on_every_light_surface() {
-        fn channel(v: u8) -> f64 {
-            let c = v as f64 / 255.0;
-            if c <= 0.03928 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
+    fn channel(v: u8) -> f64 {
+        let c = v as f64 / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
         }
-        fn luminance(hex: &str) -> f64 {
-            let h = hex.trim_start_matches('#');
-            let r = u8::from_str_radix(&h[0..2], 16).unwrap();
-            let g = u8::from_str_radix(&h[2..4], 16).unwrap();
-            let b = u8::from_str_radix(&h[4..6], 16).unwrap();
-            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
-        }
-        fn contrast(a: &str, b: &str) -> f64 {
-            let (la, lb) = (luminance(a), luminance(b));
-            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-        }
+    }
 
-        let bp = builtin_palette("latte").expect("API defines latte");
-        assert!(bp.light);
-        let p = palette("latte");
-        assert_eq!(p.accent_text(), hex(LIGHT_ACCENT_TEXT).unwrap());
-        assert_eq!(p.purple_text(), hex(LIGHT_PURPLE_TEXT).unwrap());
-        assert_eq!(p.amber_text(), hex(LIGHT_AMBER_TEXT).unwrap());
-        assert_eq!(p.red_text(), hex(LIGHT_RED_TEXT).unwrap());
-        let surfaces = [
+    fn luminance(hex: &str) -> f64 {
+        let h = hex.trim_start_matches('#');
+        let r = u8::from_str_radix(&h[0..2], 16).unwrap();
+        let g = u8::from_str_radix(&h[2..4], 16).unwrap();
+        let b = u8::from_str_radix(&h[4..6], 16).unwrap();
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+
+    fn contrast(a: &str, b: &str) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    fn builtin_surfaces(bp: &BuiltinPalette) -> [(&'static str, &'static str); 5] {
+        [
             ("bg", bp.bg),
             ("panel", bp.panel),
             ("panel_deep", bp.panel_deep),
             ("card", bp.card),
             ("card_hover", bp.card_hover),
-        ];
-        let inks = [
-            ("accent_text", LIGHT_ACCENT_TEXT),
-            ("purple_text", LIGHT_PURPLE_TEXT),
-            ("amber_text", LIGHT_AMBER_TEXT),
-            ("red_text", LIGHT_RED_TEXT),
-        ];
-        for (ink_name, ink) in inks {
-            for (surface_name, surface) in surfaces {
-                let ratio = contrast(ink, surface);
+        ]
+    }
+
+    #[test]
+    fn all_builtin_palettes_pass_wcag_aa_and_text_hierarchy() {
+        assert_eq!(BUILTIN_PALETTES.len(), 11);
+        for bp in &BUILTIN_PALETTES {
+            for (ink_name, ink) in [("muted", bp.muted), ("faint", bp.faint)] {
+                for (surface_name, surface) in builtin_surfaces(bp) {
+                    let ratio = contrast(ink, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} {ink_name} on {surface_name} is {ratio:.2}:1 (need >= 4.5:1)",
+                        bp.id
+                    );
+                }
+            }
+            for (surface_name, surface) in [
+                ("panel", bp.panel),
+                ("card", bp.card),
+                ("card_hover", bp.card_hover),
+            ] {
+                let text = contrast(bp.text, surface);
+                let muted = contrast(bp.muted, surface);
+                let faint = contrast(bp.faint, surface);
                 assert!(
-                    ratio >= 4.5,
-                    "{ink_name} {ink} on {surface_name} {surface} is {ratio:.2}:1 (need >= 4.5:1)"
+                    text > muted && muted > faint,
+                    "{} hierarchy broken on {surface_name}: text {text:.2} muted {muted:.2} faint {faint:.2}",
+                    bp.id
                 );
             }
         }
+    }
+
+    #[test]
+    fn light_derived_inks_meet_wcag_aa_on_every_light_surface() {
+        let mut light_ids = Vec::new();
+        for bp in &BUILTIN_PALETTES {
+            if !bp.light {
+                continue;
+            }
+            light_ids.push(bp.id);
+            let p = palette(bp.id);
+            assert_eq!(p.accent_text(), hex(LIGHT_ACCENT_TEXT).unwrap());
+            assert_eq!(p.purple_text(), hex(LIGHT_PURPLE_TEXT).unwrap());
+            assert_eq!(p.amber_text(), hex(LIGHT_AMBER_TEXT).unwrap());
+            assert_eq!(p.red_text(), hex(LIGHT_RED_TEXT).unwrap());
+            let inks = [
+                ("accent_text", LIGHT_ACCENT_TEXT),
+                ("purple_text", LIGHT_PURPLE_TEXT),
+                ("amber_text", LIGHT_AMBER_TEXT),
+                ("red_text", LIGHT_RED_TEXT),
+            ];
+            for (ink_name, ink) in inks {
+                for (surface_name, surface) in builtin_surfaces(bp) {
+                    let ratio = contrast(ink, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{} {ink_name} {ink} on {surface_name} {surface} is {ratio:.2}:1 (need >= 4.5:1)",
+                        bp.id
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            light_ids,
+            vec!["latte", "nordic-frost", "oatgrass", "lavender-haze"]
+        );
         // Dark palettes keep using their own accent/status tokens unchanged.
-        let dark = palette("graphite");
-        assert_eq!(dark.accent_text(), dark.accent);
-        assert_eq!(dark.purple_text(), dark.purple);
-        assert_eq!(dark.amber_text(), dark.amber);
-        assert_eq!(dark.red_text(), dark.red);
+        for bp in &BUILTIN_PALETTES {
+            if bp.light {
+                continue;
+            }
+            let dark = palette(bp.id);
+            assert_eq!(dark.accent_text(), dark.accent);
+            assert_eq!(dark.purple_text(), dark.purple);
+            assert_eq!(dark.amber_text(), dark.amber);
+            assert_eq!(dark.red_text(), dark.red);
+        }
     }
 
     #[test]
@@ -878,15 +975,24 @@ mod tests {
         assert_eq!(Widths::DIALOG_LOG_W, 760.0);
         assert_eq!(Heights::DIALOG_LOG_H, 480.0);
         assert_eq!(Widths::PLAYLIST_ON_ENTER, 210.0);
-        // Five 132 px built-in theme cards plus four SM gaps fit one row inside the padded
-        // settings card at both 960 and 1280 (no 4+1 orphan).
-        assert_eq!(Widths::THEME_CARD, 132.0);
-        let row_width: f32 = [Widths::THEME_CARD; 5].iter().sum::<f32>() + 4.0 * Space::SM;
+        // Eleven built-in theme cards in a 4-column grid (4 + 4 + 3 rows, no 4+1 orphan):
+        // four 160 px cards plus three MD gaps fit inside the padded settings card at both
+        // 960 and 1280.
+        assert_eq!(Widths::THEME_CARD, 160.0);
+        assert_eq!(Widths::FIELD_HEX, 96.0);
+        assert_eq!(Widths::SELECT_THEME_BASE, 200.0);
+        assert_eq!(Widths::THEME_PREVIEW_SIDE, 88.0);
+        assert_eq!(THEMES.len(), 11);
+        let row_width = 4.0 * Widths::THEME_CARD + 3.0 * Space::MD;
         let inner_width = Widths::SETTINGS_CONTENT - 2.0 * Space::XL - 2.0 * Space::LG;
         assert!(
             row_width <= inner_width,
             "theme card row width {row_width} > card inner width {inner_width}"
         );
+        // Last row (3 cards) is narrower than the content width, so no card wraps alone.
+        let last_row_width = 3.0 * Widths::THEME_CARD + 2.0 * Space::MD;
+        assert!(last_row_width <= inner_width);
+        assert_eq!(THEMES.len() % 4, 3);
     }
 
     #[test]

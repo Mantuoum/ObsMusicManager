@@ -1,4 +1,4 @@
-# Headless UI smoke test: launches the debug exe on demo scenes at 1280x800 and 960x600
+﻿# Headless UI smoke test: launches the debug exe on demo scenes at 1280x800 and 960x600
 # with a fresh temporary OMM_CONFIG_DIR, checks each snapshot is a non-empty PNG and that
 # the accessibility tree contains the expected element keys (and not removed ones).
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\ui-smoke.ps1
@@ -90,21 +90,55 @@ $scenes = @(
     },
     @{
         Scene = 'demo-settings-appearance'
-        Keys = @('settings-tab-appearance', 'settings-open-help', 'settings-appearance', 'theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte', 'theme-import', 'theme-template', 'theme-reload', 'appearance-views-card', 'settings-library-view', 'settings-playlist-view', 'settings-item-scale', 'appearance-window-card', 'set-minimize-to-tray', 'set-start-minimized')
-        Absent = @('settings-library-scale', 'settings-playlist-scale', 'theme-custom-themes')
-        Visible = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte', 'theme-import', 'theme-reload', 'settings-library-view', 'settings-playlist-view', 'settings-item-scale')
-        SameRow = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte')
-        Fit1280 = @('theme-card-graphite', 'theme-card-latte', 'theme-reload', 'appearance-views-card', 'appearance-window-card', 'set-start-minimized')
-        MinHeight = @{ 'theme-import' = 38; 'theme-template' = 38; 'theme-reload' = 38 }
+        Keys = @('settings-tab-appearance', 'settings-open-help', 'settings-appearance', 'theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-ember', 'theme-card-mosslight', 'theme-card-foundry', 'theme-card-latte', 'theme-card-nordic-frost', 'theme-card-oatgrass', 'theme-card-lavender-haze', 'theme-create', 'theme-import', 'theme-template', 'theme-reload', 'appearance-views-card', 'settings-library-view', 'settings-playlist-view', 'settings-item-scale', 'appearance-window-card', 'set-minimize-to-tray', 'set-start-minimized')
+        Absent = @('settings-library-scale', 'settings-playlist-scale', 'theme-custom-themes', 'theme-editor')
+        Visible = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-ember', 'theme-card-mosslight', 'theme-card-foundry', 'theme-card-latte', 'theme-card-nordic-frost', 'theme-card-oatgrass', 'theme-card-lavender-haze', 'theme-create', 'theme-import', 'theme-reload')
+        SameRow = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe')
+        Above = @{ 'theme-card-graphite' = 'theme-card-ember'; 'theme-card-latte' = 'theme-card-nordic-frost'; 'theme-card-ember' = 'theme-card-nordic-frost' }
+        Fit1280 = @('theme-card-graphite', 'theme-card-lavender-haze', 'theme-create', 'theme-reload', 'appearance-views-card', 'appearance-window-card', 'set-start-minimized')
+        MinHeight = @{ 'theme-create' = 38; 'theme-import' = 38; 'theme-template' = 38; 'theme-reload' = 38 }
         AnyNotText = @('panel-deep', 'card_hover', 'accent_soft', 'Import a theme JSON file into config/themes using the same palette tokens', 'How items are laid out in the Library and Scene Playlist panels', 'How library tracks are laid out', 'Item size in both panels', 'Launch hidden in the tray', 'Built-in palettes and custom themes')
     },
     @{
         Scene = 'demo-custom-theme'
-        Keys = @('settings-tab-appearance', 'settings-appearance', 'theme-card-graphite', 'theme-card-latte', 'theme-custom-themes', 'theme-custom-row-ocean-custom', 'theme-delete-ocean-custom', 'theme-import', 'theme-template', 'theme-reload')
-        Absent = @('theme-delete-graphite', 'theme-delete-latte', 'theme-card-ocean-custom', 'theme-use-ocean-custom')
-        SameRow = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte')
+        Keys = @('settings-tab-appearance', 'settings-appearance', 'theme-card-graphite', 'theme-card-latte', 'theme-create', 'theme-custom-themes', 'theme-custom-row-ocean-custom', 'theme-edit-ocean-custom', 'theme-delete-ocean-custom', 'theme-import', 'theme-template', 'theme-reload')
+        Absent = @('theme-delete-graphite', 'theme-delete-latte', 'theme-card-ocean-custom', 'theme-use-ocean-custom', 'theme-editor')
+        SameRow = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe')
+        Above = @{ 'theme-card-graphite' = 'theme-card-ember'; 'theme-card-latte' = 'theme-card-nordic-frost' }
         AnyText = @('Ocean Custom', 'Active')
-        MinHeight = @{ 'theme-delete-ocean-custom' = 38 }
+        MinHeight = @{ 'theme-edit-ocean-custom' = 38; 'theme-delete-ocean-custom' = 38 }
+    },
+    @{
+        Scene = 'demo-theme-maker'
+        Keys = @('settings-tab-appearance', 'settings-appearance', 'theme-editor', 'theme-editor-title', 'theme-editor-name', 'theme-editor-light', 'theme-editor-base', 'theme-editor-base-trigger', 'theme-editor-bg', 'theme-editor-panel', 'theme-editor-panel_deep', 'theme-editor-card', 'theme-editor-card_hover', 'theme-editor-field', 'theme-editor-border', 'theme-editor-border_soft', 'theme-editor-text', 'theme-editor-muted', 'theme-editor-faint', 'theme-editor-accent', 'theme-editor-accent_soft', 'theme-editor-purple', 'theme-editor-amber', 'theme-editor-red', 'theme-editor-preview', 'theme-editor-contrast', 'theme-editor-reset', 'theme-editor-cancel', 'theme-editor-save')
+        Absent = @('appearance-theme-card', 'theme-card-graphite', 'theme-editor-error')
+        Visible = @('theme-editor-title', 'theme-editor-name', 'theme-editor-light', 'theme-editor-base', 'theme-editor-preview', 'theme-editor-bg')
+        Fit1280 = @('theme-editor-save', 'theme-editor-cancel', 'theme-editor-reset', 'theme-editor-red', 'theme-editor-preview', 'theme-editor-contrast')
+        Label = @{ 'theme-editor-save' = @('Save theme'); 'theme-editor-cancel' = @('Cancel'); 'theme-editor-reset' = @('Reset colors') }
+        Text = @{ 'theme-editor-title' = @('Theme maker'); 'theme-editor-contrast' = @('Contrast looks good') }
+        AnyNotText = @('Edit theme')
+        MinHeight = @{ 'theme-editor-save' = 40; 'theme-editor-cancel' = 40; 'theme-editor-reset' = 40 }
+    },
+    @{
+        Scene = 'demo-theme-maker-edit'
+        Keys = @('settings-tab-appearance', 'settings-appearance', 'theme-editor', 'theme-editor-title', 'theme-editor-name', 'theme-editor-light', 'theme-editor-base', 'theme-editor-base-trigger', 'theme-editor-bg', 'theme-editor-accent', 'theme-editor-preview', 'theme-editor-contrast', 'theme-editor-reset', 'theme-editor-cancel', 'theme-editor-save')
+        Absent = @('appearance-theme-card', 'theme-card-ocean-custom', 'theme-editor-error')
+        Visible = @('theme-editor-title', 'theme-editor-name', 'theme-editor-light', 'theme-editor-base', 'theme-editor-preview')
+        Fit1280 = @('theme-editor-save', 'theme-editor-cancel', 'theme-editor-reset', 'theme-editor-red', 'theme-editor-preview', 'theme-editor-contrast')
+        Label = @{ 'theme-editor-save' = @('Save theme'); 'theme-editor-cancel' = @('Cancel'); 'theme-editor-reset' = @('Reset colors') }
+        Text = @{ 'theme-editor-title' = @('Edit theme'); 'theme-editor-contrast' = @('Contrast:', 'aim for 4.5:1') }
+        AnyText = @('Ocean Custom')
+        MinHeight = @{ 'theme-editor-save' = 40; 'theme-editor-cancel' = 40; 'theme-editor-reset' = 40 }
+    },
+    @{
+        Scene = 'demo-theme-maker-error'
+        Keys = @('theme-editor', 'theme-editor-title', 'theme-editor-name', 'theme-editor-error', 'theme-editor-swatch-accent', 'theme-editor-accent', 'theme-editor-preview', 'theme-editor-contrast', 'theme-editor-save', 'theme-editor-cancel')
+        Absent = @('theme-editor-missing')
+        Visible = @('theme-editor-title', 'theme-editor-name', 'theme-editor-preview')
+        Fit1280 = @('theme-editor', 'theme-editor-error', 'theme-editor-save', 'theme-editor-cancel')
+        Label = @{ 'theme-editor-error' = @('Theme name is required.', 'Invalid colours:', 'Accent (accent)') }
+        Text = @{ 'theme-editor-title' = @('Edit theme'); 'theme-editor-contrast' = @('Contrast:', 'aim for 4.5:1') }
+        MinHeight = @{ 'theme-editor-save' = 40; 'theme-editor-cancel' = 40 }
     },
     @{
         Scene = 'demo-offline'
@@ -635,7 +669,9 @@ $scenes = @(
             'The app only changes OBS when you click Set up OBS source, Remove source from all scenes (after confirmation), the plugin Install / Update / Reinstall button, confirm Uninstall plugin, or click Restart OBS now.',
             'OBS plugin (direct), the default',
             'Nothing is installed automatically',
-            'Remove source from all scenes'
+            'Remove source from all scenes',
+            'Eleven built-in palettes',
+            'Theme maker (create & edit)'
         )
         AnyNotText = @('OBS plugin (direct) (default)', 'Install / Upgrade plugin for OBS', 'VB-Cable stays the default', 'VB-Cable (default)', 'Keep VB-Cable as the default', 'VB-Cable is the default', 'buffered/underrun/overflow stats')
     },
@@ -730,7 +766,7 @@ try {
                 $errors.Add('missing tree JSON')
             } else {
                 try {
-                    $tree = Get-Content -Raw -LiteralPath $treePath | ConvertFrom-Json
+                    $tree = Get-Content -Raw -Encoding UTF8 -LiteralPath $treePath | ConvertFrom-Json
                     $elements = @($tree.elements)
                     if ($elements.Count -eq 0) { $errors.Add('empty tree elements') }
                     $keyMap = @{}

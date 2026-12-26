@@ -537,8 +537,22 @@ impl ShortcutAction {
     }
 }
 
-/// Ids of the five built-in palettes, in picker order (`graphite` is the default).
-pub const BUILTIN_THEME_IDS: [&str; 5] = ["graphite", "macchiato", "mocha", "frappe", "latte"];
+/// Ids of the eleven built-in palettes, in picker order (`graphite` is the default).
+/// The dark themes come first (Graphite, Macchiato, Mocha, Frappe, Ember, Mosslight,
+/// Foundry), followed by the light themes (Latte, Nordic Frost, Oatgrass, Lavender Haze).
+pub const BUILTIN_THEME_IDS: [&str; 11] = [
+    "graphite",
+    "macchiato",
+    "mocha",
+    "frappe",
+    "ember",
+    "mosslight",
+    "foundry",
+    "latte",
+    "nordic-frost",
+    "oatgrass",
+    "lavender-haze",
+];
 
 /// True when `id` matches a built-in palette id (case-insensitive, trimmed).
 pub fn is_builtin_theme_id(id: &str) -> bool {
@@ -571,11 +585,12 @@ pub struct BuiltinPalette {
     pub red: &'static str,
 }
 
-/// The five built-in palettes in picker order (`graphite` is the default).
+/// The eleven built-in palettes in picker order (`graphite` is the default): the dark
+/// themes first, then the light themes (Latte, Nordic Frost, Oatgrass, Lavender Haze).
 /// `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on every text surface
 /// (`bg`, `panel`, `panel_deep`, `card`, `card_hover`), keeping the
 /// `text > muted > faint` hierarchy on `panel`, `card` and `card_hover`.
-pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
+pub const BUILTIN_PALETTES: [BuiltinPalette; 11] = [
     BuiltinPalette {
         id: "graphite",
         name: "Graphite",
@@ -661,6 +676,69 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         red: "#E78284",
     },
     BuiltinPalette {
+        id: "ember",
+        name: "Ember",
+        light: false,
+        bg: "#19120D",
+        panel: "#221913",
+        panel_deep: "#140D09",
+        card: "#2C2018",
+        card_hover: "#34261C",
+        field: "#0F0907",
+        border: "#483A31",
+        border_soft: "#352A23",
+        text: "#F2EADE",
+        muted: "#B3A799",
+        faint: "#A4998E",
+        accent: "#CE8235",
+        accent_soft: "#331901",
+        purple: "#B780BA",
+        amber: "#D8A24E",
+        red: "#E1716A",
+    },
+    BuiltinPalette {
+        id: "mosslight",
+        name: "Mosslight",
+        light: false,
+        bg: "#0D160E",
+        panel: "#141E15",
+        panel_deep: "#0A110B",
+        card: "#19271B",
+        card_hover: "#1D2E20",
+        field: "#070C08",
+        border: "#324234",
+        border_soft: "#243026",
+        text: "#EBEDDF",
+        muted: "#A4AD9D",
+        faint: "#989E90",
+        accent: "#66A351",
+        accent_soft: "#0F270D",
+        purple: "#A684CD",
+        amber: "#D5A14A",
+        red: "#DE736C",
+    },
+    BuiltinPalette {
+        id: "foundry",
+        name: "Foundry",
+        light: false,
+        bg: "#0F1416",
+        panel: "#151C1E",
+        panel_deep: "#0B1011",
+        card: "#1B2526",
+        card_hover: "#202B2D",
+        field: "#080C0C",
+        border: "#353F41",
+        border_soft: "#262E30",
+        text: "#E3EDF1",
+        muted: "#9FACB0",
+        faint: "#929EA0",
+        accent: "#DB7A43",
+        accent_soft: "#361807",
+        purple: "#9689D0",
+        amber: "#D7A253",
+        red: "#E17173",
+    },
+    BuiltinPalette {
         id: "latte",
         name: "Latte",
         light: true,
@@ -680,6 +758,69 @@ pub const BUILTIN_PALETTES: [BuiltinPalette; 5] = [
         purple: "#8839EF",
         amber: "#DF8E1D",
         red: "#D20F39",
+    },
+    BuiltinPalette {
+        id: "nordic-frost",
+        name: "Nordic Frost",
+        light: true,
+        bg: "#E7F3FE",
+        panel: "#DCE9F5",
+        panel_deep: "#D2E1EE",
+        card: "#CBDCEB",
+        card_hover: "#C1D4E5",
+        field: "#DCE9F5",
+        border: "#9DABB8",
+        border_soft: "#B5C1CC",
+        text: "#1F2731",
+        muted: "#3D4853",
+        faint: "#48515C",
+        accent: "#0C5794",
+        accent_soft: "#CDE3F8",
+        purple: "#565098",
+        amber: "#855601",
+        red: "#9E3D42",
+    },
+    BuiltinPalette {
+        id: "oatgrass",
+        name: "Oatgrass",
+        light: true,
+        bg: "#F0F3E6",
+        panel: "#E6E9DB",
+        panel_deep: "#DDE1D1",
+        card: "#D8DCCA",
+        card_hover: "#D0D5C0",
+        field: "#E6E9DB",
+        border: "#A8AB9B",
+        border_soft: "#BEC1B4",
+        text: "#24281D",
+        muted: "#44493C",
+        faint: "#4E5246",
+        accent: "#1E602E",
+        accent_soft: "#D3E6D3",
+        purple: "#6B4A8E",
+        amber: "#825700",
+        red: "#9C403A",
+    },
+    BuiltinPalette {
+        id: "lavender-haze",
+        name: "Lavender Haze",
+        light: true,
+        bg: "#F4EEFC",
+        panel: "#EAE4F3",
+        panel_deep: "#E2DBEC",
+        card: "#DDD5E9",
+        card_hover: "#D6CDE3",
+        field: "#EAE4F3",
+        border: "#ADA6B6",
+        border_soft: "#C2BCCA",
+        text: "#282532",
+        muted: "#484553",
+        faint: "#524F5B",
+        accent: "#5F449B",
+        accent_soft: "#E3DAF6",
+        purple: "#7D4480",
+        amber: "#89530D",
+        red: "#973D6A",
     },
 ];
 
@@ -1703,9 +1844,25 @@ mod tests {
 
     #[test]
     fn builtin_theme_ids_are_reserved() {
+        assert_eq!(BUILTIN_THEME_IDS.len(), 11);
         for id in BUILTIN_THEME_IDS {
             assert!(is_builtin_theme_id(id));
             assert!(is_builtin_theme_id(&format!("  {} ", id.to_uppercase())));
+        }
+        // The six promoted themes are reserved built-in ids now.
+        for id in [
+            "ember",
+            "mosslight",
+            "foundry",
+            "nordic-frost",
+            "oatgrass",
+            "lavender-haze",
+        ] {
+            assert!(
+                is_builtin_theme_id(id),
+                "{id} must be a reserved built-in id"
+            );
+            assert!(is_builtin_theme_id(&format!(" {}", id.to_uppercase())));
         }
         assert!(!is_builtin_theme_id("custom-theme"));
         assert!(!is_builtin_theme_id(""));
@@ -1733,7 +1890,9 @@ mod tests {
 
     #[test]
     fn builtin_palettes_are_complete_and_lookup_is_case_insensitive() {
+        assert_eq!(BUILTIN_PALETTES.len(), 11);
         assert_eq!(BUILTIN_PALETTES.len(), BUILTIN_THEME_IDS.len());
+        assert_eq!(BUILTIN_PALETTES[0].id, "graphite");
         for (palette, id) in BUILTIN_PALETTES.iter().zip(BUILTIN_THEME_IDS) {
             assert_eq!(palette.id, id);
             assert!(is_builtin_theme_id(palette.id));
@@ -1746,6 +1905,25 @@ mod tests {
         assert_eq!(builtin_palette(" graphite ").unwrap().id, "graphite");
         assert!(builtin_palette("").is_none());
         assert!(builtin_palette("custom-theme").is_none());
+        // Promoted themes resolve to their exact ids/names and light/dark flag.
+        assert_eq!(builtin_palette(" Ember ").unwrap().name, "Ember");
+        assert!(!builtin_palette("ember").unwrap().light);
+        assert_eq!(builtin_palette("mosslight").unwrap().name, "Mosslight");
+        assert!(!builtin_palette("mosslight").unwrap().light);
+        assert_eq!(builtin_palette("foundry").unwrap().name, "Foundry");
+        assert!(!builtin_palette("foundry").unwrap().light);
+        assert_eq!(
+            builtin_palette("nordic-frost").unwrap().name,
+            "Nordic Frost"
+        );
+        assert!(builtin_palette("nordic-frost").unwrap().light);
+        assert_eq!(builtin_palette("oatgrass").unwrap().name, "Oatgrass");
+        assert!(builtin_palette("oatgrass").unwrap().light);
+        assert_eq!(
+            builtin_palette("lavender-haze").unwrap().name,
+            "Lavender Haze"
+        );
+        assert!(builtin_palette("lavender-haze").unwrap().light);
     }
 
     #[test]
