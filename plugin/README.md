@@ -6,12 +6,18 @@ component in `plugin/` (not linked into the MIT app); spec: `docs/BACKLOG.md` §
 
 F-01 Phases 1–4 landed on 2026-12-23: the app sends its playback through the named pipe
 (`src/plugin/`, `PluginSink`) and manages install/upgrade/uninstall from Settings → OBS.
-**VB-Cable remains the default route**; the plugin route is an explicit choice.
+Since 2026-12-26 (schema v8) the **OBS plugin (direct) route is the default on fresh
+installs**; pre-v7 settings files without `audio_route` migrate to VB-Cable (`cable`),
+explicit v7+ values stay. VB-Cable remains an optional route; preview/tone mixers stay on
+Cable and `Snapshot::demo()` is pinned to Cable.
 
 ## How the app uses it
 
-- **Route:** `settings.audio_route` (`cable` default / `obs_plugin`, schema v7). Settings → OBS
-  has the Audio route choice and the plugin link handshake status/stats. Switching routes
+- **Route:** `settings.audio_route` (`obs_plugin` default on fresh installs / `cable` when
+  migrated or chosen; schema v8). Settings → OBS is the blended guided tab (checklist +
+  wizard + large route tiles + Done summary/Manage & details) with route tiles **OBS plugin
+  (direct)** (default) and **VB-Cable (optional)**, plus the plugin link handshake
+  status/stats. Switching routes
   while playing restarts the active voice at its crossfade-safe position on the new sink,
   keeping playlist cursor/mode/paused state (no `TrackEnded`, no crossfade). Pausing during an
   in-flight crossfade drops the pending swap and starts a fresh paused voice of the incoming
@@ -44,17 +50,52 @@ F-01 Phases 1–4 landed on 2026-12-23: the app sends its playback through the n
   `ServerConfig::reject_quiet_period`) since the last rejection, so a plugin retrying every
   1 s keeps the actionable view sticky without `Listening` flicker/log spam (a valid
   handshake overrides during the hold).
-- **Source setup:** Settings → OBS → **Set up OBS source** with the plugin route checks
-  `GetInputKindList` for source kind `obs_music_manager_source`, reuses an existing plugin
-  input (preferring the exact derived name), or creates `"<cable source name> (Direct)"`
-  (default **Scene Music (Direct)**). It is added as an enabled scene item in every scene
-  with monitoring NONE best effort; the VB-Cable input is never modified or removed.
+- **Source setup:** Settings → OBS → **Set up OBS source** (manual; applies the selected
+  OBS audio tracks via `SetInputAudioTracks`, a track error fails setup) with the plugin
+  route checks `GetInputKindList` for source kind `obs_music_manager_source`, reuses an
+  existing plugin input (preferring the exact derived name), or creates
+  `"<cable source name> (Direct)"` (default **Scene Music (Direct)**). It is added as an
+  enabled scene item in every scene with monitoring NONE best effort; the VB-Cable input
+  is never modified or removed. **Exact-name rule elsewhere:** automatic source
+  management and **Remove source from all scenes** (`Command::RemoveObsSource { route }` →
+  `ObsCommand::RemoveSource { route }` → `ObsEvent::SourceRemoved { ok, changed, message }`)
+  target only the exact derived name `"<base> (Direct)"` (via `api::obs_source_name`) as a
+  plugin-kind input — they never adopt a differently named plugin input. Remove works on
+  top-level scene items of that exact source in all scenes (disabled/duplicates included),
+  never deletes inputs, leaves items inside OBS groups; missing input is an ok no-op
+  (`changed: false`, Info notice), wrong-kind collision fails, success (`changed: true`)
+  is a Success notice, failure Warning; `obs.setup_message`/`setup_ok` updated and UI
+  confirms first.
+- **Automatic source management, OBS audio tracks & two-way sync (2026-12-26):**
+  `auto_manage_obs_source` (default on; Settings → OBS Automatic source management card) +
+  `source_excluded_scenes` + `obs_source_audio_tracks` (tracks 1–6, default `[1]`, empty
+  allowed) — all schema v8. Only non-excluded scenes whose playlist has songs are managed;
+  excluded scenes are never auto-changed/cleaned/auto-started (manual actions still work
+  everywhere). On natural triggers the engine sends `ObsCommand::SyncAutoSources { route,
+  previous_route, target_scenes, cleanup_scenes, audio_tracks }` (deduped by signature).
+  With the plugin route the worker requires the plugin kind in `GetInputKindList`
+  (missing plugin or wrong-kind collision on the exact name → `ok: false`, no modifications
+  and no removal of the old source), creates the exact-name source only in a target scene
+  when missing (nothing when `target_scenes` is empty), sets monitor NONE best effort,
+  applies tracks (track failure fails sync before scene items), adds an enabled top-level
+  scene item only where missing (existing/disabled items left alone — never re-enables —
+  never duplicates), and after the new source is ready removes the previous route's exact
+  kind-verified top-level scene items from non-excluded scenes (inputs never deleted).
+  Emits `AutoSourcesSynced { route, ok, changed, added_scenes, removed_scenes, message }`
+  (log only); auto-start only when the source was added to the live scene while playback
+  is `Stopped` (not `Paused`) and the playlist is non-empty/not paused. Track changes with
+  auto management off send `ApplySourceAudioTracks { route, audio_tracks }` →
+  `SourceTracksApplied`; `WatchSource` polls the active route's exact source every 1.5 s
+  while connected only and emits `SourceObserved { route, source_found, present_scenes,
+  disabled_scenes, audio_tracks }` on change; the engine updates runtime-only
+  `ObsState.source_presence` and adopts OBS-side track changes into settings only when
+  different and no apply is pending. Top-level scene items only; OBS group children are
+  not seen or changed.
   `SetupResult` goes through the engine notice/toast path (Success on ok, Warning on
   failure) in addition to `obs.setup_message`/log; Settings → OBS shows `obs.setup_message`
-  in the top status card under quick actions and disables **Set up OBS source** while OBS
-  is offline (`OBS is offline — reconnect first`). `obs.setup_message` is cleared on route
-  change, OBS disconnect and fresh connect/session (SetupResult notices remain
-  Success/Warning).
+  in the source/setup area and disables **Set up OBS source** while OBS is offline
+  (`OBS is offline — reconnect first`). `obs.setup_message` is cleared on route change,
+  OBS disconnect and fresh connect/session (SetupResult notices remain Success/Warning).
 - **Version & compatibility:** app and plugin are **version 0.1.0, protocol 1**. The plugin's
   spoken `HELLO` version is the version truth; there are no SHA-256/manifest/hash checks.
   Equal version = current; older spoken version/protocol = outdated (AUDIO refused); newer
@@ -66,7 +107,7 @@ F-01 Phases 1–4 landed on 2026-12-23: the app sends its playback through the n
   `crate::plugin::PROTOCOL_VERSION` and `compare_spoken_version`.
 - **Manual trigger only (no auto-install/auto-upgrade):** discovery, install, upgrade and
   uninstall start only from a click in Settings → OBS:
-  - **Install / Upgrade plugin for OBS** — discovery (running OBS, registry, default
+  - **Install plugin / Update plugin / Reinstall plugin** (label follows state) — discovery (running OBS, registry, default
     `%ProgramFiles%\obs-studio`, saved folder), validate OBS 33+ and bundled payload, clean
     legacy owned copies, stage/apply/rollback. With OBS running connected and idle it may
     gracefully close (WM_CLOSE, wait ≤15 s; never force-killed) and relaunch OBS; while OBS is
@@ -298,7 +339,7 @@ uses a private per-run pipe name and can run alongside a live OBS instance. Manu
 
 ## Install
 
-Prefer the app-managed flow: **Settings → OBS → Install / Upgrade plugin for OBS**
+Prefer the app-managed flow: **Settings → OBS → Install plugin** (or Update / Reinstall plugin)
 (explicit click only), with **Choose OBS folder…** for portable/custom OBS and
 **Uninstall plugin** (confirmed) to remove it. Keep OBS 33+ x64.
 
@@ -350,8 +391,11 @@ build verified.
 switching, OBS plugin source setup, manual-trigger installer worker (`plugin-pending.json`
 marker, payload exception on elevated uninstall, helper log) + UAC helper, Settings → OBS
 UI (invalid-folder `(not valid)` + **Use automatic discovery**) and Help, schema v7 fields,
-release workflow packaging both zips. Local stub-OBS plugin build verified with CTest 2/2
-(`plugin_tests`, `plugin_pipe_tests`); UI smoke current 35 scenes / 70 runs
+release workflow packaging both zips; **2026-12-26 follow-up:** schema v8 default route
+`obs_plugin` (pre-v7 migrates to `cable`), blended Settings → OBS wizard/tab, automatic
+source management + OBS audio tracks 1–6 + two-way sync, Remove source, 11 built-ins +
+Theme maker, UI smoke current 62 scenes / 124 runs. Local stub-OBS plugin build verified with CTest 2/2
+(`plugin_tests`, `plugin_pipe_tests`); UI smoke at F-01 was 35 scenes / 70 runs
 (`scripts/ui-smoke.ps1`; latest verified run in `plan.md`), including the plugin/OBS demo
 scenes. Critic rounds 3–5 fixes: optional helper `[config-dir]` (app passes its config dir;
 relative `OMM_CONFIG_DIR` absolutized), pending-marker version/action validation and
@@ -385,8 +429,12 @@ are tracked in `docs/BACKLOG.md` §5.12 Phase 4.
   `config/plugin-pending.json` and may complete at startup/OBS exit only directly without
   elevation (never auto-UAC); denied access stays pending/`NeedsElevation` until an explicit
   click.
-- VB-Cable stays the default and explicit fallback; there is no silent fallback between
-  routes, and UAC prompts are only shown when needed for ProgramData/Program Files.
+- The OBS plugin route is the default on fresh installs since schema v8 (2026-12-26;
+  pre-v7 settings migrate to VB-Cable, explicit v7+ values stay). VB-Cable remains an
+  optional explicit route; there is no silent fallback between routes, and UAC prompts are
+  only shown when needed for ProgramData/Program Files.
+- Automatic source management only touches top-level scene items of the active route's
+  exact-named source and never installs the plugin; items inside OBS groups are left alone.
 - Audio only (PCM, no video/telemetry); legacy/duplicate cleanup removes only exact
   app-owned plugin names, never other plugins or OBS scenes/config.
 

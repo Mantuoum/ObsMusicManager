@@ -5,6 +5,33 @@ mixes it (stream, recording, monitor) like any other source, while staying inaud
 the rest of Windows (including Discord's screen-share audio) until OBS monitoring is
 turned on?
 
+> **Current state (2026-12-26):** the **OBS plugin (direct) route is the default** on
+> fresh installs (`settings.audio_route = "obs_plugin"`). Pre-v7 settings files without
+> `audio_route` migrate to VB-Cable (`cable`); explicit v7+ values stay; unknown/missing
+> falls back to `obs_plugin`. The main mixer starts on the saved route via
+> `audio::spawn_with_link(link, initial_route)`. VB-Cable remains a fully supported
+> optional route (Settings → OBS → Audio route; disabled output picker on the plugin
+> route with a VB-Cable-only note). Preview and tone/example mixers stay on the Cable
+> path, and `Snapshot::demo()` is pinned to Cable. Schema is **v8**.
+>
+> Automatic OBS source management (`auto_manage_obs_source`, default on) + OBS audio
+> tracks 1–6 + two-way sync are landed: only non-excluded scenes whose playlist has songs
+> are managed; the app ensures the active route's exact source (creating it if needed;
+> plugin route requires the plugin loaded), applies the selected OBS audio tracks
+> (default Track 1), adds enabled top-level scene items where missing (existing/disabled
+> items left alone; never duplicates), swaps sources on route change (old route's exact
+> items removed from non-excluded scenes after the new source is ready; inputs never
+> deleted), and auto-starts the live scene's playlist when it added the source there
+> while playback was Stopped (not Paused). While OBS is connected the worker polls the
+> active route's source every 1.5 s and syncs OBS-side track changes and per-scene
+> presence back (no echo loop; settings dirty only on real change; no polling while
+> disconnected). Top-level scene items only — items inside OBS groups are not seen or
+> changed. Manual **Set up OBS source** applies the current tracks; **Remove source from
+> all scenes** removes only the current route's exact-name top-level scene items from all
+> scenes (confirm dialog; no-op is Info, failure Warning). Help (`F1`) is truthful that
+> source management auto-changes OBS when enabled; the plugin is still never
+> auto-installed. Older phases below are kept as historical record.
+
 ## What we know about the pieces
 
 - **obs-websocket 5.x** (built into OBS 28+; this PC has OBS 33.0.3) can switch scenes,
@@ -86,9 +113,11 @@ answers `PING` with `PONG`), and `plugin-tone.exe` requiring at least one matchi
 write/reader failure. A CI `plugin` job builds the full DLL against OBS 33.0.3 headers with
 a stub `obs.lib` and runs CTest's 2 tests.
 
-**Phases 1–4 landed 2026-12-23 (F-01):** the app now routes playback either through
-VB-Cable (still the default) or directly through the OBS plugin (explicit **OBS plugin
-(direct)** route in Settings → OBS). The app owns an always-on named-pipe server
+**Phases 1–4 landed 2026-12-23 (F-01; historical — VB-Cable was the default then, fresh
+installs now default to the OBS plugin since 2026-12-26 / schema v8, see Current state):**
+the app routes playback either through
+VB-Cable (optional) or directly through the OBS plugin (**OBS plugin (direct)** route in
+Settings → OBS; the default now). The app owns an always-on named-pipe server
 (`src/plugin/`), `PluginSink`/`CableSink` behind the `AudioSink` route, plugin OBS source
 setup (`"<source name> (Direct)"`, kind `obs_music_manager_source`, enabled in every scene,
 monitoring NONE), and a manual installer worker (`omm-plugin-install`) with a UAC helper
@@ -104,8 +133,8 @@ marker matches and no elevation is needed (never auto-UAC). Version
 truth is the plugin's spoken `HELLO` version (0.1.0, protocol 1; no hash/manifest checks);
 **no silent fallback** to cable/speakers and OBS is never force-killed. Regular OBS 33+
 targets `C:\ProgramData\obs-studio\plugins\obs-music-manager\`, portable OBS targets
-`<OBS folder>\plugins\obs-music-manager\`; settings schema is v7 (`audio_route`,
-`obs_install_path`). Release packaging ships the plugin payload in `plugin\` beside the
+`<OBS folder>\plugins\obs-music-manager\`; settings schema was v7 then (`audio_route`,
+`obs_install_path`; now v8 as above). Release packaging ships the plugin payload in `plugin\` beside the
 exe plus a standalone `obs-music-manager-plugin-<version>.zip` (see
 `.github/workflows/release.yml`, `scripts/package-release.ps1`, `plugin/README.md`).
 
@@ -122,11 +151,15 @@ exe plus a standalone `obs-music-manager-plugin-<version>.zip` (see
 
 ## Decision (2026-12-21) and outcome (2026-12-23)
 
-**Cable now, native plugin later.** The MVP uses **A** (VB-Cable → OBS Audio Input
-Capture), with the sink behind an `AudioSink` trait. Once the MVP is done, **B** (the
-native OBS audio source plugin, backlog item F-01) replaces the cable with no changes
-to playlists, player or UI. F-01 Phase 0 proof completed 2026-12-22 (`plugin/`); Phases 1–4
-(**app `PluginSink` + named-pipe server, OBS source setup/route UI, manual installer +
-UAC helper, packaging/hardening**) landed 2026-12-23. **VB-Cable remains the default
-route**; the plugin route is explicit in Settings → OBS, installed/upgraded only by the
-manual **Install / Upgrade plugin for OBS** button, and never silently falls back.
+**Cable now, native plugin later — historical decision (2026-12-21), superseded
+2026-12-26.** The MVP used **A** (VB-Cable → OBS Audio Input Capture), with the sink
+behind an `AudioSink` trait. Once the MVP was done, **B** (the native OBS audio source
+plugin, backlog item F-01) replaced the cable with no changes to playlists, player or UI.
+F-01 Phase 0 proof completed 2026-12-22 (`plugin/`); Phases 1–4 (**app `PluginSink` +
+named-pipe server, OBS source setup/route UI, manual installer + UAC helper,
+packaging/hardening**) landed 2026-12-23. Since 2026-12-26 the **OBS plugin (direct) route
+is the default** on fresh installs while **VB-Cable stays available as an optional
+route**; pre-v7 settings migrate to VB-Cable and explicit v7+ choices are preserved. The
+plugin route is installed/upgraded only by the manual **Install / Upgrade plugin for OBS**
+button and never silently falls back; automatic source management, OBS audio tracks 1–6
+and two-way sync are summarized in Current state at the top.
