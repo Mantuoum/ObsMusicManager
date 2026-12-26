@@ -9,7 +9,7 @@ use rune_kit::{
 use super::super::theme::{Pal, Space, Widths};
 use super::super::widgets::{self, *};
 use super::super::{spawn_devices, toggle_select, AppState, DeviceList};
-use super::common::{card, divider, heading_style, row_label, section_title};
+use super::common::{card, divider, row_label, section_title};
 use crate::api::AudioRoute;
 
 /// One-line hint under the VB-Cable output device picker; the picker stays stored on every
@@ -18,7 +18,7 @@ fn output_device_hint(route: AudioRoute) -> &'static str {
     match route {
         AudioRoute::Cable => "Used only on the VB-Cable route.",
         AudioRoute::ObsPlugin => {
-            "Used only on the VB-Cable route \u{2014} switch to VB-Cable in Settings \u{2192} OBS to change it."
+            "Used only on the VB-Cable route \u{2014} switch to VB-Cable in OBS settings."
         }
     }
 }
@@ -362,7 +362,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             k,
             p,
             "Library preview",
-            Some("Clicking a Library track previews it on this output \u{2014} never through OBS."),
+            Some("Previews play on this output, never through OBS."),
         ))
         .child(preview_body);
 
@@ -370,7 +370,6 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
         .key("settings-audio")
         .w_full()
         .gap(Space::LG)
-        .child(text("Audio").font(heading_style(k)).color(p.text))
         .child(volume_card)
         .child(device_card)
         .child(preview_card)

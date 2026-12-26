@@ -1,12 +1,12 @@
 //! Settings → About: app info, repository link and credits/license notes.
 
-use rune::{col, icon, row, text, Align, El, Tx};
+use rune::{col, icon, row, text, El, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::super::theme::{Pal, Space};
 use super::super::widgets;
 use super::super::{sync_drafts, AppState, Screen, SettingsTab};
-use super::common::{card, credit_group, divider, heading_style, section_title};
+use super::common::{card, credit_group, divider, section_title};
 
 pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let _ = s;
@@ -130,7 +130,6 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
         .key("settings-about")
         .w_full()
         .gap(Space::LG)
-        .child(text("About").font(heading_style(k)).color(p.text))
         .child(
             card(p)
                 .key("about-app-card")
@@ -161,11 +160,4 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
                 .child(app_actions),
         )
         .child(credits)
-        .child(
-            text("Settings live in config/settings.json beside the executable.")
-                .font(k.ty.small)
-                .color(p.faint)
-                .wrap()
-                .align(Align::Start),
-        )
 }

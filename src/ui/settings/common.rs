@@ -83,7 +83,7 @@ pub(super) fn cta_button(
 }
 
 /// Square row-action icon button sized to the Settings button scale
-/// (`Heights::SETTINGS_ICON_BUTTON`, 34 pt) instead of the app's compact 26 pt glyph buttons.
+/// (`Heights::SETTINGS_ICON_BUTTON`, 38 pt) instead of the app's compact 26 pt glyph buttons.
 pub(super) fn row_icon_button(glyph: &'static Icon, label: &str) -> IconButton {
     IconButton::new(glyph)
         .label(label)

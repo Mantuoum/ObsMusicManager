@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 use super::super::theme::{self, Heights, Pal, Radius, Space, Widths, THEMES};
 use super::super::widgets::{self, *};
 use super::super::{apply_theme, toast_error, toast_info, AppState, Confirm};
-use super::common::{card, divider, heading_style, row_icon_button, section_title, setting_row};
+use super::common::{card, divider, row_icon_button, section_title, setting_row};
 use crate::api::{Command, ItemScale, ItemView};
 
 fn choose_theme(s: &mut AppState, name: impl Into<String>) {
@@ -332,12 +332,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
 
     let mut theme_card = card(p)
         .key("appearance-theme-card")
-        .child(section_title(
-            k,
-            p,
-            "Theme",
-            Some("Built-in palettes and custom themes."),
-        ))
+        .child(section_title(k, p, "Theme", None))
         .child(swatches);
     if !snap.custom_themes.is_empty() {
         theme_card = theme_card.child(custom_themes);
@@ -348,35 +343,16 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         .key("settings-appearance")
         .w_full()
         .gap(Space::LG)
-        .child(text("Appearance").font(heading_style(k)).color(p.text))
         .child(theme_card)
         .child(
             card(p)
                 .key("appearance-views-card")
                 .child(section_title(k, p, "Panels", None))
-                .child(setting_row(
-                    k,
-                    p,
-                    "Library view",
-                    Some("How library tracks are laid out."),
-                    lib_seg,
-                ))
+                .child(setting_row(k, p, "Library view", None, lib_seg))
                 .child(divider(p))
-                .child(setting_row(
-                    k,
-                    p,
-                    "Scene Playlist view",
-                    Some("How playlist items are laid out."),
-                    pl_seg,
-                ))
+                .child(setting_row(k, p, "Scene Playlist view", None, pl_seg))
                 .child(divider(p))
-                .child(setting_row(
-                    k,
-                    p,
-                    "Item scale",
-                    Some("Item size in both panels."),
-                    scale_seg,
-                )),
+                .child(setting_row(k, p, "Item scale", None, scale_seg)),
         )
         .child(
             card(p)
@@ -390,12 +366,6 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
                     tray_switch,
                 ))
                 .child(divider(p))
-                .child(setting_row(
-                    k,
-                    p,
-                    "Start minimized",
-                    Some("Launch hidden in the tray."),
-                    start_switch,
-                )),
+                .child(setting_row(k, p, "Start minimized", None, start_switch)),
         )
 }

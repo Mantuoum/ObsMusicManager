@@ -101,13 +101,13 @@ impl Heights {
     pub const MIN_PANE: f32 = 220.0;
     pub const DIALOG_LOG_H: f32 = 480.0;
     /// Standard Settings push button (all Settings tabs, via [`settings_kit`]).
-    pub const SETTINGS_BUTTON: f32 = 34.0;
+    pub const SETTINGS_BUTTON: f32 = 38.0;
     /// Compact Settings push button (quiet row actions such as the sidebar Help link).
-    pub const SETTINGS_BUTTON_SM: f32 = 30.0;
+    pub const SETTINGS_BUTTON_SM: f32 = 34.0;
     /// Large Settings button: wizard Back / Continue navigation and prominent secondary actions.
     pub const SETTINGS_BUTTON_LG: f32 = 40.0;
     /// Settings square icon button (delete controls, row actions).
-    pub const SETTINGS_ICON_BUTTON: f32 = 34.0;
+    pub const SETTINGS_ICON_BUTTON: f32 = 38.0;
     /// Settings sidebar tab row height.
     pub const SETTINGS_NAV_ROW: f32 = 40.0;
     /// Wizard primary call-to-action button (the one big action on the current step).
@@ -116,9 +116,12 @@ impl Heights {
     pub const WIZARD_BADGE: f32 = 44.0;
     /// Completed "You're set up" check badge on the summary card.
     pub const WIZARD_DONE_BADGE: f32 = 48.0;
-    /// Compact checklist row and quiet tile action hit height (32 px, same as the minimum
-    /// standard button target).
-    pub const SETUP_ROW: f32 = 32.0;
+    /// Compact checklist row and quiet tile action hit height (36 px, one step below the
+    /// standard Settings button).
+    pub const SETUP_ROW: f32 = 36.0;
+    /// Dialog action buttons (Cancel / confirm) and the dialog header close icon button in the
+    /// app kit (28 px, up from rune-kit's 24 px regular size).
+    pub const DIALOG_BUTTON: f32 = 28.0;
     /// Checklist number/check circle and selected-route check disc (22 px).
     pub const CHECK_BADGE: f32 = 22.0;
     /// Status pill height on setup card badges and Done action tiles (24 px).
@@ -520,11 +523,16 @@ pub fn make_kit(p: &Pal) -> Kit {
     };
 
     // Hit targets: every Small push button in the app is at least `Heights::BUTTON_SM`
-    // (26 pts, >= the 24 pt minimum) instead of rune-kit's 20 pt default, and dialog header
-    // close buttons use the regular 24 pt icon-button box instead of the compact 20 pt one.
+    // (26 pts, >= the 24 pt minimum) instead of rune-kit's 20 pt default. Regular push buttons
+    // (dialog action buttons, the log dialog Close and the shortcuts Play button) and the dialog
+    // header close icon button use `Heights::DIALOG_BUTTON` (28 pts) instead of rune-kit's 24.
     let mut button = ButtonMetrics::kit(&k);
     button.small.height = Heights::BUTTON_SM;
+    button.regular.height = Heights::DIALOG_BUTTON;
     k.metrics.button = Some(button);
+    let mut icon_button = IconButtonMetrics::kit(&k);
+    icon_button.regular.size = Heights::DIALOG_BUTTON;
+    k.metrics.icon_button = Some(icon_button);
     k.metrics.dialog = Some(DialogMetrics {
         close_button_size: Some(ControlSize::Regular),
         ..DialogMetrics::kit(&k)
@@ -533,10 +541,12 @@ pub fn make_kit(p: &Pal) -> Kit {
 }
 
 /// Settings-screen kit: the app kit with larger, more prominent push and icon buttons for
-/// every Settings tab. Standard Settings buttons are `Heights::SETTINGS_BUTTON` (34 pts),
-/// large navigation buttons `Heights::SETTINGS_BUTTON_LG` (40 pts) and wizard primary
-/// call-to-actions `Heights::WIZARD_CTA` (44 pts). Every other screen keeps [`make_kit`]'s
-/// compact sizes; geometry comes from the `Heights`/`Space`/`Radius` tokens only.
+/// every Settings tab. Quiet Settings buttons are `Heights::SETTINGS_BUTTON_SM` (34 pts),
+/// standard Settings buttons `Heights::SETTINGS_BUTTON` (38 pts), large navigation buttons
+/// `Heights::SETTINGS_BUTTON_LG` (40 pts) and wizard primary call-to-actions
+/// `Heights::WIZARD_CTA` (44 pts). Every other screen keeps [`make_kit`]'s compact sizes
+/// (plus the 28 pt dialog buttons); geometry comes from the `Heights`/`Space`/`Radius` tokens
+/// only.
 pub fn settings_kit(k: &Kit) -> Kit {
     let mut sk = k.clone();
     let bm = |height: f32, padding_x: f32, radius: f32, icon: f32| ButtonMetrics {
@@ -885,15 +895,17 @@ mod tests {
         let sk = settings_kit(&base);
         let base_b = base.metrics.button.expect("app kit has button metrics");
         let set_b = sk.metrics.button.expect("settings kit has button metrics");
-        // Baseline app buttons stay compact; Settings standard/large/CTA buttons are bigger.
-        assert_eq!(base_b.regular.height, 24.0);
+        // Baseline app buttons stay compact (dialog buttons 28 pt); Settings standard/large/CTA
+        // buttons are bigger.
+        assert_eq!(base_b.small.height, Heights::BUTTON_SM);
+        assert_eq!(base_b.regular.height, Heights::DIALOG_BUTTON);
         assert_eq!(set_b.small.height, Heights::SETTINGS_BUTTON_SM);
         assert_eq!(set_b.regular.height, Heights::SETTINGS_BUTTON);
         assert_eq!(set_b.large.height, Heights::SETTINGS_BUTTON_LG);
         assert_eq!(set_b.extra_large.height, Heights::WIZARD_CTA);
-        assert!(set_b.regular.height >= 32.0 && set_b.regular.height <= 34.0);
+        assert!(set_b.small.height >= 34.0);
+        assert!(set_b.regular.height >= 36.0 && set_b.regular.height <= 38.0);
         assert!(set_b.extra_large.height >= 40.0 && set_b.extra_large.height <= 46.0);
-        assert!(set_b.small.height >= 28.0);
         assert!(set_b.regular.height > set_b.small.height);
         assert!(set_b.large.height > set_b.regular.height);
         assert!(set_b.extra_large.height > set_b.large.height);
@@ -905,31 +917,39 @@ mod tests {
         // Matching square icon buttons for Settings row actions.
         let set_i = sk.metrics.icon_button.expect("settings icon metrics");
         assert_eq!(set_i.regular.size, Heights::SETTINGS_ICON_BUTTON);
-        assert!(set_i.regular.size >= 32.0);
-        // Other screens keep their compact kit: the app kit is not mutated.
+        assert!(set_i.regular.size >= 36.0);
+        // Other screens keep their compact small buttons; the app kit is not mutated for
+        // Settings, and dialog buttons use the 28 pt regular size.
         assert_eq!(base_b.small.height, Heights::BUTTON_SM);
+        let base_i = base.metrics.icon_button.expect("app icon metrics");
+        assert_eq!(base_i.regular.size, Heights::DIALOG_BUTTON);
         assert!(sk.metrics.dialog.is_some());
     }
 
     #[test]
     fn setup_checklist_and_tile_tokens_keep_hit_targets_and_scale() {
-        // Compact checklist rows and quiet tile actions clear the 32 px standard target.
-        assert_eq!(Heights::SETUP_ROW, 32.0);
+        // Compact checklist rows and quiet tile actions clear the 36 px target.
+        assert_eq!(Heights::SETUP_ROW, 36.0);
         // Check circles sit inside the row; pills and badges step up from there.
         assert_eq!(Heights::CHECK_BADGE, 22.0);
         assert_eq!(Heights::STATUS_PILL, 24.0);
         assert_eq!(Heights::TILE_BADGE, 32.0);
-        // The tile action rung (Large = 40 px) stays in the 38–44 px window between the
-        // standard Settings button and the wizard call to action.
-        assert_eq!(Heights::SETTINGS_BUTTON, 34.0);
+        // The Settings ladder steps up: quiet 34, standard 38, tile/nav 40, CTA 44; dialog
+        // buttons sit at 28 in the app kit.
+        assert_eq!(Heights::SETTINGS_BUTTON_SM, 34.0);
+        assert_eq!(Heights::SETTINGS_BUTTON, 38.0);
         assert_eq!(Heights::SETTINGS_BUTTON_LG, 40.0);
         assert_eq!(Heights::WIZARD_CTA, 44.0);
+        assert_eq!(Heights::DIALOG_BUTTON, 28.0);
         const {
-            assert!(Heights::SETUP_ROW >= 32.0);
+            assert!(Heights::SETUP_ROW >= 36.0);
             assert!(Heights::CHECK_BADGE < Heights::SETUP_ROW);
             assert!(Heights::STATUS_PILL <= Heights::SETUP_ROW);
             assert!(Heights::TILE_BADGE > Heights::CHECK_BADGE);
             assert!(Heights::ROUTE_BADGE > Heights::TILE_BADGE);
+            assert!(Heights::SETTINGS_BUTTON_SM > Heights::DIALOG_BUTTON);
+            assert!(Heights::SETTINGS_BUTTON > Heights::SETTINGS_BUTTON_SM);
+            assert!(Heights::SETTINGS_BUTTON_LG > Heights::SETTINGS_BUTTON);
             assert!(Heights::SETTINGS_BUTTON_LG >= 38.0);
             assert!(Heights::SETTINGS_BUTTON_LG <= 44.0);
             assert!(Heights::PROGRESS_BAR < Space::SM);

@@ -5,7 +5,7 @@ use rune_kit::{Kit, SegmentedControl, Slider, Switch};
 
 use super::super::theme::{Pal, Space, Widths};
 use super::super::AppState;
-use super::common::{card, divider, heading_style, section_title, setting_row};
+use super::common::{card, divider, section_title, setting_row};
 use crate::api::{OnEnter, SceneTransition, SCENE_TRANSITION_MAX_MS};
 
 /// Default scene-entry choices in picker order.
@@ -25,9 +25,9 @@ fn on_enter_from_index(i: usize) -> OnEnter {
 
 fn on_enter_hint(choice: OnEnter) -> &'static str {
     match choice {
-        OnEnter::Fresh => "Start the next track from the beginning.",
-        OnEnter::Resume => "Continue the saved track from its saved position.",
-        OnEnter::Restart => "Reset the playlist and start from the top.",
+        OnEnter::Fresh => "Start from the beginning.",
+        OnEnter::Resume => "Resume from the saved position.",
+        OnEnter::Restart => "Restart the playlist from the top.",
     }
 }
 
@@ -163,7 +163,7 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
             k,
             p,
             "Play / Pause",
-            Some("Fade out/in on Pause & Resume"),
+            Some("Fade on Pause and Resume"),
             pause_switch,
         ))
         .child(divider(p))
@@ -171,7 +171,7 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
             k,
             p,
             "Track changes",
-            Some("Fade on Next/Previous"),
+            Some("Fade on Next / Previous"),
             track_switch,
         ));
 
@@ -179,7 +179,6 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
         .key("settings-playback")
         .w_full()
         .gap(Space::LG)
-        .child(text("Playback").font(heading_style(k)).color(p.text))
         .child(default_card)
         .child(transition_card)
 }

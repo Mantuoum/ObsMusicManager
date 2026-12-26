@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 use super::super::theme::{Pal, Space};
 use super::super::widgets;
 use super::super::{toast, toast_info, AppState};
-use super::common::{card, divider, heading_style, section_title};
+use super::common::{card, divider, section_title};
 use crate::api::{Command, YtdlpInstallState};
 
 fn apply_ytdlp(s: &mut AppState, tx: &mut Tx) {
@@ -145,12 +145,7 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
 
     let ytdlp_card = card(p)
         .key("youtube-card")
-        .child(section_title(
-            k,
-            p,
-            "yt-dlp",
-            Some("Only needed for YouTube tracks."),
-        ))
+        .child(section_title(k, p, "yt-dlp", None))
         .child(
             row()
                 .w_full()
@@ -194,6 +189,5 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
         .key("settings-youtube")
         .w_full()
         .gap(Space::LG)
-        .child(text("YouTube").font(heading_style(k)).color(p.text))
         .child(ytdlp_card)
 }

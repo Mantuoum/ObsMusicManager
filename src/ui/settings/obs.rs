@@ -874,10 +874,8 @@ fn other_route(route: AudioRoute) -> AudioRoute {
 const ROUTE_PLUGIN_LABEL: &str = "OBS plugin (direct)";
 const ROUTE_PLUGIN_BADGE: Option<&str> = Some("Default");
 const ROUTE_CABLE_LABEL: &str = "VB-Cable";
-const ROUTE_PLUGIN_DESC: &str = "Direct to OBS \u{2014} needs the bundled plugin";
-const ROUTE_PLUGIN_TAGLINE: &str = "No cable needed \u{00b7} installs a bundled OBS plugin";
-const ROUTE_CABLE_DESC: &str = "Through VB-Cable and an OBS capture source";
-const ROUTE_CABLE_TAGLINE: &str = "Works with OBS 28+ \u{00b7} needs VB-Audio Virtual Cable";
+const ROUTE_PLUGIN_DESC: &str = "Direct to OBS \u{00b7} needs the bundled plugin";
+const ROUTE_CABLE_DESC: &str = "Works with OBS 28+ \u{00b7} needs VB-Audio Virtual Cable";
 const ROUTE_PLUGIN_HINT: &str = "OBS plugin (direct) needs the bundled OBS plugin.";
 const INCOMPATIBLE_LABEL: &str =
     "OBS plugin incompatible \u{2014} update the app or reinstall the plugin";
@@ -1038,12 +1036,11 @@ fn choose_folder_button() -> Button {
         .on_press(choose_obs_folder)
 }
 
-/// Label, badge and two-line tagline of an audio route.
+/// Label, badge and one-line tagline of an audio route.
 struct RouteCopy {
     label: &'static str,
     badge: Option<&'static str>,
     desc: &'static str,
-    tagline: &'static str,
 }
 
 fn route_copy(route: AudioRoute) -> RouteCopy {
@@ -1052,13 +1049,11 @@ fn route_copy(route: AudioRoute) -> RouteCopy {
             label: ROUTE_PLUGIN_LABEL,
             badge: ROUTE_PLUGIN_BADGE,
             desc: ROUTE_PLUGIN_DESC,
-            tagline: ROUTE_PLUGIN_TAGLINE,
         },
         AudioRoute::Cable => RouteCopy {
             label: ROUTE_CABLE_LABEL,
             badge: None,
             desc: ROUTE_CABLE_DESC,
-            tagline: ROUTE_CABLE_TAGLINE,
         },
     }
 }
@@ -1216,7 +1211,7 @@ fn setup_title_style(k: &Kit) -> TextStyle {
 }
 
 /// Selectable audio-route tile: icon badge, title with an optional "Default" pill, selected
-/// check disc and a two-line tagline. Pointer press selects the route, Enter/Space activates
+/// check disc and a one-line tagline. Pointer press selects the route, Enter/Space activates
 /// it, and arrow keys move between the two routes with focus.
 fn route_tile(k: &Kit, p: &Pal, route: AudioRoute, active: bool) -> El {
     let copy = route_copy(route);
@@ -1230,9 +1225,9 @@ fn route_tile(k: &Kit, p: &Pal, route: AudioRoute, active: bool) -> El {
         .label(route_a11y_label(route))
         .checked(active)
         .help(if active {
-            format!("{} is selected. {}", copy.label, copy.tagline)
+            format!("{} is selected. {}", copy.label, copy.desc)
         } else {
-            format!("Use {}. {}", copy.label, copy.tagline)
+            format!("Use {}. {}", copy.label, copy.desc)
         })
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -1285,14 +1280,7 @@ fn route_tile(k: &Kit, p: &Pal, route: AudioRoute, active: bool) -> El {
                 )
                 .child(check_badge(p, active)),
         )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::XXS)
-                .child(text(copy.desc).font(k.ty.small).color(p.muted).wrap())
-                .child(text(copy.tagline).font(k.ty.small).color(p.faint).wrap()),
-        );
+        .child(text(copy.desc).font(k.ty.small).color(p.muted).wrap());
     let tile = widgets::key_activate(tile, move |s: &mut AppState, _tx: &mut Tx| {
         s.set_audio_route(route);
     });
@@ -1548,48 +1536,42 @@ fn step_heading(
     step: WizardStep,
     route: AudioRoute,
     connected: bool,
-    plugin_source: &str,
-    cable_source: &str,
+    _plugin_source: &str,
+    _cable_source: &str,
 ) -> (String, String) {
     match step {
         WizardStep::Connect => {
             if connected {
                 (
                     "OBS is connected".to_string(),
-                    "The app is talking to OBS. Continue, or reconnect and edit the connection below."
-                        .to_string(),
+                    "Continue, or edit the connection below.".to_string(),
                 )
             } else {
                 (
                     "Connect to OBS".to_string(),
-                    "Start OBS, then connect the app to OBS\u{2019}s built-in WebSocket server. The default address works for a standard OBS install."
-                        .to_string(),
+                    "Start OBS, then connect to its built-in WebSocket server.".to_string(),
                 )
             }
         }
         WizardStep::Route => (
             "Choose how audio reaches OBS".to_string(),
-            "Pick one route \u{2014} you can switch at any time later. OBS plugin (direct) is the default."
-                .to_string(),
+            "Pick one \u{2014} you can switch any time.".to_string(),
         ),
         WizardStep::Plugin => (
             "Install the OBS plugin".to_string(),
-            "OBS needs the bundled plugin to receive music directly from the app. Nothing is installed until you click; other plugins and your OBS setup are never touched."
+            "OBS needs this plugin to receive music directly. Nothing is installed until you click."
                 .to_string(),
         ),
         WizardStep::Source => {
-            let what = match route {
-                AudioRoute::ObsPlugin => format!(
-                    "the OBS plugin source \u{201c}{plugin_source}\u{201d}"
-                ),
-                AudioRoute::Cable => format!(
-                    "the Audio Input Capture \u{201c}{cable_source}\u{201d} on CABLE Output"
-                ),
+            let desc = match route {
+                AudioRoute::ObsPlugin => {
+                    "Adds the plugin source to every scene, with monitoring off."
+                }
+                AudioRoute::Cable => {
+                    "Adds an Audio Input Capture for CABLE Output to every scene, with monitoring off."
+                }
             };
-            (
-                "Set up the music source".to_string(),
-                format!("This creates or reuses {what} and adds it to every scene with monitoring off."),
-            )
+            ("Set up the music source".to_string(), desc.to_string())
         }
         WizardStep::Done => ("You\u{2019}re set up".to_string(), String::new()),
     }
@@ -1637,14 +1619,6 @@ fn continue_block_reason(
         }
         WizardStep::Done => None,
     }
-}
-
-/// Section heading of the OBS tab.
-fn obs_heading(k: &Kit, p: &Pal) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .child(text("OBS Studio").font(heading_style(k)).color(p.text))
 }
 
 /// Compact settings card used on the OBS tab so the setup flow and the quiet Manage & details
@@ -1923,30 +1897,13 @@ fn setup_badge(
     )
 }
 
-/// Summary line of the setup card header: how many numbered steps are done plus what the
-/// expanded step is ("Next: Audio route", "Needs attention: …", "Reviewing …" when the viewed
-/// step is already done, or "All set" once setup is complete).
-fn setup_summary(
-    progress: &SetupProgress,
-    current: WizardStep,
-    route_confirmed: bool,
-    current_tone: StatusTone,
-) -> String {
+/// Summary line of the setup card header: how many numbered steps are done. The expanded
+/// panel's number badge names the current step and the badge carries any warning/error state,
+/// so the header never repeats the step title.
+fn setup_summary(progress: &SetupProgress, route_confirmed: bool) -> String {
     let done = progress.done_count(route_confirmed);
     let total = numbered_steps(progress.route);
-    if progress.complete() {
-        return format!("{done} of {total} done \u{00b7} All set");
-    }
-    let title = step_title(current);
-    match current_tone {
-        StatusTone::Warn | StatusTone::Error => {
-            format!("{done} of {total} done \u{00b7} Needs attention: {title}")
-        }
-        _ if progress.step_done(current, route_confirmed) => {
-            format!("{done} of {total} done \u{00b7} Reviewing {title}")
-        }
-        _ => format!("{done} of {total} done \u{00b7} Next: {title}"),
-    }
+    format!("{done} of {total} done")
 }
 
 /// Progress bar of the setup card: one segment per numbered step, lit as steps complete and
@@ -2084,13 +2041,13 @@ fn compact_step_row(
     })
 }
 
-/// Panel header of the current step: round number/check badge, "Step X of Y" kicker, a big
-/// friendly headline and a concise explanation.
+/// Panel header of the current step: round number/check badge, a big friendly headline and a
+/// concise one-line explanation.
 fn wizard_panel_header(
     k: &Kit,
     p: &Pal,
     number: usize,
-    total: usize,
+    _total: usize,
     title: &str,
     desc: &str,
     done: bool,
@@ -2126,12 +2083,6 @@ fn wizard_panel_header(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(Space::XXS)
-                .child(
-                    text(format!("Step {number} of {total}"))
-                        .key("obs-wizard-kicker")
-                        .font(k.ty.small_medium)
-                        .color(p.faint),
-                )
                 .child(
                     text(title.to_string())
                         .key("obs-wizard-title")
@@ -2425,7 +2376,7 @@ fn connect_step(s: &AppState, k: &Kit, p: &Pal, obs: &ObsState) -> StepBody {
 }
 
 /// Step 2 — Audio route: the two large audio-route tiles (icon badge, Default pill, check
-/// disc, two-line taglines) and what happens next on the chosen route.
+/// disc, one-line tagline). The checklist rows below say what comes next.
 fn route_step(k: &Kit, p: &Pal, route: AudioRoute) -> StepBody {
     let tiles = row()
         .key("obs-audio-route-options")
@@ -2445,29 +2396,8 @@ fn route_step(k: &Kit, p: &Pal, route: AudioRoute) -> StepBody {
             AudioRoute::Cable,
             route == AudioRoute::Cable,
         ));
-    let next_hint = match route {
-        AudioRoute::ObsPlugin => "Next: install the bundled OBS plugin.",
-        AudioRoute::Cable => "Next: add the VB-Cable source to every scene.",
-    };
     StepBody {
-        content: vec![
-            tiles,
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::SM)
-                .center_y()
-                .child(dot(p.accent, 6.0))
-                .child(
-                    text(next_hint)
-                        .key("obs-route-next-hint")
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        ],
+        content: vec![tiles],
         actions: None,
         notes: Vec::new(),
         details: None,
@@ -2936,15 +2866,14 @@ fn source_readiness(
 ) -> (String, StatusTone) {
     if !obs.connected {
         return (
-            "OBS is offline \u{2014} connect to OBS on step 1 first.".to_string(),
+            "OBS is offline \u{2014} connect first.".to_string(),
             StatusTone::Info,
         );
     }
     if progress.plugin_needed() && !progress.plugin_done {
         if link.state == PluginLinkState::Connected {
             return (
-                "The OBS plugin needs an update or restart first \u{2014} finish the plugin step."
-                    .to_string(),
+                "Finish the plugin step first.".to_string(),
                 StatusTone::Warn,
             );
         }
@@ -2960,7 +2889,7 @@ fn source_readiness(
             );
         }
         return (
-            "Install the OBS plugin first \u{2014} go back to the plugin step.".to_string(),
+            "Install the OBS plugin first.".to_string(),
             StatusTone::Warn,
         );
     }
@@ -2972,15 +2901,9 @@ fn source_readiness(
         );
     }
     if progress.source_done {
-        (
-            "The source is set up in every scene.".to_string(),
-            StatusTone::Ok,
-        )
+        ("Source set up in every scene.".to_string(), StatusTone::Ok)
     } else {
-        (
-            "Ready to add the source to every scene.".to_string(),
-            StatusTone::Ok,
-        )
+        ("Ready to add.".to_string(), StatusTone::Ok)
     }
 }
 
@@ -3069,15 +2992,13 @@ fn source_step(
             .center_y()
             .flex_wrap()
             .child(
-                text(format!(
-                    "Source for this route: \u{201c}{source_name}\u{201d}"
-                ))
-                .key("obs-source-name")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
+                text(format!("Source: \u{201c}{source_name}\u{201d}"))
+                    .key("obs-source-name")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
             .child(remove_source_button(k, connected, remove_help.to_string())),
     );
@@ -3196,10 +3117,11 @@ fn setup_card(
     let total = numbered_steps(route);
     let complete = progress.complete();
     let current_tone = step_tone(current, obs, link, install, progress);
-    let summary = setup_summary(progress, current, route_confirmed, current_tone);
-    // Header badge: the clickable Done pill while editing a finished setup, otherwise the
-    // setup state ("In progress", "Needs attention", "Action needed").
-    let badge: El = if complete {
+    let summary = setup_summary(progress, route_confirmed);
+    // Header badge: the clickable Done pill while editing a finished setup; otherwise only a
+    // warning/error callout ("Needs attention", "Action needed"). A smooth in-progress run
+    // needs no badge — the progress line and bar already say how far setup has got.
+    let badge: Option<El> = if complete {
         let pill_row = row()
             .key("obs-wizard-step-done")
             .role("button")
@@ -3224,25 +3146,55 @@ fn setup_card(
                     .color(p.on_accent())
                     .nowrap(),
             );
-        widgets::key_activate(pill_row, |s: &mut AppState, _tx: &mut Tx| {
-            goto_step(s, WizardStep::Done);
-        })
+        Some(widgets::key_activate(
+            pill_row,
+            |s: &mut AppState, _tx: &mut Tx| {
+                goto_step(s, WizardStep::Done);
+            },
+        ))
     } else {
-        let (label, tone, glyph) = match current_tone {
-            StatusTone::Error => (
+        match current_tone {
+            StatusTone::Error => Some(setup_badge(
+                k,
+                p,
                 "Action needed",
                 StatusTone::Error,
                 Some(&widgets::WARNING as &'static rune::Icon),
-            ),
-            StatusTone::Warn => (
+            )),
+            StatusTone::Warn => Some(setup_badge(
+                k,
+                p,
                 "Needs attention",
                 StatusTone::Warn,
                 Some(&widgets::WARNING as &'static rune::Icon),
-            ),
-            _ => ("In progress", StatusTone::Info, None),
-        };
-        setup_badge(k, p, label, tone, glyph)
+            )),
+            _ => None,
+        }
     };
+    let mut header_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::MD)
+        .center_y()
+        .child(
+            text("OBS setup")
+                .font(setup_title_style(k))
+                .color(p.text)
+                .nowrap(),
+        )
+        .child(
+            text(summary.clone())
+                .key("obs-setup-progress")
+                .font(k.ty.small)
+                .color(p.muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .help(summary),
+        );
+    if let Some(badge) = badge {
+        header_row = header_row.child(badge);
+    }
     let header = col()
         .key("obs-setup-header")
         .w_full()
@@ -3250,30 +3202,7 @@ fn setup_card(
         .gap(Space::XS)
         .px(Space::XL)
         .py(Space::SM)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::MD)
-                .center_y()
-                .child(
-                    text("OBS setup")
-                        .font(setup_title_style(k))
-                        .color(p.text)
-                        .nowrap(),
-                )
-                .child(
-                    text(summary.clone())
-                        .key("obs-setup-progress")
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .help(summary),
-                )
-                .child(badge),
-        )
+        .child(header_row)
         .child(setup_progress_bar(
             p,
             progress,
@@ -3405,11 +3334,11 @@ fn done_summary_card(k: &Kit, p: &Pal, obs: &ObsState, route: AudioRoute) -> El 
         .child(icon(&CHECK, 24.0).color(p.on_accent()));
     let summary_line = match route {
         AudioRoute::ObsPlugin => format!(
-            "{} \u{00b7} music plays directly into OBS and follows the active scene",
+            "{} \u{00b7} plays straight into OBS and follows the active scene",
             route_title(route)
         ),
         AudioRoute::Cable => format!(
-            "{} \u{00b7} music plays through VB-Cable into the OBS source",
+            "{} \u{00b7} plays into OBS through an Audio Input Capture",
             route_title(route)
         ),
     };
@@ -3515,6 +3444,58 @@ fn plugin_tile_summary(state: PluginInstallState) -> (&'static str, StatusTone) 
         PluginInstallState::UnsupportedObs => ("OBS 33+ required", StatusTone::Error),
         PluginInstallState::Error => ("Setup error", StatusTone::Error),
     }
+}
+
+/// Merged status pill of the Done plugin tile: on the plugin route the live handshake is what
+/// matters ("Connected" when OBS is running the current plugin), so the pill and the separate
+/// link line never say the same thing twice. The VB-Cable route does not use the plugin, so its
+/// tile keeps the plain install state.
+fn plugin_tile_status(
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+    route: AudioRoute,
+) -> (&'static str, StatusTone) {
+    if route == AudioRoute::Cable {
+        return plugin_tile_summary(install.state);
+    }
+    match link.state {
+        PluginLinkState::Incompatible => return ("Incompatible", StatusTone::Error),
+        PluginLinkState::Error => return ("Link error", StatusTone::Error),
+        PluginLinkState::Connected => {
+            let summary = plugin_link_summary(
+                link,
+                &install.bundled_plugin_version,
+                install.state,
+                install.pending,
+            );
+            let installed = matches!(
+                install.state,
+                PluginInstallState::Current | PluginInstallState::NewerCompatible
+            );
+            if installed && install.pending.is_none() && summary.tone == StatusTone::Ok {
+                return ("Connected", StatusTone::Ok);
+            }
+            if summary.tone == StatusTone::Warn {
+                return ("Update available", StatusTone::Warn);
+            }
+            if summary.tone == StatusTone::Error {
+                return ("Incompatible", StatusTone::Error);
+            }
+        }
+        PluginLinkState::Listening => {
+            let installed = matches!(
+                install.state,
+                PluginInstallState::Current | PluginInstallState::NewerCompatible
+            );
+            if installed && install.pending.is_none() {
+                return ("Restart OBS", StatusTone::Warn);
+            }
+            if install.state == PluginInstallState::Incompatible {
+                return ("Incompatible", StatusTone::Error);
+            }
+        }
+    }
+    plugin_tile_summary(install.state)
 }
 
 /// Runs the plugin tile action (one existing engine command per kind).
@@ -3667,11 +3648,18 @@ fn connect_action_tile(s: &AppState, k: &Kit, p: &Pal, obs: &ObsState) -> El {
                 .min_w(0.0)
                 .gap(Space::XXS)
                 .child(
-                    text(obs_connection_line(obs))
-                        .key("obs-status")
-                        .font(k.ty.small)
-                        .color(if connected { p.text } else { p.muted })
-                        .wrap(),
+                    text(if !connected {
+                        "Not connected".to_string()
+                    } else if obs.version.is_empty() {
+                        "Connected to OBS".to_string()
+                    } else {
+                        // The pill already says Connected; the detail names the protocol version.
+                        format!("WebSocket {}", obs.version)
+                    })
+                    .key("obs-status")
+                    .font(k.ty.small)
+                    .color(if connected { p.text } else { p.muted })
+                    .wrap(),
                 )
                 .child(
                     text(address)
@@ -3700,9 +3688,10 @@ fn connect_action_tile(s: &AppState, k: &Kit, p: &Pal, obs: &ObsState) -> El {
         ))
 }
 
-/// Done action tile 2 — OBS plugin: short status pill, plugin link line (plugin route), and
-/// the one state-specific action (Install / Update / Reinstall / Restart OBS now). Details,
-/// targets, folder picker and Uninstall live in the quiet Plugin details card.
+/// Done action tile 2 — OBS plugin: merged status pill, a link line only when the handshake
+/// adds something the pill does not already say (older/incompatible version or a link error),
+/// and the one state-specific action (Install / Update / Reinstall / Restart OBS now).
+/// Details, targets, folder picker and Uninstall live in the quiet Plugin details card.
 fn plugin_action_tile(
     k: &Kit,
     p: &Pal,
@@ -3711,7 +3700,7 @@ fn plugin_action_tile(
     obs: &ObsState,
     route: AudioRoute,
 ) -> El {
-    let (short, tone) = plugin_tile_summary(install.state);
+    let (short, tone) = plugin_tile_status(link, install, route);
     let (kind, action_label, enabled, help) = plugin_tile_action(install, obs);
     let primary = plugin_tile_action_primary(install, obs, kind);
     let action_btn = tile_btn(
@@ -3751,41 +3740,54 @@ fn plugin_action_tile(
             install.state,
             install.pending,
         );
-        let mut link_block = col()
-            .key("obs-plugin-link-card")
-            .w_full()
-            .min_w(0.0)
-            .gap(Space::XXS)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(Space::SM)
-                    .center_y()
-                    .child(dot(link_summary.tone.dot_color(p), 7.0))
-                    .child(
-                        text(link_summary.label.clone())
-                            .key("obs-plugin-link-state")
-                            .font(k.ty.small)
-                            .color(link_summary.tone.text_color(p))
-                            .wrap()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            );
-        if let Some(detail) = &link_summary.detail {
-            link_block = link_block.child(
-                text(detail.clone())
-                    .key("obs-plugin-link-detail")
-                    .font(k.ty.small)
-                    .color(p.muted)
-                    .wrap(),
-            );
+        // The pill is "Connected" when the handshake and installed version are both current;
+        // only show the link line when it carries extra detail (older version, incompatibility,
+        // link error) so the tile never states the same success twice.
+        let pill_covers_link = short == "Connected" && link_summary.detail.is_none();
+        let link_adds_info = !pill_covers_link
+            && !matches!(link.state, PluginLinkState::Listening)
+            && (link.state == PluginLinkState::Connected
+                || matches!(
+                    link.state,
+                    PluginLinkState::Incompatible | PluginLinkState::Error
+                ));
+        if link_adds_info {
+            let mut link_block = col()
+                .key("obs-plugin-link-card")
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::XXS)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(Space::SM)
+                        .center_y()
+                        .child(dot(link_summary.tone.dot_color(p), 7.0))
+                        .child(
+                            text(link_summary.label.clone())
+                                .key("obs-plugin-link-state")
+                                .font(k.ty.small)
+                                .color(link_summary.tone.text_color(p))
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            if let Some(detail) = &link_summary.detail {
+                link_block = link_block.child(
+                    text(detail.clone())
+                        .key("obs-plugin-link-detail")
+                        .font(k.ty.small)
+                        .color(p.muted)
+                        .wrap(),
+                );
+            }
+            tile = tile.child(link_block);
         }
-        tile = tile.child(link_block);
     } else {
         tile = tile.child(
-            text("Only used on the OBS plugin (direct) route")
+            text("OBS plugin (direct) route only")
                 .font(k.ty.small)
                 .color(p.muted)
                 .wrap(),
@@ -3848,18 +3850,11 @@ fn source_action_tile(
             "obs-tile-source-status",
         )))
         .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::XXS)
-                .child(text("Source name").font(k.ty.small).color(p.faint))
-                .child(
-                    text(source_name.to_string())
-                        .key("obs-source-name")
-                        .font(k.ty.mono)
-                        .color(p.text)
-                        .wrap(),
-                ),
+            text(source_name.to_string())
+                .key("obs-source-name")
+                .font(k.ty.mono)
+                .color(p.text)
+                .wrap(),
         )
         .child(el().grow(1.0))
         .child(setup_btn)
@@ -3998,28 +3993,36 @@ fn plugin_manage_card(
                     .min_w(0.0),
             ),
     );
-    card = card.child(
-        row()
-            .key("obs-plugin-state-row")
-            .w_full()
-            .min_w(0.0)
-            .gap(Space::MD)
-            .center_y()
-            .child(if working {
-                Spinner::new().size(14.0).color(p.accent).build(k)
-            } else {
-                dot(install_tone.dot_color(p), 10.0)
-            })
-            .child(
-                text(install_label)
-                    .key("obs-plugin-state")
-                    .font(k.ty.ui_medium)
-                    .color(install_tone.text_color(p))
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
-    );
+    // A current plugin is already reported by the OBS plugin tile pill ("Connected" on the
+    // plugin route, "Installed" on VB-Cable), so the details card only repeats the state row
+    // when something is wrong or pending.
+    if !matches!(
+        install.state,
+        PluginInstallState::Current | PluginInstallState::NewerCompatible
+    ) {
+        card = card.child(
+            row()
+                .key("obs-plugin-state-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::MD)
+                .center_y()
+                .child(if working {
+                    Spinner::new().size(14.0).color(p.accent).build(k)
+                } else {
+                    dot(install_tone.dot_color(p), 10.0)
+                })
+                .child(
+                    text(install_label)
+                        .key("obs-plugin-state")
+                        .font(k.ty.ui_medium)
+                        .color(install_tone.text_color(p))
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
     for callout in install_callouts(k, p, install) {
         card = card.child(callout);
     }
@@ -4120,7 +4123,6 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
             .key("settings-obs")
             .w_full()
             .gap(Space::LG)
-            .child(obs_heading(k, p))
             .child(setup_card(
                 s,
                 k,
@@ -4141,7 +4143,6 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
         .key("settings-obs")
         .w_full()
         .gap(Space::LG)
-        .child(obs_heading(k, p))
         .child(done_summary_card(k, p, obs, route))
         .child(action_tiles_row(
             s,
@@ -5490,12 +5491,14 @@ mod tests {
         assert!(!ROUTE_PLUGIN_LABEL.contains("(default)"));
         assert_eq!(ROUTE_PLUGIN_BADGE, Some("Default"));
         assert!(ROUTE_PLUGIN_DESC.contains("needs the bundled plugin"));
-        assert!(ROUTE_PLUGIN_TAGLINE.contains("No cable needed"));
-        assert!(ROUTE_PLUGIN_TAGLINE.contains("bundled OBS plugin"));
-        assert!(ROUTE_CABLE_DESC.contains("VB-Cable"));
-        assert!(ROUTE_CABLE_TAGLINE.contains("OBS 28+"));
-        assert!(ROUTE_CABLE_TAGLINE.contains("VB-Audio Virtual Cable"));
+        assert!(ROUTE_PLUGIN_DESC.contains("Direct to OBS"));
+        assert!(ROUTE_CABLE_DESC.contains("VB-Audio"));
+        assert!(ROUTE_CABLE_DESC.contains("OBS 28+"));
+        assert!(ROUTE_CABLE_DESC.contains("VB-Audio Virtual Cable"));
         assert!(ROUTE_PLUGIN_HINT.contains("needs the bundled OBS plugin"));
+        // One short line per route (no second tagline repeating the same fact).
+        assert!(ROUTE_PLUGIN_DESC.chars().count() <= 48);
+        assert!(ROUTE_CABLE_DESC.chars().count() <= 56);
         assert_eq!(
             crate::api::obs_source_name("", AudioRoute::ObsPlugin),
             "Scene Music (Direct)"
@@ -5846,55 +5849,28 @@ mod tests {
         let offline = obs_state(false);
         let online = obs_state(true);
 
-        // Fresh first run: nothing done, Connect is next and neutral.
+        // Fresh first run: nothing done yet.
         let p = SetupProgress::new(&offline, AudioRoute::ObsPlugin, &missing, &listening);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Connect, false, StatusTone::Info),
-            "0 of 4 done \u{00b7} Next: Connect to OBS"
-        );
-        // Connected, default route unconfirmed: one done, Audio route is next.
+        assert_eq!(setup_summary(&p, false), "0 of 4 done");
+        // Connected, default route unconfirmed: one done.
         let p = SetupProgress::new(&online, AudioRoute::ObsPlugin, &missing, &listening);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Route, false, StatusTone::Info),
-            "1 of 4 done \u{00b7} Next: Audio route"
-        );
-        // Viewing the already-done Connect step reads as reviewing, not as next.
-        assert_eq!(
-            setup_summary(&p, WizardStep::Connect, false, StatusTone::Ok),
-            "1 of 4 done \u{00b7} Reviewing Connect to OBS"
-        );
-        // A warning/error step calls for attention regardless of its done mark.
-        let p = SetupProgress::new(&online, AudioRoute::ObsPlugin, &missing, &listening);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Plugin, true, StatusTone::Warn),
-            "2 of 4 done \u{00b7} Needs attention: Install the OBS plugin"
-        );
-        // Ready source: three done, Set up OBS source next.
+        assert_eq!(setup_summary(&p, false), "1 of 4 done");
+        // Route confirmed: two done (badge/panel name any warning, so the header stays short).
+        assert_eq!(setup_summary(&p, true), "2 of 4 done");
+        // Ready source: three done.
         let p = SetupProgress::new(&online, AudioRoute::ObsPlugin, &ready_install, &ready_link);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Source, false, StatusTone::Ok),
-            "3 of 4 done \u{00b7} Next: Set up OBS source"
-        );
-        // Failed source change: attention wording.
+        assert_eq!(setup_summary(&p, false), "3 of 4 done");
+        // Failed source change counts the same numbered progress.
         let failed = obs_with_setup(false, PLUGIN_SETUP_OK);
         let p = SetupProgress::new(&failed, AudioRoute::ObsPlugin, &ready_install, &ready_link);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Source, true, StatusTone::Error),
-            "3 of 4 done \u{00b7} Needs attention: Set up OBS source"
-        );
-        // Finished setup (viewed while editing a step): all set.
+        assert_eq!(setup_summary(&p, true), "3 of 4 done");
+        // Finished setup (viewed while editing a step) is complete.
         let done = obs_with_setup(true, PLUGIN_SETUP_OK);
         let p = SetupProgress::new(&done, AudioRoute::ObsPlugin, &ready_install, &ready_link);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Route, true, StatusTone::Info),
-            "4 of 4 done \u{00b7} All set"
-        );
+        assert_eq!(setup_summary(&p, true), "4 of 4 done");
         // VB-Cable counts three numbered steps; the plugin step is not part of the total.
         let p = SetupProgress::new(&online, AudioRoute::Cable, &missing, &listening);
-        assert_eq!(
-            setup_summary(&p, WizardStep::Source, false, StatusTone::Info),
-            "2 of 3 done \u{00b7} Next: Set up OBS source"
-        );
+        assert_eq!(setup_summary(&p, false), "2 of 3 done");
     }
 
     #[test]
@@ -5920,6 +5896,42 @@ mod tests {
         assert_eq!(
             plugin_tile_summary(Incompatible),
             ("Incompatible", StatusTone::Error)
+        );
+        // On the plugin route the pill merges the live handshake: connected + current reads
+        // "Connected" (never a second duplicate success line); a dropped handshake asks for a
+        // restart; VB-Cable keeps the plain install state.
+        let (ready_link, ready_install) = ready_plugin();
+        assert_eq!(
+            plugin_tile_status(&ready_link, &ready_install, AudioRoute::ObsPlugin),
+            ("Connected", StatusTone::Ok)
+        );
+        assert_eq!(
+            plugin_tile_status(&ready_link, &ready_install, AudioRoute::Cable),
+            ("Installed", StatusTone::Ok)
+        );
+        assert_eq!(
+            plugin_tile_status(
+                &link(PluginLinkState::Listening),
+                &ready_install,
+                AudioRoute::ObsPlugin
+            ),
+            ("Restart OBS", StatusTone::Warn)
+        );
+        assert_eq!(
+            plugin_tile_status(
+                &link(PluginLinkState::Incompatible),
+                &ready_install,
+                AudioRoute::ObsPlugin
+            ),
+            ("Incompatible", StatusTone::Error)
+        );
+        assert_eq!(
+            plugin_tile_status(
+                &link(PluginLinkState::Error),
+                &ready_install,
+                AudioRoute::ObsPlugin
+            ),
+            ("Link error", StatusTone::Error)
         );
 
         let idle_obs = ObsState {
