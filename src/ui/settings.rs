@@ -81,7 +81,10 @@ fn activate_tab(s: &mut AppState, tab: SettingsTab) {
     }
 }
 
-pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
+pub fn view(s: &AppState, _k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
+    // Settings uses its own kit with larger, more prominent buttons on every tab; the rest of
+    // the app keeps the compact app kit.
+    let k = &s.settings_kit;
     let mut nav = col()
         .key("settings-nav")
         .role("tablist")
@@ -111,7 +114,7 @@ pub fn view(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .h(Heights::ROW)
+            .h(Heights::SETTINGS_NAV_ROW)
             .px(Space::MD)
             .gap(Space::MD)
             .center_y()

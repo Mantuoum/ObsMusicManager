@@ -211,7 +211,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             .child(
                 Button::new("Refresh devices")
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .icon(&widgets::REFRESH)
                     .on_press(|s: &mut AppState| spawn_devices(s))
                     .build(k)

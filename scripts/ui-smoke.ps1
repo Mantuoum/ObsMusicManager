@@ -94,7 +94,7 @@ $scenes = @(
         Visible = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte', 'theme-import', 'theme-reload', 'settings-library-view', 'settings-playlist-view', 'settings-item-scale')
         SameRow = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte')
         Fit1280 = @('theme-card-graphite', 'theme-card-latte', 'theme-reload', 'appearance-views-card', 'appearance-window-card', 'set-start-minimized')
-        MinHeight = @{ 'theme-import' = 24; 'theme-template' = 24; 'theme-reload' = 24 }
+        MinHeight = @{ 'theme-import' = 32; 'theme-template' = 32; 'theme-reload' = 32 }
         AnyNotText = @('panel-deep', 'card_hover', 'accent_soft', 'Import a theme JSON file into config/themes using the same palette tokens', 'How items are laid out in the Library and Scene Playlist panels')
     },
     @{
@@ -103,7 +103,7 @@ $scenes = @(
         Absent = @('theme-delete-graphite', 'theme-delete-latte', 'theme-card-ocean-custom', 'theme-use-ocean-custom')
         SameRow = @('theme-card-graphite', 'theme-card-macchiato', 'theme-card-mocha', 'theme-card-frappe', 'theme-card-latte')
         AnyText = @('Ocean Custom', 'Active')
-        MinHeight = @{ 'theme-delete-ocean-custom' = 24 }
+        MinHeight = @{ 'theme-delete-ocean-custom' = 32 }
     },
     @{
         Scene = 'demo-offline'
@@ -128,7 +128,7 @@ $scenes = @(
             'settings-preview-volume-label' = @('50%')
         }
         AnyText = @('Music volume')
-        MinHeight = @{ 'audio-refresh-devices' = 24 }
+        MinHeight = @{ 'audio-refresh-devices' = 32 }
         AnyNotText = @('How the routing works', 'Applies to the VB-Cable audio route only')
     },
     @{
@@ -142,244 +142,331 @@ $scenes = @(
             'audio-engine-line' = @('OBS source plugin (direct)')
         }
         NotText = @{ 'audio-engine-line' = @('CABLE Input') }
-        MinHeight = @{ 'audio-refresh-devices' = 24 }
+        MinHeight = @{ 'audio-refresh-devices' = 32 }
         AnyNotText = @('How the routing works', 'Current audio route: OBS plugin')
     },
     @{
-        Scene = 'demo-settings'
-        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-status-card', 'obs-status', 'obs-setup-source', 'obs-remove-source', 'obs-connection-card', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-save', 'obs-audio-route-card', 'obs-route-cable', 'obs-route-plugin', 'obs-plugin-link-card', 'obs-plugin-link-state', 'obs-plugin-install-card', 'obs-plugin-install', 'obs-plugin-state', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-clear-folder', 'obs-error', 'obs-connection-toggle', 'obs-setup-message', 'obs-plugin-link-detail', 'obs-plugin-detail')
-        Disabled = @('obs-setup-source', 'obs-remove-source', 'obs-refresh-scenes')
-        Visible = @('obs-plugin-install', 'obs-plugin-state', 'obs-plugin-link-state', 'obs-setup-source', 'obs-remove-source', 'obs-route-cable', 'obs-route-plugin')
-        Fit1280 = @('obs-connection-card', 'obs-host', 'obs-port', 'obs-save')
-        Above = @{
-            'obs-plugin-install' = 'obs-connection-card'
-            'obs-audio-route-card' = 'obs-plugin-install'
-        }
-        Checked = @{
-            'obs-route-plugin' = $true
-            'obs-route-cable' = $false
-        }
-        Label = @{
-            'obs-route-plugin' = @('default')
-            'obs-route-cable' = @('VB-Cable')
-            'obs-plugin-install' = @('Install plugin')
-        }
-        Text = @{
-            'obs-status' = @('Not connected')
-            'obs-plugin-state' = @('Plugin not installed')
-            'obs-plugin-link-state' = @('Plugin not installed')
-            'obs-plugin-obs-note' = @('writes the plugin files')
-        }
-        NotText = @{ 'obs-status' = @('Connected') }
-        AnyNotText = @('VB-Cable (default)', 'How to connect OBS', 'VB-Cable is the default', 'OBS plugin (direct) (default)')
-        MinHeight = @{ 'obs-plugin-install' = 24; 'obs-setup-source' = 24; 'obs-remove-source' = 24; 'obs-save' = 24 }
-        Help = @{
-            'obs-setup-source' = @('OBS is offline')
-            'obs-remove-source' = @('OBS is offline')
-        }
+        Scene = 'demo-wizard-connect'
+        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-wizard', 'obs-wizard-stepper', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-wizard-fields', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-connect-save', 'obs-connect-tip', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-connect-error', 'obs-status', 'obs-error', 'obs-route-plugin', 'obs-route-cable', 'obs-plugin-install', 'obs-plugin-state', 'obs-setup-source', 'obs-remove-source', 'obs-setup-message', 'obs-done-card', 'obs-edit-setup', 'obs-fields-body')
+        Disabled = @('obs-wizard-back', 'obs-wizard-next')
+        Visible = @('obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-connect-save', 'obs-connect-tip', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Label = @{ 'obs-wizard-step-connect' = @('Step 1 of 4', 'Connect', 'current step'); 'obs-wizard-step-route' = @('Step 2 of 4', 'not done'); 'obs-wizard-step-plugin' = @('Step 3 of 4', 'not done'); 'obs-wizard-step-done' = @('Done', 'finish the steps first'); 'obs-connect-save' = @('Save & Connect'); 'obs-wizard-next' = @('Continue'); 'obs-wizard-back' = @('Back') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 1 of 4'); 'obs-wizard-title' = @('Connect to OBS'); 'obs-wizard-desc' = @('WebSocket server'); 'obs-connect-tip' = @('WebSocket Server Settings'); 'obs-wizard-helper' = @('Connect to OBS to continue') }
+        NotText = @{ 'obs-wizard-title' = @('Connected') }
+        AnyText = @('In OBS: Tools')
+        AnyNotText = @('OBS plugin (direct) (default)', 'VB-Cable (default)', 'Install details')
+        MinHeight = @{ 'obs-connect-save' = 40; 'obs-wizard-back' = 36; 'obs-wizard-next' = 36; 'obs-wizard-step-connect' = 32; 'obs-wizard-step-route' = 32 }
         A11yNames = @{ 'obs-password' = 'OBS WebSocket password' }
         A11yDescendantRole = @{ 'obs-password' = 'password-input' }
+    },
+    @{
+        Scene = 'demo-settings'
+        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-wizard', 'obs-wizard-stepper', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-wizard-fields', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-connect-save', 'obs-connect-tip', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-connect-error', 'obs-status', 'obs-error', 'obs-route-plugin', 'obs-route-cable', 'obs-plugin-install', 'obs-plugin-state', 'obs-setup-source', 'obs-remove-source', 'obs-setup-message', 'obs-done-card', 'obs-edit-setup', 'obs-fields-body')
+        Disabled = @('obs-wizard-back', 'obs-wizard-next')
+        Visible = @('obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-connect-save', 'obs-connect-tip', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Label = @{ 'obs-wizard-step-connect' = @('Step 1 of 4', 'Connect', 'current step'); 'obs-wizard-step-route' = @('Step 2 of 4', 'not done'); 'obs-wizard-step-plugin' = @('Step 3 of 4', 'not done'); 'obs-wizard-step-done' = @('Done', 'finish the steps first'); 'obs-connect-save' = @('Save & Connect'); 'obs-wizard-next' = @('Continue'); 'obs-wizard-back' = @('Back') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 1 of 4'); 'obs-wizard-title' = @('Connect to OBS'); 'obs-wizard-desc' = @('WebSocket server'); 'obs-connect-tip' = @('WebSocket Server Settings'); 'obs-wizard-helper' = @('Connect to OBS to continue') }
+        NotText = @{ 'obs-wizard-title' = @('Connected') }
+        AnyText = @('In OBS: Tools')
+        AnyNotText = @('OBS plugin (direct) (default)', 'VB-Cable (default)', 'Install details')
+        MinHeight = @{ 'obs-connect-save' = 40; 'obs-wizard-back' = 36; 'obs-wizard-next' = 36; 'obs-wizard-step-connect' = 32; 'obs-wizard-step-route' = 32 }
+        A11yNames = @{ 'obs-password' = 'OBS WebSocket password' }
+        A11yDescendantRole = @{ 'obs-password' = 'password-input' }
+    },
+    @{
+        Scene = 'demo-wizard-route'
+        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-wizard', 'obs-wizard-stepper', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-audio-route-options', 'obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-back', 'obs-wizard-next')
+        Absent = @('obs-wizard-helper', 'obs-host', 'obs-connect-save', 'obs-connect-tip', 'obs-plugin-install', 'obs-plugin-state', 'obs-setup-source', 'obs-remove-source', 'obs-setup-message', 'obs-done-card', 'obs-edit-setup', 'obs-route-plugin-hint')
+        Visible = @('obs-wizard', 'obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-back', 'obs-wizard-next')
+        Fit1280 = @('obs-route-cable', 'obs-wizard-back')
+        Focusable = @('obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source')
+        Checked = @{ 'obs-route-plugin' = $true; 'obs-route-cable' = $false }
+        Label = @{ 'obs-wizard-step-route' = @('Step 2 of 4', 'current step'); 'obs-wizard-step-connect' = @('Step 1 of 4', 'done'); 'obs-route-plugin' = @('OBS plugin (direct)', 'default'); 'obs-route-cable' = @('VB-Cable'); 'obs-wizard-next' = @('Continue'); 'obs-wizard-back' = @('Back') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 2 of 4'); 'obs-wizard-title' = @('Choose how audio reaches OBS'); 'obs-route-next-hint' = @('Next: install the bundled OBS plugin.') }
+        AnyNotText = @('VB-Cable (default)', 'OBS plugin (direct) (default)', 'Waiting for OBS plugin')
+        MinHeight = @{ 'obs-route-plugin' = 96; 'obs-route-cable' = 96; 'obs-wizard-next' = 36; 'obs-wizard-back' = 36; 'obs-wizard-step-route' = 32 }
+        A11yRoles = @('radio-button')
     },
     @{
         Scene = 'demo-settings-obs'
-        Keys = @('settings-tab-obs', 'settings-obs', 'obs-status', 'obs-connection-toggle', 'obs-setup-source', 'obs-remove-source', 'obs-audio-route-card', 'obs-route-cable', 'obs-route-plugin', 'obs-plugin-link-card', 'obs-plugin-link-state', 'obs-plugin-install-card', 'obs-plugin-state', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-choose-folder', 'obs-plugin-obs-row-0', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-link-detail', 'obs-plugin-link-stats', 'obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-clear-folder', 'obs-host', 'obs-route-plugin-hint')
-        Disabled = @('obs-plugin-uninstall')
-        Visible = @('obs-setup-source', 'obs-remove-source', 'obs-route-plugin', 'obs-route-cable', 'obs-plugin-link-state', 'obs-plugin-install', 'obs-plugin-obs-note')
-        Checked = @{
-            'obs-route-plugin' = $true
-            'obs-route-cable' = $false
-        }
-        Label = @{
-            'obs-route-plugin' = @('default')
-            'obs-route-cable' = @('VB-Cable')
-            'obs-connection-toggle' = @('127.0.0.1:4455')
-            'obs-plugin-install' = @('Install plugin')
-        }
-        Text = @{
-            'obs-plugin-obs-note' = @('Install plugin will close and reopen OBS')
-            'obs-plugin-state' = @('Plugin not installed')
-            'obs-plugin-link-state' = @('Plugin not installed')
-        }
-        NotText = @{ 'obs-plugin-obs-note' = @('stages the plugin') }
-        AnyText = @('Bundled v0.1.0')
-        AnyNotText = @('Bundled plugin v0.1.0', 'GPL-2.0-or-later, protocol 1', 'VB-Cable (default)', 'How to connect OBS', 'OBS plugin (direct) (default)')
-        MinHeight = @{ 'obs-plugin-install' = 24; 'obs-plugin-uninstall' = 24; 'obs-setup-source' = 24; 'obs-remove-source' = 24; 'obs-refresh-scenes' = 24 }
-        Focusable = @('obs-connection-toggle')
-        A11yDescendantRole = @{ 'obs-connection-toggle' = 'button' }
+        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-wizard', 'obs-wizard-stepper', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-audio-route-options', 'obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-back', 'obs-wizard-next')
+        Absent = @('obs-wizard-helper', 'obs-host', 'obs-connect-save', 'obs-connect-tip', 'obs-plugin-install', 'obs-plugin-state', 'obs-setup-source', 'obs-remove-source', 'obs-setup-message', 'obs-done-card', 'obs-edit-setup', 'obs-route-plugin-hint')
+        Visible = @('obs-wizard', 'obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-back', 'obs-wizard-next')
+        Fit1280 = @('obs-route-cable', 'obs-wizard-back')
+        Focusable = @('obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source')
+        Checked = @{ 'obs-route-plugin' = $true; 'obs-route-cable' = $false }
+        Label = @{ 'obs-wizard-step-route' = @('Step 2 of 4', 'current step'); 'obs-wizard-step-connect' = @('Step 1 of 4', 'done'); 'obs-route-plugin' = @('OBS plugin (direct)', 'default'); 'obs-route-cable' = @('VB-Cable'); 'obs-wizard-next' = @('Continue'); 'obs-wizard-back' = @('Back') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 2 of 4'); 'obs-wizard-title' = @('Choose how audio reaches OBS'); 'obs-route-next-hint' = @('Next: install the bundled OBS plugin.') }
+        AnyNotText = @('VB-Cable (default)', 'OBS plugin (direct) (default)', 'Waiting for OBS plugin')
+        MinHeight = @{ 'obs-route-plugin' = 96; 'obs-route-cable' = 96; 'obs-wizard-next' = 36; 'obs-wizard-back' = 36; 'obs-wizard-step-route' = 32 }
+        A11yRoles = @('radio-button')
     },
     @{
-        Scene = 'demo-settings-cable'
-        Keys = @('settings-tab-obs', 'settings-obs', 'obs-status', 'obs-connection-toggle', 'obs-setup-source', 'obs-remove-source', 'obs-audio-route-card', 'obs-route-cable', 'obs-route-plugin', 'obs-route-plugin-hint', 'obs-plugin-install-card', 'obs-plugin-install', 'obs-plugin-state', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-link-card', 'obs-plugin-link-state', 'obs-plugin-link-detail', 'obs-plugin-link-stats', 'obs-host')
-        Visible = @('obs-route-plugin', 'obs-route-cable', 'obs-route-plugin-hint', 'obs-setup-source', 'obs-remove-source', 'obs-plugin-install')
-        Fit1280 = @('obs-connection-toggle')
-        Checked = @{
-            'obs-route-cable' = $true
-            'obs-route-plugin' = $false
-        }
-        Text = @{
-            'obs-status' = @('Connected to OBS (WebSocket 5.5.0)')
-            'obs-route-plugin-hint' = @('needs the bundled OBS plugin')
-            'obs-plugin-state' = @('Plugin not installed')
-        }
-        AnyNotText = @('VB-Cable (default)', 'OBS plugin (direct) (default)', 'Waiting for OBS plugin', 'How to connect OBS')
-        MinHeight = @{ 'obs-plugin-install' = 24; 'obs-setup-source' = 24; 'obs-remove-source' = 24 }
+        Scene = 'demo-wizard-route-cable'
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-back', 'obs-wizard-next')
+        Absent = @('obs-wizard-step-plugin', 'obs-plugin-install', 'obs-setup-source', 'obs-wizard-helper')
+        Visible = @('obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-next')
+        Checked = @{ 'obs-route-cable' = $true; 'obs-route-plugin' = $false }
+        Label = @{ 'obs-wizard-step-route' = @('Step 2 of 3', 'current step'); 'obs-wizard-step-source' = @('Step 3 of 3', 'not done'); 'obs-route-cable' = @('VB-Cable') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 2 of 3'); 'obs-route-next-hint' = @('Next: add the VB-Cable source to every scene.') }
+        MinHeight = @{ 'obs-route-plugin' = 96; 'obs-route-cable' = 96; 'obs-wizard-next' = 36 }
+        A11yRoles = @('radio-button')
     },
     @{
-        Scene = 'demo-settings-obs-expanded'
-        Keys = @('settings-tab-obs', 'obs-connection-toggle', 'obs-fields-body', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-save')
-        Absent = @()
-        Fit1280 = @('obs-save', 'obs-connection-toggle')
-        MinHeight = @{ 'obs-save' = 24; 'obs-connection-toggle' = 24 }
-        A11yNames = @{ 'obs-password' = 'OBS WebSocket password' }
-        A11yDescendantRole = @{ 'obs-password' = 'password-input' }
+        Scene = 'demo-wizard-install'
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-plugin-state-row', 'obs-plugin-state', 'obs-plugin-bundled', 'obs-plugin-actions', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-plugin-details', 'obs-plugin-targets', 'obs-plugin-target-0', 'obs-plugin-obs-list', 'obs-plugin-obs-row-0', 'obs-plugin-choose-folder', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-link-state', 'obs-plugin-uninstall', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-detail', 'obs-setup-source', 'obs-remove-source', 'obs-route-plugin', 'obs-done-card', 'obs-plugin-details-toggle', 'obs-plugin-clear-folder')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-plugin-state', 'obs-plugin-bundled', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Fit1280 = @('obs-plugin-choose-folder', 'obs-plugin-target-0', 'obs-plugin-obs-row-0')
+        Label = @{ 'obs-wizard-step-plugin' = @('Step 3 of 4', 'current step'); 'obs-wizard-step-route' = @('Step 2 of 4', 'done'); 'obs-wizard-step-connect' = @('Step 1 of 4', 'done'); 'obs-wizard-step-source' = @('Step 4 of 4', 'not done'); 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 3 of 4'); 'obs-wizard-title' = @('Install the OBS plugin'); 'obs-plugin-state' = @('Plugin not installed'); 'obs-plugin-bundled' = @('Bundled v0.1.0'); 'obs-plugin-obs-note' = @('Install plugin will close and reopen OBS'); 'obs-wizard-helper' = @('Install the plugin to continue') }
+        AnyText = @('Install details')
+        AnyNotText = @('GPL-2.0-or-later, protocol 1', 'VB-Cable (default)', 'How to connect OBS')
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-plugin-choose-folder' = 32; 'obs-wizard-next' = 36; 'obs-wizard-back' = 36 }
+    },
+    @{
+        Scene = 'demo-wizard-source'
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-source-ready-row', 'obs-source-ready', 'obs-wizard-actions', 'obs-setup-source', 'obs-source-note', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper', 'obs-source-manage', 'obs-source-name', 'obs-remove-source')
+        Absent = @('obs-setup-message', 'obs-done-card', 'obs-edit-setup', 'obs-manage-title', 'obs-plugin-install', 'obs-plugin-state', 'obs-plugin-link-state', 'obs-status')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-source-ready', 'obs-setup-source', 'obs-source-note', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper', 'obs-remove-source', 'obs-source-name')
+        Fit1280 = @('obs-remove-source', 'obs-setup-source')
+        Label = @{ 'obs-wizard-step-source' = @('Step 4 of 4', 'current step'); 'obs-wizard-step-plugin' = @('Step 3 of 4', 'done'); 'obs-setup-source' = @('Set up OBS source'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-wizard-next' = @('Finish') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 4 of 4'); 'obs-wizard-title' = @('Set up the music source'); 'obs-wizard-desc' = @('Scene Music (Direct)', 'monitoring off'); 'obs-source-ready' = @('Ready to add the source to every scene.'); 'obs-source-name' = @('Scene Music (Direct)'); 'obs-wizard-helper' = @('Set up the source to finish') }
+        Help = @{ 'obs-setup-source' = @('create or reuse the source', 'add it to every scene') }
+        MinHeight = @{ 'obs-setup-source' = 40; 'obs-remove-source' = 32; 'obs-wizard-next' = 36; 'obs-wizard-back' = 36 }
     },
     @{
         Scene = 'demo-plugin-connected'
-        Keys = @('settings-tab-obs', 'obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-install', 'obs-plugin-obs-row-0', 'obs-setup-source', 'obs-remove-source')
-        Absent = @('obs-plugin-link-stats', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note')
-        Label = @{ 'obs-plugin-install' = @('Reinstall plugin') }
-        Text = @{
-            'obs-plugin-state' = @('Plugin installed and current')
-            'obs-plugin-link-state' = @('Plugin connected (v0.1.0)')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-source-ready-row', 'obs-source-ready', 'obs-wizard-actions', 'obs-setup-source', 'obs-source-note', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper', 'obs-source-manage', 'obs-source-name', 'obs-remove-source')
+        Absent = @('obs-setup-message', 'obs-done-card', 'obs-edit-setup', 'obs-manage-title', 'obs-plugin-install', 'obs-plugin-state', 'obs-plugin-link-state', 'obs-status')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-source-ready', 'obs-setup-source', 'obs-source-note', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper', 'obs-remove-source', 'obs-source-name')
+        Fit1280 = @('obs-remove-source', 'obs-setup-source')
+        Label = @{ 'obs-wizard-step-source' = @('Step 4 of 4', 'current step'); 'obs-wizard-step-plugin' = @('Step 3 of 4', 'done'); 'obs-setup-source' = @('Set up OBS source'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-wizard-next' = @('Finish') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 4 of 4'); 'obs-wizard-title' = @('Set up the music source'); 'obs-wizard-desc' = @('Scene Music (Direct)', 'monitoring off'); 'obs-source-ready' = @('Ready to add the source to every scene.'); 'obs-source-name' = @('Scene Music (Direct)'); 'obs-wizard-helper' = @('Set up the source to finish') }
+        Help = @{ 'obs-setup-source' = @('create or reuse the source', 'add it to every scene') }
+        MinHeight = @{ 'obs-setup-source' = 40; 'obs-remove-source' = 32; 'obs-wizard-next' = 36; 'obs-wizard-back' = 36 }
+    },
+    @{
+        Scene = 'demo-wizard-cable-source'
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-source-ready', 'obs-setup-source', 'obs-source-note', 'obs-remove-source', 'obs-source-name', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-wizard-step-plugin', 'obs-plugin-install', 'obs-plugin-state', 'obs-plugin-link-state', 'obs-route-plugin', 'obs-route-cable', 'obs-setup-message', 'obs-done-card')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-source-ready', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Label = @{ 'obs-wizard-step-source' = @('Step 3 of 3', 'current step'); 'obs-wizard-step-route' = @('Step 2 of 3', 'done'); 'obs-wizard-step-done' = @('Done', 'finish the steps first'); 'obs-setup-source' = @('Set up OBS source'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-wizard-next' = @('Finish') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 3 of 3'); 'obs-wizard-title' = @('Set up the music source'); 'obs-wizard-desc' = @('Audio Input Capture', 'CABLE Output'); 'obs-source-ready' = @('Ready to add the source to every scene.'); 'obs-source-name' = @('Scene Music'); 'obs-wizard-helper' = @('Set up the source to finish') }
+        MinHeight = @{ 'obs-setup-source' = 40; 'obs-remove-source' = 32; 'obs-wizard-next' = 36 }
+    },
+    @{
+        Scene = 'demo-settings-cable'
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-wizard-title', 'obs-wizard-desc', 'obs-source-ready', 'obs-setup-source', 'obs-source-note', 'obs-remove-source', 'obs-source-name', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-wizard-step-plugin', 'obs-plugin-install', 'obs-plugin-state', 'obs-plugin-link-state', 'obs-route-plugin', 'obs-route-cable', 'obs-setup-message', 'obs-done-card')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-source-ready', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Label = @{ 'obs-wizard-step-source' = @('Step 3 of 3', 'current step'); 'obs-wizard-step-route' = @('Step 2 of 3', 'done'); 'obs-wizard-step-done' = @('Done', 'finish the steps first'); 'obs-setup-source' = @('Set up OBS source'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-wizard-next' = @('Finish') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 3 of 3'); 'obs-wizard-title' = @('Set up the music source'); 'obs-wizard-desc' = @('Audio Input Capture', 'CABLE Output'); 'obs-source-ready' = @('Ready to add the source to every scene.'); 'obs-source-name' = @('Scene Music'); 'obs-wizard-helper' = @('Set up the source to finish') }
+        MinHeight = @{ 'obs-setup-source' = 40; 'obs-remove-source' = 32; 'obs-wizard-next' = 36 }
+    },
+    @{
+        Scene = 'demo-wizard-done'
+        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-done-card', 'obs-done-title', 'obs-done-summary', 'obs-setup-message', 'obs-edit-setup', 'obs-manage-title', 'obs-status-card', 'obs-status', 'obs-reconnect', 'obs-refresh-scenes', 'obs-connection-card', 'obs-connection-toggle', 'obs-save', 'obs-audio-route-card', 'obs-route-plugin', 'obs-route-cable', 'obs-source-card', 'obs-source-name', 'obs-setup-source', 'obs-remove-source', 'obs-plugin-install-card', 'obs-plugin-link-row', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-details-toggle')
+        Absent = @('obs-wizard', 'obs-wizard-step-connect', 'obs-fields-body', 'obs-route-plugin-hint', 'obs-plugin-restart-obs', 'obs-error', 'obs-plugin-target-0', 'obs-plugin-choose-folder', 'obs-connect-save', 'obs-wizard-back', 'obs-wizard-next')
+        Visible = @('obs-done-card', 'obs-done-title', 'obs-edit-setup', 'obs-setup-message', 'obs-status-card', 'obs-connection-toggle', 'obs-audio-route-card', 'obs-route-plugin', 'obs-route-cable', 'obs-source-card', 'obs-setup-source', 'obs-remove-source')
+        Fit1280 = @('obs-plugin-install-card', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-details-toggle', 'obs-plugin-link-state', 'obs-edit-setup', 'obs-setup-source', 'obs-remove-source', 'obs-connection-toggle', 'obs-save')
+        Focusable = @('obs-connection-toggle', 'obs-plugin-details-toggle', 'obs-edit-setup')
+        Checked = @{ 'obs-route-plugin' = $true; 'obs-route-cable' = $false }
+        Label = @{ 'obs-edit-setup' = @('Edit setup'); 'obs-route-plugin' = @('OBS plugin (direct)', 'default'); 'obs-connection-toggle' = @('127.0.0.1:4455'); 'obs-plugin-install' = @('Reinstall plugin'); 'obs-plugin-uninstall' = @('Uninstall plugin'); 'obs-setup-source' = @('Set up OBS source'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-plugin-details-toggle' = @('Show install details') }
+        Text = @{ 'obs-done-title' = @('set up'); 'obs-done-summary' = @('OBS plugin (direct)', 'Plugin connected (v0.1.0)', 'Connected to OBS (WebSocket 5.5.0)'); 'obs-setup-message' = @('Plugin source ''Scene Music (Direct)''', 'added to 2 scenes'); 'obs-status' = @('Connected to OBS (WebSocket 5.5.0)'); 'obs-plugin-link-state' = @('Plugin connected (v0.1.0)'); 'obs-plugin-state' = @('Plugin installed and current'); 'obs-source-name' = @('Scene Music (Direct)') }
         NotText = @{ 'obs-plugin-link-state' = @('audio route', 'VB-Cable') }
+        AnyNotText = @('Could not remove the OBS source')
+        MinHeight = @{ 'obs-edit-setup' = 32; 'obs-setup-source' = 32; 'obs-remove-source' = 32; 'obs-reconnect' = 32; 'obs-refresh-scenes' = 32; 'obs-save' = 32; 'obs-plugin-install' = 32; 'obs-plugin-uninstall' = 32; 'obs-connection-toggle' = 32; 'obs-plugin-details-toggle' = 28 }
+        A11yDescendantRole = @{ 'obs-connection-toggle' = 'button' }
+    },
+    @{
+        Scene = 'demo-setup-message'
+        Keys = @('settings-tab-obs', 'settings-open-help', 'settings-obs', 'obs-done-card', 'obs-done-title', 'obs-done-summary', 'obs-setup-message', 'obs-edit-setup', 'obs-manage-title', 'obs-status-card', 'obs-status', 'obs-reconnect', 'obs-refresh-scenes', 'obs-connection-card', 'obs-connection-toggle', 'obs-save', 'obs-audio-route-card', 'obs-route-plugin', 'obs-route-cable', 'obs-source-card', 'obs-source-name', 'obs-setup-source', 'obs-remove-source', 'obs-plugin-install-card', 'obs-plugin-link-row', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-details-toggle')
+        Absent = @('obs-wizard', 'obs-wizard-step-connect', 'obs-fields-body', 'obs-route-plugin-hint', 'obs-plugin-restart-obs', 'obs-error', 'obs-plugin-target-0', 'obs-plugin-choose-folder', 'obs-connect-save', 'obs-wizard-back', 'obs-wizard-next')
+        Visible = @('obs-done-card', 'obs-done-title', 'obs-edit-setup', 'obs-setup-message', 'obs-status-card', 'obs-connection-toggle', 'obs-audio-route-card', 'obs-route-plugin', 'obs-route-cable', 'obs-source-card', 'obs-setup-source', 'obs-remove-source')
+        Fit1280 = @('obs-plugin-install-card', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-details-toggle', 'obs-plugin-link-state', 'obs-edit-setup', 'obs-setup-source', 'obs-remove-source', 'obs-connection-toggle', 'obs-save')
+        Focusable = @('obs-connection-toggle', 'obs-plugin-details-toggle', 'obs-edit-setup')
+        Checked = @{ 'obs-route-plugin' = $true; 'obs-route-cable' = $false }
+        Label = @{ 'obs-edit-setup' = @('Edit setup'); 'obs-route-plugin' = @('OBS plugin (direct)', 'default'); 'obs-connection-toggle' = @('127.0.0.1:4455'); 'obs-plugin-install' = @('Reinstall plugin'); 'obs-plugin-uninstall' = @('Uninstall plugin'); 'obs-setup-source' = @('Set up OBS source'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-plugin-details-toggle' = @('Show install details') }
+        Text = @{ 'obs-done-title' = @('set up'); 'obs-done-summary' = @('OBS plugin (direct)', 'Plugin connected (v0.1.0)', 'Connected to OBS (WebSocket 5.5.0)'); 'obs-setup-message' = @('Plugin source ''Scene Music (Direct)''', 'added to 2 scenes'); 'obs-status' = @('Connected to OBS (WebSocket 5.5.0)'); 'obs-plugin-link-state' = @('Plugin connected (v0.1.0)'); 'obs-plugin-state' = @('Plugin installed and current'); 'obs-source-name' = @('Scene Music (Direct)') }
+        NotText = @{ 'obs-plugin-link-state' = @('audio route', 'VB-Cable') }
+        AnyNotText = @('Could not remove the OBS source')
+        MinHeight = @{ 'obs-edit-setup' = 32; 'obs-setup-source' = 32; 'obs-remove-source' = 32; 'obs-reconnect' = 32; 'obs-refresh-scenes' = 32; 'obs-save' = 32; 'obs-plugin-install' = 32; 'obs-plugin-uninstall' = 32; 'obs-connection-toggle' = 32; 'obs-plugin-details-toggle' = 28 }
+        A11yDescendantRole = @{ 'obs-connection-toggle' = 'button' }
+    },
+    @{
+        Scene = 'demo-wizard-cable-done'
+        Keys = @('settings-tab-obs', 'obs-done-card', 'obs-done-title', 'obs-done-summary', 'obs-setup-message', 'obs-edit-setup', 'obs-status-card', 'obs-audio-route-card', 'obs-route-plugin', 'obs-route-cable', 'obs-route-plugin-hint', 'obs-source-card', 'obs-source-name', 'obs-setup-source', 'obs-remove-source', 'obs-plugin-install-card', 'obs-plugin-state', 'obs-plugin-install', 'obs-plugin-uninstall')
+        Absent = @('obs-wizard', 'obs-plugin-link-row', 'obs-plugin-link-state', 'obs-fields-body')
+        Visible = @('obs-done-card', 'obs-edit-setup', 'obs-setup-message', 'obs-route-cable', 'obs-source-card', 'obs-setup-source', 'obs-remove-source')
+        Fit1280 = @('obs-plugin-install-card', 'obs-plugin-install', 'obs-plugin-uninstall')
+        Checked = @{ 'obs-route-cable' = $true; 'obs-route-plugin' = $false }
+        Label = @{ 'obs-route-cable' = @('VB-Cable'); 'obs-edit-setup' = @('Edit setup') }
+        Text = @{ 'obs-done-summary' = @('VB-Cable', 'Connected to OBS (WebSocket 5.5.0)'); 'obs-setup-message' = @('Created ''Scene Music''', 'CABLE Output'); 'obs-route-plugin-hint' = @('needs the bundled OBS plugin'); 'obs-source-name' = @('Scene Music', 'VB-Cable') }
+        MinHeight = @{ 'obs-edit-setup' = 32; 'obs-setup-source' = 32; 'obs-remove-source' = 32 }
+    },
+    @{
+        Scene = 'demo-wizard-edit'
+        Keys = @('obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-wizard-step-done', 'obs-wizard-kicker', 'obs-route-plugin', 'obs-route-cable', 'obs-route-next-hint', 'obs-wizard-back', 'obs-wizard-next')
+        Absent = @('obs-done-card', 'obs-edit-setup', 'obs-manage-title', 'obs-wizard-helper')
+        Visible = @('obs-route-plugin', 'obs-route-cable', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-step-done')
+        Focusable = @('obs-wizard-step-done')
+        Checked = @{ 'obs-route-plugin' = $true; 'obs-route-cable' = $false }
+        Label = @{ 'obs-wizard-step-done' = @('Done', 'setup complete'); 'obs-wizard-step-route' = @('Step 2 of 4', 'done', 'current step'); 'obs-wizard-step-source' = @('Step 4 of 4', 'done'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 2 of 4'); 'obs-wizard-title' = @('Choose how audio reaches OBS') }
+        Help = @{ 'obs-wizard-next' = @('Continue to Install plugin'); 'obs-wizard-step-done' = @('Back to the setup summary') }
+        MinHeight = @{ 'obs-route-plugin' = 96; 'obs-route-cable' = 96; 'obs-wizard-back' = 36; 'obs-wizard-next' = 36; 'obs-wizard-step-done' = 32 }
+    },
+    @{
+        Scene = 'demo-wizard-done-details'
+        Keys = @('obs-done-card', 'obs-plugin-install-card', 'obs-plugin-details-toggle', 'obs-plugin-details', 'obs-plugin-targets', 'obs-plugin-target-0', 'obs-plugin-obs-list', 'obs-plugin-obs-row-0', 'obs-plugin-choose-folder')
+        Absent = @('obs-wizard')
+        Fit1280 = @('obs-plugin-details-toggle', 'obs-plugin-target-0')
+        Label = @{ 'obs-plugin-details-toggle' = @('Hide install details') }
+        AnyText = @('C:\ProgramData\obs-studio\plugins\obs-music-manager', 'OBS installations')
+    },
+    @{
+        Scene = 'demo-wizard-connect-error'
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-connect-error', 'obs-connect-error-row', 'obs-host-port-row', 'obs-port', 'obs-connect-save', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-setup-source', 'obs-plugin-install', 'obs-done-card')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-connect-error', 'obs-port', 'obs-connect-save', 'obs-wizard-next')
+        Label = @{ 'obs-connect-save' = @('Save & Connect') }
+        Text = @{ 'obs-connect-error' = @('Port must be a number from 1 to 65535'); 'obs-wizard-helper' = @('Connect to OBS to continue') }
+        MinHeight = @{ 'obs-connect-save' = 40; 'obs-wizard-next' = 36 }
+        A11yNames = @{ 'obs-password' = 'OBS WebSocket password' }
+    },
+    @{
+        Scene = 'demo-wizard-source-offline'
+        Keys = @('obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-route', 'obs-wizard-step-plugin', 'obs-wizard-step-source', 'obs-source-ready', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-setup-message', 'obs-done-card', 'obs-plugin-install')
+        Disabled = @('obs-setup-source', 'obs-remove-source', 'obs-wizard-next')
+        Visible = @('obs-source-ready', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-next', 'obs-wizard-helper')
+        Label = @{ 'obs-wizard-step-source' = @('Step 4 of 4', 'current step'); 'obs-wizard-step-connect' = @('Step 1 of 4', 'not done'); 'obs-remove-source' = @('Remove source from all scenes'); 'obs-wizard-next' = @('Finish') }
+        Text = @{ 'obs-wizard-kicker' = @('Step 4 of 4'); 'obs-source-ready' = @('OBS is offline', 'connect to OBS on step 1 first'); 'obs-wizard-helper' = @('Connect to OBS first') }
+        Help = @{ 'obs-setup-source' = @('OBS is offline'); 'obs-remove-source' = @('OBS is offline') }
+        MinHeight = @{ 'obs-setup-source' = 40; 'obs-remove-source' = 32; 'obs-wizard-next' = 36 }
+    },
+    @{
+        Scene = 'demo-settings-obs-expanded'
+        Keys = @('settings-tab-obs', 'settings-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-status', 'obs-reconnect', 'obs-refresh-scenes', 'obs-connection-card', 'obs-connection-toggle', 'obs-fields-body', 'obs-host', 'obs-port', 'obs-password', 'obs-source', 'obs-save', 'obs-wizard-back', 'obs-wizard-next')
+        Absent = @('obs-error', 'obs-connect-save', 'obs-status-card')
+        Visible = @('obs-status', 'obs-connection-toggle', 'obs-host', 'obs-port', 'obs-source', 'obs-save', 'obs-wizard-next', 'obs-wizard-back')
+        Fit1280 = @('obs-save', 'obs-connection-toggle', 'obs-wizard-next')
+        Label = @{ 'obs-wizard-step-connect' = @('Step 1 of 4', 'done', 'current step'); 'obs-connection-toggle' = @('127.0.0.1:4455'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-status' = @('Connected to OBS (WebSocket 5.5.0)'); 'obs-wizard-title' = @('OBS is connected') }
+        MinHeight = @{ 'obs-save' = 32; 'obs-connection-toggle' = 32; 'obs-reconnect' = 32; 'obs-refresh-scenes' = 32; 'obs-wizard-next' = 36; 'obs-wizard-back' = 36 }
+        A11yNames = @{ 'obs-password' = 'OBS WebSocket password' }
+        A11yDescendantRole = @{ 'obs-password' = 'password-input'; 'obs-connection-toggle' = 'button' }
     },
     @{
         Scene = 'demo-plugin-upgrade'
-        Keys = @('obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-restart-obs', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-detail', 'obs-plugin-pending')
-        Disabled = @('obs-plugin-install')
-        Label = @{ 'obs-plugin-install' = @('Update plugin'); 'obs-plugin-restart-obs' = @('Restart OBS now') }
-        Text = @{
-            'obs-plugin-link-state' = @('upgrade staged')
-            'obs-plugin-state' = @('Restart OBS to finish updating')
-            'obs-plugin-obs-note' = @('Restart OBS now', 'close and reopen OBS')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-actions', 'obs-plugin-restart-obs', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-plugin-details', 'obs-wizard-back', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-detail', 'obs-plugin-pending', 'obs-plugin-uninstall', 'obs-plugin-details-toggle')
+        Disabled = @('obs-plugin-install', 'obs-wizard-next')
+        Visible = @('obs-plugin-state', 'obs-plugin-link-state', 'obs-plugin-restart-obs', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-wizard-next')
+        Focusable = @('obs-wizard-step-plugin')
+        Label = @{ 'obs-plugin-install' = @('Update plugin'); 'obs-plugin-restart-obs' = @('Restart OBS now'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-link-state' = @('older than v0.1.0', 'upgrade staged'); 'obs-plugin-state' = @('Restart OBS to finish updating'); 'obs-plugin-obs-note' = @('Restart OBS now', 'close and reopen OBS'); 'obs-wizard-helper' = @('Restart OBS to finish the plugin setup') }
         NotText = @{ 'obs-plugin-link-state' = @('restart OBS') }
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-plugin-restart-obs' = 40; 'obs-wizard-next' = 36 }
     },
     @{
         Scene = 'demo-plugin-elevation'
-        Keys = @('obs-route-plugin', 'obs-plugin-state', 'obs-plugin-install', 'obs-plugin-choose-folder', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending')
-        Label = @{ 'obs-plugin-install' = @('Install plugin') }
-        Text = @{
-            'obs-plugin-state' = @('Administrator permission required')
-            'obs-plugin-obs-note' = @('Click Install plugin and accept the UAC prompt', 'portable OBS folder')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-install', 'obs-plugin-choose-folder', 'obs-plugin-obs-note', 'obs-wizard-next')
+        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-uninstall')
+        Visible = @('obs-plugin-state', 'obs-plugin-install', 'obs-plugin-choose-folder', 'obs-plugin-obs-note', 'obs-wizard-next')
+        Label = @{ 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-state' = @('Administrator permission required'); 'obs-plugin-obs-note' = @('Click Install plugin and accept the UAC prompt', 'portable OBS folder'); 'obs-wizard-helper' = @('Install the plugin to continue') }
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-plugin-choose-folder' = 32; 'obs-wizard-next' = 36 }
     },
     @{
         Scene = 'demo-plugin-deferred'
-        Keys = @('obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-restart-obs', 'obs-plugin-obs-note', 'obs-plugin-install')
-        Absent = @('obs-plugin-pending', 'obs-plugin-clear-folder', 'obs-plugin-detail')
-        Disabled = @('obs-plugin-restart-obs', 'obs-plugin-install')
-        Label = @{ 'obs-plugin-install' = @('Update plugin') }
-        Text = @{
-            'obs-plugin-link-state' = @('upgrade staged')
-            'obs-plugin-state' = @('Update waiting for OBS to stop streaming/recording')
-            'obs-plugin-obs-note' = @('Restart OBS now', 'when it is safe')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-restart-obs', 'obs-plugin-obs-note', 'obs-plugin-install', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-pending', 'obs-plugin-clear-folder', 'obs-plugin-detail', 'obs-plugin-uninstall')
+        Disabled = @('obs-plugin-restart-obs', 'obs-plugin-install', 'obs-wizard-next')
+        Label = @{ 'obs-plugin-install' = @('Update plugin'); 'obs-plugin-restart-obs' = @('Restart OBS now'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-link-state' = @('upgrade staged'); 'obs-plugin-state' = @('Update waiting for OBS to stop streaming/recording'); 'obs-plugin-obs-note' = @('Restart OBS now', 'when it is safe'); 'obs-wizard-helper' = @('Restart OBS to finish the plugin setup') }
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-plugin-restart-obs' = 40; 'obs-wizard-next' = 36 }
     },
     @{
         Scene = 'demo-plugin-error'
-        Keys = @('obs-status', 'obs-host', 'obs-setup-source', 'obs-remove-source', 'obs-route-plugin', 'obs-plugin-link-card', 'obs-plugin-state', 'obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-obs-empty', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-choose-folder')
-        Absent = @('obs-plugin-selected-obs', 'obs-plugin-obs-note', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-row-0')
-        Disabled = @('obs-plugin-install', 'obs-plugin-uninstall', 'obs-setup-source', 'obs-remove-source')
-        Visible = @('obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-choose-folder', 'obs-setup-source', 'obs-remove-source')
-        Text = @{
-            'obs-status' = @('Not connected')
-            'obs-plugin-detail' = @('Invalid OBS folder:')
-            'obs-plugin-state' = @('Plugin setup error')
-        }
-        NotText = @{ 'obs-status' = @('Connected') }
-        MinHeight = @{ 'obs-plugin-clear-folder' = 24; 'obs-plugin-choose-folder' = 24 }
-        Help = @{
-            'obs-plugin-install' = @('Use automatic discovery or choose a valid OBS folder first')
-            'obs-plugin-uninstall' = @('No installed plugin files found to remove')
-            'obs-setup-source' = @('OBS is offline')
-            'obs-remove-source' = @('OBS is offline')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-connect', 'obs-wizard-step-plugin', 'obs-plugin-state', 'obs-plugin-invalid-folder', 'obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-choose-folder', 'obs-plugin-obs-empty', 'obs-plugin-install', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-selected-obs', 'obs-plugin-obs-note', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-row-0', 'obs-remove-source', 'obs-plugin-uninstall', 'obs-setup-source', 'obs-setup-message')
+        Disabled = @('obs-plugin-install', 'obs-wizard-next')
+        Visible = @('obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-choose-folder', 'obs-plugin-install', 'obs-wizard-next')
+        Label = @{ 'obs-wizard-step-connect' = @('Step 1 of 4', 'not done'); 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-detail' = @('Invalid OBS folder:'); 'obs-plugin-state' = @('Plugin setup error'); 'obs-wizard-helper' = @('Install the plugin to continue') }
+        Help = @{ 'obs-plugin-install' = @('Use automatic discovery or choose a valid OBS folder first'); 'obs-wizard-next' = @('Install the plugin to continue') }
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-plugin-clear-folder' = 28; 'obs-plugin-choose-folder' = 32 }
     },
     @{
         Scene = 'demo-plugin-rejected'
-        Keys = @('settings-obs', 'obs-route-plugin', 'obs-plugin-state', 'obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-choose-folder', 'obs-plugin-obs-row-0', 'obs-plugin-install', 'obs-plugin-uninstall', 'toast', 'toast-message')
-        Absent = @('obs-plugin-selected-obs', 'obs-plugin-obs-note', 'obs-plugin-restart-obs', 'obs-plugin-pending')
-        Disabled = @('obs-plugin-install', 'obs-plugin-uninstall')
-        Visible = @('obs-plugin-clear-folder', 'obs-plugin-choose-folder')
-        Text = @{
-            'obs-plugin-detail' = @('Invalid OBS folder:')
-            'toast-message' = @('No obs64.exe found')
-        }
-        Help = @{
-            'obs-plugin-install' = @('Use automatic discovery or choose a valid OBS folder first')
-            'obs-plugin-uninstall' = @('No installed plugin files found to remove')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-state', 'obs-plugin-invalid-folder', 'obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-choose-folder', 'obs-plugin-obs-row-0', 'obs-plugin-install', 'obs-wizard-next', 'toast', 'toast-message')
+        Absent = @('obs-plugin-selected-obs', 'obs-plugin-obs-note', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-uninstall')
+        Disabled = @('obs-plugin-install', 'obs-wizard-next')
+        Visible = @('obs-plugin-detail', 'obs-plugin-clear-folder', 'obs-plugin-choose-folder', 'obs-plugin-install')
+        Text = @{ 'obs-plugin-detail' = @('Invalid OBS folder:'); 'toast-message' = @('No obs64.exe found'); 'obs-plugin-state' = @('Plugin setup error') }
+        Help = @{ 'obs-plugin-install' = @('Use automatic discovery or choose a valid OBS folder first') }
+        MinHeight = @{ 'obs-plugin-clear-folder' = 28; 'obs-plugin-choose-folder' = 32 }
     },
     @{
         Scene = 'demo-plugin-working'
-        Keys = @('obs-route-plugin', 'obs-plugin-state', 'obs-plugin-detail', 'obs-plugin-pending', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-obs-list')
-        Absent = @('obs-plugin-obs-note', 'obs-plugin-restart-obs')
-        Disabled = @('obs-plugin-install', 'obs-plugin-uninstall')
-        Label = @{ 'obs-plugin-install' = @('Install plugin') }
-        Text = @{ 'obs-plugin-state' = @('Working') }
-        Help = @{
-            'obs-plugin-uninstall' = @('Uninstall is unavailable while a plugin install or update is running')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-detail', 'obs-plugin-pending', 'obs-plugin-install', 'obs-plugin-obs-list', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-obs-note', 'obs-plugin-restart-obs', 'obs-plugin-uninstall')
+        Disabled = @('obs-plugin-install', 'obs-wizard-next')
+        Label = @{ 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-state' = @('Working'); 'obs-plugin-link-state' = @('Waiting for OBS plugin'); 'obs-plugin-detail' = @('Copying plugin files'); 'obs-plugin-pending' = @('Pending: upgrade'); 'obs-wizard-helper' = @('Waiting for the plugin install to finish') }
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-wizard-next' = 36 }
     },
     @{
         Scene = 'demo-plugin-outdated'
-        Keys = @('obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending')
-        Label = @{ 'obs-plugin-install' = @('Update plugin') }
-        Text = @{
-            'obs-plugin-state' = @('Update available')
-            'obs-plugin-obs-note' = @('Update plugin will close and reopen OBS')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-uninstall')
+        Label = @{ 'obs-plugin-install' = @('Update plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-state' = @('Update available'); 'obs-plugin-link-state' = @('older than v0.1.0', 'upgrade available'); 'obs-plugin-obs-note' = @('Update plugin will close and reopen OBS'); 'obs-wizard-helper' = @('Install the plugin to continue') }
+        MinHeight = @{ 'obs-plugin-install' = 40 }
     },
     @{
         Scene = 'demo-plugin-nohandshake'
-        Keys = @('obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-detail', 'obs-plugin-target-0', 'obs-plugin-install')
-        Absent = @('obs-plugin-link-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note')
-        Label = @{ 'obs-plugin-install' = @('Install plugin') }
-        Text = @{
-            'obs-plugin-state' = @('restart OBS to load it')
-            'obs-plugin-link-state' = @('restart OBS to load it')
-            'obs-plugin-detail' = @('Set up OBS source')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-state', 'obs-plugin-detail', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-link-state', 'obs-plugin-link-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note', 'obs-plugin-uninstall')
+        Label = @{ 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-state' = @('restart OBS to load it'); 'obs-plugin-detail' = @('Set up OBS source'); 'obs-wizard-helper' = @('Restart OBS to load the plugin') }
+        MinHeight = @{ 'obs-plugin-install' = 40 }
     },
     @{
         Scene = 'demo-plugin-unsupported'
-        Keys = @('obs-route-plugin', 'obs-plugin-state', 'obs-plugin-obs-row-0', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending')
-        Disabled = @('obs-plugin-install', 'obs-plugin-uninstall')
-        Text = @{
-            'obs-plugin-state' = @('OBS 33 or newer is required')
-            'obs-plugin-obs-note' = @('VB-Cable works with OBS 28+', 'switch Audio route above')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-obs-row-0', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-uninstall')
+        Disabled = @('obs-plugin-install', 'obs-wizard-next')
+        Label = @{ 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Text = @{ 'obs-plugin-state' = @('OBS 33 or newer is required'); 'obs-plugin-link-state' = @('OBS 33+ required for the plugin'); 'obs-plugin-obs-note' = @('VB-Cable works with OBS 28+', 'switch Audio route above'); 'obs-wizard-helper' = @('Switch to VB-Cable') }
+        MinHeight = @{ 'obs-plugin-install' = 40 }
     },
     @{
         Scene = 'demo-plugin-selected-folder'
-        Keys = @('obs-route-plugin', 'obs-plugin-state', 'obs-plugin-selected-obs', 'obs-plugin-clear-folder', 'obs-plugin-obs-row-0', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-plugin-uninstall', 'obs-plugin-obs-note')
-        Absent = @('obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-detail')
-        Text = @{
-            'obs-plugin-state' = @('Update available')
-            'obs-plugin-selected-obs' = @('D:\PortableOBS')
-            'obs-plugin-obs-note' = @('Update plugin will close and reopen OBS')
-        }
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-state', 'obs-plugin-selected-obs', 'obs-plugin-clear-folder', 'obs-plugin-obs-row-0', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-plugin-obs-note', 'obs-wizard-next')
+        Absent = @('obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-detail', 'obs-plugin-uninstall')
+        Label = @{ 'obs-plugin-install' = @('Update plugin') }
+        Text = @{ 'obs-plugin-state' = @('Update available'); 'obs-plugin-selected-obs' = @('D:\PortableOBS'); 'obs-plugin-obs-note' = @('Update plugin will close and reopen OBS') }
         NotText = @{ 'obs-plugin-selected-obs' = @('(not valid)') }
+        MinHeight = @{ 'obs-plugin-install' = 40; 'obs-plugin-clear-folder' = 28; 'obs-plugin-choose-folder' = 32 }
     },
     @{
         Scene = 'demo-plugin-incompatible'
-        Keys = @('obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-plugin-install')
-        Absent = @('obs-plugin-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note')
-        Disabled = @('obs-plugin-install')
+        Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-state', 'obs-plugin-install', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-plugin-detail', 'obs-plugin-link-state', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note', 'obs-plugin-uninstall')
+        Disabled = @('obs-plugin-install', 'obs-wizard-next')
         Label = @{ 'obs-plugin-install' = @('Update plugin') }
-        Text = @{
-            'obs-plugin-state' = @('OBS plugin incompatible')
-            'obs-plugin-link-state' = @('OBS plugin incompatible')
-        }
+        Text = @{ 'obs-plugin-state' = @('OBS plugin incompatible'); 'obs-wizard-helper' = @('Update the app or reinstall the plugin') }
         AnyNotText = @('protocol 2', 'protocol 3', 'Plugin protocol')
     },
     @{
@@ -401,50 +488,36 @@ $scenes = @(
         Text = @{ 'status-audio-text' = @('OBS plugin not installed') }
     },
     @{
-        Scene = 'demo-setup-message'
-        Keys = @('settings-tab-obs', 'obs-status', 'obs-route-cable', 'obs-route-plugin', 'obs-plugin-link-state', 'obs-plugin-state', 'obs-setup-source', 'obs-remove-source', 'obs-setup-message')
-        Absent = @()
-        Visible = @('obs-setup-source', 'obs-setup-message', 'obs-remove-source')
-        Checked = @{
-            'obs-route-plugin' = $true
-            'obs-route-cable' = $false
-        }
-        Text = @{
-            'obs-plugin-state' = @('Plugin installed and current')
-            'obs-plugin-link-state' = @('Plugin connected (v0.1.0)')
-        }
-        AnyText = @("Plugin source 'Scene Music (Direct)' added to 2 scenes (2 added). The VB-Cable source 'Scene Music' is left in place.")
-        AnyNotText = @('VB-Cable (default)', 'audio route: OBS plugin (direct)', 'OBS plugin (direct) (default)')
-        MinHeight = @{ 'obs-setup-source' = 24; 'obs-remove-source' = 24 }
-    },
-    @{
         Scene = 'demo-setup-failed'
-        Keys = @('settings-tab-obs', 'obs-status', 'obs-setup-source', 'obs-remove-source', 'obs-setup-message')
-        Absent = @()
-        Visible = @('obs-setup-source', 'obs-setup-message', 'obs-remove-source')
+        Keys = @('settings-tab-obs', 'obs-wizard', 'obs-wizard-step-source', 'obs-source-ready', 'obs-setup-message', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-next', 'obs-wizard-helper')
+        Absent = @('obs-done-card', 'obs-edit-setup', 'obs-plugin-install')
+        Disabled = @('obs-wizard-next')
+        Visible = @('obs-source-ready', 'obs-setup-message', 'obs-setup-source', 'obs-remove-source', 'obs-wizard-next')
+        Label = @{ 'obs-wizard-step-source' = @('Step 4 of 4', 'current step'); 'obs-wizard-next' = @('Finish') }
+        Text = @{ 'obs-wizard-helper' = @('Set up the source to finish') }
         AnyText = @('Could not remove the OBS source', 'Nothing was removed')
-        AnyNotText = @('VB-Cable (default)')
+        MinHeight = @{ 'obs-setup-source' = 40; 'obs-remove-source' = 32 }
     },
     @{
         Scene = 'demo-confirm-remove-obs-source'
-        Keys = @('confirm-remove-obs-source-dialog', 'confirm-remove-obs-source-ok', 'confirm-remove-obs-source-layer', 'confirm-remove-obs-source-scrim', 'screen-settings', 'settings-obs', 'obs-remove-source', 'close')
-        Absent = @('confirm-remove-tracks-dialog', 'confirm-delete-theme-dialog', 'confirm-delete-group-dialog', 'confirm-uninstall-plugin-dialog')
+        Keys = @('confirm-remove-obs-source-dialog', 'confirm-remove-obs-source-ok', 'confirm-remove-obs-source-layer', 'confirm-remove-obs-source-scrim', 'screen-settings', 'settings-obs', 'obs-remove-source', 'obs-wizard-step-source', 'close')
+        Absent = @('confirm-remove-tracks-dialog', 'confirm-delete-theme-dialog', 'confirm-delete-group-dialog', 'confirm-uninstall-plugin-dialog', 'obs-done-card')
         Label = @{ 'confirm-remove-obs-source-ok' = @('Remove from all scenes') }
         AnyText = @('Remove OBS source?', 'Scene Music (Direct)', 'from every scene', 'top-level scene items only', 'items inside OBS groups are left in place', 'Other sources and inputs are left alone', 'nothing is deleted from disk', 'Remove from all scenes')
         MinHeight = @{ 'confirm-remove-obs-source-ok' = 24; 'close' = 24 }
     },
     @{
         Scene = 'demo-confirm-remove-obs-source-cable'
-        Keys = @('confirm-remove-obs-source-dialog', 'confirm-remove-obs-source-ok', 'confirm-remove-obs-source-layer', 'confirm-remove-obs-source-scrim', 'screen-settings', 'settings-obs', 'obs-remove-source', 'close')
-        Absent = @('confirm-remove-tracks-dialog', 'confirm-delete-theme-dialog', 'confirm-delete-group-dialog', 'confirm-uninstall-plugin-dialog')
+        Keys = @('confirm-remove-obs-source-dialog', 'confirm-remove-obs-source-ok', 'confirm-remove-obs-source-layer', 'confirm-remove-obs-source-scrim', 'screen-settings', 'settings-obs', 'obs-remove-source', 'obs-wizard-step-source', 'close')
+        Absent = @('confirm-remove-tracks-dialog', 'confirm-delete-theme-dialog', 'confirm-delete-group-dialog', 'confirm-uninstall-plugin-dialog', 'obs-done-card', 'obs-wizard-step-plugin')
         Label = @{ 'confirm-remove-obs-source-ok' = @('Remove from all scenes') }
         AnyText = @('Remove OBS source?', '"Scene Music"', 'from every scene', 'top-level scene items only', 'Remove from all scenes')
         MinHeight = @{ 'confirm-remove-obs-source-ok' = 24; 'close' = 24 }
     },
     @{
         Scene = 'demo-confirm-uninstall-plugin'
-        Keys = @('confirm-uninstall-plugin-dialog', 'confirm-uninstall-plugin-ok', 'confirm-uninstall-plugin-layer', 'confirm-uninstall-plugin-scrim', 'screen-settings', 'settings-tab-obs', 'close')
-        Absent = @('confirm-remove-tracks-dialog', 'confirm-delete-theme-dialog', 'confirm-delete-group-dialog', 'confirm-remove-obs-source-dialog')
+        Keys = @('confirm-uninstall-plugin-dialog', 'confirm-uninstall-plugin-ok', 'confirm-uninstall-plugin-layer', 'confirm-uninstall-plugin-scrim', 'screen-settings', 'settings-tab-obs', 'obs-wizard-step-source', 'close')
+        Absent = @('confirm-remove-tracks-dialog', 'confirm-delete-theme-dialog', 'confirm-delete-group-dialog', 'confirm-remove-obs-source-dialog', 'obs-done-card')
         Label = @{ 'confirm-uninstall-plugin-ok' = @('Uninstall plugin') }
         AnyText = @('Uninstall the OBS plugin?', 'Direct audio to OBS stops', 'Audio route to VB-Cable', 'OBS scenes and other plugins are not touched', 'Uninstall plugin')
         MinHeight = @{ 'confirm-uninstall-plugin-ok' = 24; 'close' = 24 }
@@ -463,6 +536,7 @@ $scenes = @(
         Absent = @('youtube-path-card', 'youtube-install-card')
         Visible = @('youtube-card', 'ytdlp-path', 'ytdlp-save', 'ytdlp-install-status', 'ytdlp-install')
         Fit1280 = @('youtube-card', 'ytdlp-install')
+        MinHeight = @{ 'ytdlp-save' = 32; 'ytdlp-install' = 32 }
         AnyText = @('Only needed for YouTube tracks.', 'Not installed by the app yet', 'No path set')
         AnyNotText = @('https://github.com/yt-dlp/yt-dlp/releases', 'Unlicense', 'Why yt-dlp is needed')
     },
@@ -477,6 +551,7 @@ $scenes = @(
         Scene = 'demo-ytdlp-done'
         Keys = @('settings-tab-youtube', 'ytdlp-path', 'ytdlp-install-status', 'ytdlp-install')
         Absent = @()
+        MinHeight = @{ 'ytdlp-install' = 32 }
         Label = @{ 'ytdlp-install' = @('Reinstall yt-dlp') }
         AnyText = @('yt-dlp installed and verified', 'Saved path: config/tools/yt-dlp.exe')
     },

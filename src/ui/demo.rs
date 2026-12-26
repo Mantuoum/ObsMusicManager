@@ -11,7 +11,7 @@ use rune::TextEdit;
 
 use super::{
     apply_theme, fix_selected_scene, sync_covers, sync_drafts, AppState, Confirm, DeviceList,
-    LibraryFilter, Screen, SettingsTab, ToastKind, ToastState,
+    LibraryFilter, Screen, SettingsTab, ToastKind, ToastState, WizardStep,
 };
 use crate::api::{
     AudioRoute, CoverImage, CustomTheme, ItemScale, ItemView, JobView, LogLine, Notice,
@@ -396,10 +396,91 @@ fn scene_demo_settings_cable(s: &mut AppState) {
     set_frozen_snapshot(s, snap);
 }
 
-/// Settings → OBS on the default plugin route with the Connection fields manually expanded.
+/// Pins the Settings → OBS guided-setup wizard to `step`. Plugin-state fixtures show the
+/// Install plugin step directly; jumping past the Audio route step confirms the current
+/// route choice so the stepper marks it done (the real flow does the same).
+fn focus_wizard_step(s: &mut AppState, step: WizardStep) {
+    s.obs_wizard_step = Some(step);
+    if matches!(step, WizardStep::Plugin | WizardStep::Source) {
+        s.obs_route_confirmed = true;
+    }
+}
+
+/// Settings → OBS on the default plugin route, connected, viewing the completed Connect step
+/// with the Connection fields manually expanded.
 fn scene_demo_settings_obs_expanded(s: &mut AppState) {
     scene_demo_settings_obs(s);
+    focus_wizard_step(s, WizardStep::Connect);
     s.obs_connection_open = true;
+}
+
+/// Guided setup wizard, Step 3 (Install plugin): connected OBS on the default plugin route
+/// after the Audio route step was confirmed, plugin not installed yet. The automatic step
+/// lands here with no explicit step pinned.
+fn scene_wizard_install(s: &mut AppState) {
+    scene_demo_settings_obs(s);
+    s.obs_route_confirmed = true;
+}
+
+/// Guided setup wizard, Step 2 (Audio route) with VB-Cable selected: not yet confirmed, so
+/// the wizard stays on the route step; the stepper drops the plugin install step.
+fn scene_wizard_route_cable(s: &mut AppState) {
+    scene_demo_settings_obs(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.audio_route = AudioRoute::Cable;
+    set_frozen_snapshot(s, snap);
+    s.obs_wizard_step = Some(WizardStep::Route);
+    s.obs_route_confirmed = false;
+}
+
+/// Guided setup wizard, Step 4 (Set up source) on the VB-Cable route with OBS offline: the
+/// readiness line explains the block and Set up / Remove / Finish are disabled.
+fn scene_wizard_source_offline(s: &mut AppState) {
+    scene_demo_settings_first_run(s);
+    focus_wizard_step(s, WizardStep::Source);
+}
+
+/// Guided setup wizard, Step 1 (Connect) with an inline validation error: the draft port is
+/// not a number, so "Save & Connect" was rejected and the error shows under the fields.
+fn scene_wizard_connect_error(s: &mut AppState) {
+    scene_demo_settings_first_run(s);
+    s.obs_port = TextEdit::new("abc");
+    s.obs_connect_error = Some("Port must be a number from 1 to 65535".into());
+}
+
+/// Guided setup complete on the VB-Cable route: connected OBS, plugin installed, cable source
+/// added to the scenes -> "You're set up" summary with the cable result and management cards.
+fn scene_wizard_cable_done(s: &mut AppState) {
+    scene_demo_settings_cable(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.obs.setup_ok = true;
+    snap.obs.setup_message = Some(
+        "Created 'Scene Music'; added it to 2 scenes; select \"CABLE Output\" as the device for 'Scene Music' in OBS (Source Properties) if it is not set yet."
+            .into(),
+    );
+    snap.plugin_install = PluginInstallView {
+        obs: vec![obs_regular_install(true)],
+        selected_obs_path: None,
+        bundled_plugin_version: "0.1.0".into(),
+        state: PluginInstallState::Current,
+        detail: None,
+        targets: vec![plugin_target(true, Some("0.1.0"))],
+        pending: None,
+    };
+    set_frozen_snapshot(s, snap);
+}
+
+/// Completed setup being edited through the wizard ("Edit setup"): all steps done, the Audio
+/// route step is open and the Done pill is available to return to the summary.
+fn scene_wizard_edit(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    focus_wizard_step(s, WizardStep::Route);
+}
+
+/// Completed setup summary with the plugin card's quiet install details expanded.
+fn scene_wizard_done_details(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    s.obs_install_details_open = true;
 }
 
 /// Settings → OBS on the OBS plugin (direct) route with a connected current plugin, live
@@ -484,6 +565,7 @@ fn scene_demo_plugin_upgrade(s: &mut AppState) {
         pending: Some(PendingPluginAction::Upgrade),
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS with the installer reporting that administrator permission (UAC) is
@@ -505,6 +587,7 @@ fn scene_demo_plugin_elevation(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS while OBS is streaming: a staged upgrade is deferred, the Restart OBS now
@@ -549,6 +632,7 @@ fn scene_demo_plugin_deferred(s: &mut AppState) {
         pending: Some(PendingPluginAction::Upgrade),
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS with a stale saved invalid OBS folder (no obs64.exe found): red inline
@@ -588,6 +672,7 @@ fn scene_demo_plugin_error(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS right after a rejected folder pick while a valid OBS was already detected:
@@ -631,6 +716,7 @@ fn scene_demo_plugin_working(s: &mut AppState) {
         pending: Some(PendingPluginAction::Upgrade),
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS with an older spoken plugin (v0.0.9) that was not yet staged: Outdated,
@@ -665,6 +751,7 @@ fn scene_demo_plugin_outdated(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS with plugin files present but no OBS handshake yet (link listening).
@@ -689,6 +776,7 @@ fn scene_demo_plugin_nohandshake(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS with OBS 32 installed (too old for the direct plugin): UnsupportedObs,
@@ -717,6 +805,7 @@ fn scene_demo_plugin_unsupported(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → OBS with a valid user-chosen portable OBS folder: portable install row,
@@ -761,6 +850,7 @@ fn scene_demo_plugin_selected_folder(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Settings → Audio on the OBS plugin (direct) route: the output device picker shows the
@@ -802,6 +892,7 @@ fn scene_demo_plugin_incompatible(s: &mut AppState) {
         pending: None,
     };
     set_frozen_snapshot(s, snap);
+    focus_wizard_step(s, WizardStep::Plugin);
 }
 
 /// Main screen on the OBS plugin route with playback active and the plugin pipe link lost:
@@ -1030,6 +1121,22 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-plugin-route-missing", scene_demo_plugin_route_missing),
     ("demo-setup-message", scene_demo_setup_message),
     ("demo-setup-failed", scene_demo_setup_failed),
+    // Guided setup wizard states (Layout B). Aliases name the flow steps explicitly; the
+    // wizard derives its step from the snapshot (Connect offline, Route once connected on the
+    // default route, Plugin once confirmed, Source when the plugin is ready, Done when the
+    // source setup succeeded) unless a fixture pins one.
+    ("demo-wizard-connect", scene_demo_settings_first_run),
+    ("demo-wizard-route", scene_demo_settings_obs),
+    ("demo-wizard-install", scene_wizard_install),
+    ("demo-wizard-source", scene_demo_plugin_connected),
+    ("demo-wizard-done", scene_demo_setup_message),
+    ("demo-wizard-cable-source", scene_demo_settings_cable),
+    ("demo-wizard-cable-done", scene_wizard_cable_done),
+    ("demo-wizard-edit", scene_wizard_edit),
+    ("demo-wizard-done-details", scene_wizard_done_details),
+    ("demo-wizard-connect-error", scene_wizard_connect_error),
+    ("demo-wizard-route-cable", scene_wizard_route_cable),
+    ("demo-wizard-source-offline", scene_wizard_source_offline),
     ("demo-settings-playback", |s| {
         scene_demo_settings(s, SettingsTab::Playback)
     }),

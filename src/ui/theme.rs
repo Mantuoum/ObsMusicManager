@@ -51,7 +51,8 @@
 
 use rune::{color::hex, Color, TextStyle};
 use rune_kit::{
-    ButtonMetrics, ControlSize, DialogMetrics, Kit, PaletteSeed, Radius as KitRadius, StateColors,
+    ButtonMetrics, BySize, ControlSize, DialogMetrics, IconButtonMetrics, Kit, PaletteSeed,
+    Radius as KitRadius, StateColors,
 };
 
 use crate::api::{builtin_palette, BuiltinPalette, CustomTheme, BUILTIN_PALETTES};
@@ -99,6 +100,28 @@ impl Heights {
     pub const COVER_CARD_W: f32 = 124.0;
     pub const MIN_PANE: f32 = 220.0;
     pub const DIALOG_LOG_H: f32 = 480.0;
+    /// Standard Settings push button (all Settings tabs, via [`settings_kit`]).
+    pub const SETTINGS_BUTTON: f32 = 34.0;
+    /// Compact Settings push button (quiet row actions such as the sidebar Help link).
+    pub const SETTINGS_BUTTON_SM: f32 = 30.0;
+    /// Large Settings button: wizard Back / Continue navigation and prominent secondary actions.
+    pub const SETTINGS_BUTTON_LG: f32 = 40.0;
+    /// Settings square icon button (delete controls, row actions).
+    pub const SETTINGS_ICON_BUTTON: f32 = 34.0;
+    /// Settings sidebar tab row height.
+    pub const SETTINGS_NAV_ROW: f32 = 40.0;
+    /// Wizard primary call-to-action button (the one big action on the current step).
+    pub const WIZARD_CTA: f32 = 44.0;
+    /// Wizard stepper pill hit height.
+    pub const WIZARD_STEP: f32 = 34.0;
+    /// Connector line thickness between two wizard stepper pills.
+    pub const WIZARD_CONNECTOR: f32 = 2.0;
+    /// Numbered circle inside a wizard stepper pill.
+    pub const WIZARD_STEP_NUM: f32 = 24.0;
+    /// Round step badge in the wizard panel header (step number or completed check).
+    pub const WIZARD_BADGE: f32 = 44.0;
+    /// Completed "You're set up" check badge on the summary card.
+    pub const WIZARD_DONE_BADGE: f32 = 48.0;
 }
 
 /// Fixed layout widths in points (navigation, pickers, sliders, labels, content columns and
@@ -491,6 +514,41 @@ pub fn make_kit(p: &Pal) -> Kit {
     k
 }
 
+/// Settings-screen kit: the app kit with larger, more prominent push and icon buttons for
+/// every Settings tab. Standard Settings buttons are `Heights::SETTINGS_BUTTON` (34 pts),
+/// large navigation buttons `Heights::SETTINGS_BUTTON_LG` (40 pts) and wizard primary
+/// call-to-actions `Heights::WIZARD_CTA` (44 pts). Every other screen keeps [`make_kit`]'s
+/// compact sizes; geometry comes from the `Heights`/`Space`/`Radius` tokens only.
+pub fn settings_kit(k: &Kit) -> Kit {
+    let mut sk = k.clone();
+    let bm = |height: f32, padding_x: f32, radius: f32, icon: f32| ButtonMetrics {
+        height,
+        padding_x,
+        radius,
+        icon,
+    };
+    sk.metrics.button = Some(BySize {
+        mini: bm(Heights::BUTTON_SM, Space::MD, Radius::MD, 14.0),
+        small: bm(Heights::SETTINGS_BUTTON_SM, Space::LG, Radius::MD, 15.0),
+        regular: bm(Heights::SETTINGS_BUTTON, Space::LG, Radius::LG, 16.0),
+        large: bm(Heights::SETTINGS_BUTTON_LG, Space::XL, Radius::LG, 17.0),
+        extra_large: bm(Heights::WIZARD_CTA, Space::XXL, Radius::XL, 18.0),
+    });
+    let ib = |size: f32, icon: f32| IconButtonMetrics {
+        size,
+        radius: Radius::LG,
+        icon,
+    };
+    sk.metrics.icon_button = Some(BySize {
+        mini: ib(Heights::BUTTON_SM, 14.0),
+        small: ib(Heights::SETTINGS_BUTTON_SM, 16.0),
+        regular: ib(Heights::SETTINGS_ICON_BUTTON, 16.0),
+        large: ib(Heights::SETTINGS_BUTTON_LG, 18.0),
+        extra_large: ib(Heights::WIZARD_CTA, 18.0),
+    });
+    sk
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,6 +859,46 @@ mod tests {
             row_width <= inner_width,
             "theme card row width {row_width} > card inner width {inner_width}"
         );
+    }
+
+    #[test]
+    fn settings_kit_scales_buttons_above_the_app_kit() {
+        let base = make_kit(&palette("graphite"));
+        let sk = settings_kit(&base);
+        let base_b = base.metrics.button.expect("app kit has button metrics");
+        let set_b = sk.metrics.button.expect("settings kit has button metrics");
+        // Baseline app buttons stay compact; Settings standard/large/CTA buttons are bigger.
+        assert_eq!(base_b.regular.height, 24.0);
+        assert_eq!(set_b.small.height, Heights::SETTINGS_BUTTON_SM);
+        assert_eq!(set_b.regular.height, Heights::SETTINGS_BUTTON);
+        assert_eq!(set_b.large.height, Heights::SETTINGS_BUTTON_LG);
+        assert_eq!(set_b.extra_large.height, Heights::WIZARD_CTA);
+        assert!(set_b.regular.height >= 32.0 && set_b.regular.height <= 34.0);
+        assert!(set_b.extra_large.height >= 40.0 && set_b.extra_large.height <= 46.0);
+        assert!(set_b.small.height >= 28.0);
+        assert!(set_b.regular.height > set_b.small.height);
+        assert!(set_b.large.height > set_b.regular.height);
+        assert!(set_b.extra_large.height > set_b.large.height);
+        // The stepper pill and step badge stay inside the button/CTA scale.
+        let wizard_sizes = [
+            Heights::SETTINGS_BUTTON,
+            Heights::WIZARD_STEP,
+            Heights::WIZARD_STEP_NUM,
+            Heights::WIZARD_BADGE,
+            Heights::WIZARD_CTA,
+            Heights::WIZARD_DONE_BADGE,
+        ];
+        assert_eq!(wizard_sizes[0], wizard_sizes[1]);
+        assert!(wizard_sizes[1] > wizard_sizes[2]);
+        assert!(wizard_sizes[3] >= wizard_sizes[4]);
+        assert!(wizard_sizes[5] >= wizard_sizes[3]);
+        // Matching square icon buttons for Settings row actions.
+        let set_i = sk.metrics.icon_button.expect("settings icon metrics");
+        assert_eq!(set_i.regular.size, Heights::SETTINGS_ICON_BUTTON);
+        assert!(set_i.regular.size >= 32.0);
+        // Other screens keep their compact kit: the app kit is not mutated.
+        assert_eq!(base_b.small.height, Heights::BUTTON_SM);
+        assert!(sk.metrics.dialog.is_some());
     }
 
     #[test]

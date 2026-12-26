@@ -97,6 +97,17 @@ pub enum SettingsTab {
     About,
 }
 
+/// Steps of the guided OBS setup wizard (Settings → OBS). `Plugin` only exists on the OBS
+/// plugin (direct) route; `Done` is the terminal milestone (the "You're set up" summary).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum WizardStep {
+    Connect,
+    Route,
+    Plugin,
+    Source,
+    Done,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LibraryFilter {
     All,
@@ -452,6 +463,19 @@ pub struct AppState {
     /// Settings → OBS: connection fields are expanded while OBS is connected (default
     /// collapsed behind the Connection summary row; ignored while OBS is offline).
     pub obs_connection_open: bool,
+    /// Settings → OBS wizard: the step the user opened explicitly (`None` = follow the
+    /// automatic step: first unfinished step, or the Done summary when setup is complete).
+    pub obs_wizard_step: Option<WizardStep>,
+    /// Settings → OBS wizard: the user confirmed the Audio route step this session (pressed
+    /// Continue there or jumped past it). The default OBS plugin route counts as chosen only
+    /// after that; VB-Cable is always an explicit choice.
+    pub obs_route_confirmed: bool,
+    /// Settings → OBS wizard: inline validation error from the Connect step (e.g. an invalid
+    /// port). Cleared by a valid save.
+    pub obs_connect_error: Option<String>,
+    /// Settings → OBS summary: the plugin card's quiet install details (targets, detected OBS
+    /// installations, folder picker) are expanded.
+    pub obs_install_details_open: bool,
     pub log_open: bool,
     pub toast: Option<ToastState>,
     /// Toasts waiting for the visible one to expire or be dismissed, in arrival order.
@@ -467,6 +491,8 @@ pub struct AppState {
     pub pending_theme: Option<String>,
     pub pal: Pal,
     pub kit: Kit,
+    /// App kit with the larger Settings-screen button metrics ([`theme::settings_kit`]).
+    pub settings_kit: Kit,
     pub dock: DockLayout<PanelId>,
     // Settings drafts (text inputs apply on Enter / Save; toggles and pickers apply at once).
     pub obs_host: TextEdit,
@@ -526,6 +552,7 @@ impl AppState {
         let custom_themes = last_snapshot.custom_themes.clone();
         let pal = theme::resolve_palette(&theme_name, &custom_themes);
         let kit = theme::make_kit(&pal);
+        let settings_kit = theme::settings_kit(&kit);
         let is_headless = tray.is_none();
         let mut s = AppState {
             handle,
@@ -550,6 +577,10 @@ impl AppState {
             open_select: None,
             confirm: None,
             obs_connection_open: false,
+            obs_wizard_step: None,
+            obs_route_confirmed: false,
+            obs_connect_error: None,
+            obs_install_details_open: false,
             log_open: false,
             toast: None,
             toast_queue: VecDeque::new(),
@@ -561,6 +592,7 @@ impl AppState {
             pending_theme: None,
             pal,
             kit,
+            settings_kit,
             dock: load_dock(),
             obs_host: TextEdit::new(""),
             obs_port: TextEdit::new(""),
@@ -1050,6 +1082,7 @@ pub(super) fn apply_theme(s: &mut AppState, name: &str) {
     let name = name.trim().to_ascii_lowercase();
     let pal = theme::resolve_palette(&name, &s.last_snapshot.custom_themes);
     s.kit = theme::make_kit(&pal);
+    s.settings_kit = theme::settings_kit(&s.kit);
     s.pal = pal;
     s.theme_name = name;
 }

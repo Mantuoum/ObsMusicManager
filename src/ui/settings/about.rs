@@ -31,7 +31,7 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
         .child(
             Button::new("Open GitHub")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&widgets::EXTERNAL)
                 .on_press(|_: &mut AppState, tx: &mut Tx| {
                     let _ = tx.open_url(repo);
@@ -47,7 +47,7 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
         .child(
             Button::new("Open Help & Guide")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut AppState| {
                     s.screen = Screen::Help;
                 })
@@ -57,7 +57,7 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
         .child(
             Button::new("Open OBS settings")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut AppState| {
                     s.settings_tab = SettingsTab::Obs;
                     sync_drafts(s);

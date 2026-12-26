@@ -133,7 +133,7 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
         } else {
             ButtonVariant::Submit
         })
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Regular)
         .icon(install_glyph)
         .disabled(downloading)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
@@ -172,7 +172,7 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
                 .child(
                     Button::new("Save")
                         .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
+                        .control_size(ControlSize::Regular)
                         .icon(&widgets::CHECK)
                         .on_press(apply_ytdlp)
                         .build(k)

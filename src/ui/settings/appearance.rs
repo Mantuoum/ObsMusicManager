@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 use super::super::theme::{self, Heights, Pal, Radius, Space, Widths, THEMES};
 use super::super::widgets::{self, *};
 use super::super::{apply_theme, toast_error, toast_info, AppState, Confirm};
-use super::common::{card, divider, heading_style, section_title, setting_row};
+use super::common::{card, divider, heading_style, row_icon_button, section_title, setting_row};
 use crate::api::{Command, ItemScale, ItemView};
 
 fn choose_theme(s: &mut AppState, name: impl Into<String>) {
@@ -185,7 +185,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             row_el = row_el.child(
                 Button::new("Use")
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
+                    .control_size(ControlSize::Regular)
                     .help(format!("Apply the {label} theme"))
                     .on_press(move |s: &mut AppState| choose_theme(s, choose_id.clone()))
                     .build(k)
@@ -193,7 +193,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
             );
         }
         row_el = row_el.child(
-            icon_btn(&widgets::TRASH, &format!("Delete custom theme {label}"))
+            row_icon_button(&widgets::TRASH, &format!("Delete custom theme {label}"))
                 .on_press(move |s: &mut AppState| {
                     s.confirm = Some(Confirm::DeleteTheme {
                         id: del_id.clone(),
@@ -221,7 +221,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         .child(
             Button::new("Import theme\u{2026}")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&widgets::IMPORT)
                 .help("Import a theme JSON file into config/themes")
                 .on_press(import_theme_dialog)
@@ -231,7 +231,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         .child(
             Button::new("New theme template")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&widgets::PLUS)
                 .help("Create an editable theme JSON template in config/themes")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
@@ -244,7 +244,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El
         .child(
             Button::new("Reload")
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Regular)
                 .icon(&widgets::REFRESH)
                 .help("Reload custom themes from config/themes")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
