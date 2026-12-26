@@ -1967,8 +1967,14 @@ impl Engine {
             Ok(theme) => {
                 let display = theme.palette.display_name(&theme.id);
                 // Select the saved theme before reloading so the reconcile keeps it.
+                // Only dirty settings when the selection actually changes: editing the
+                // already-selected custom theme (or saving the same theme again) must not
+                // rewrite settings.json.
+                let previous = self.settings.theme.trim().to_ascii_lowercase();
                 self.settings.theme = theme.id.clone();
-                self.dirty.settings = true;
+                if previous != theme.id {
+                    self.dirty.settings = true;
+                }
                 let (warnings, reset) = self.load_themes_into_state();
                 let mut message = format!("Saved custom theme \"{display}\"");
                 if warnings > 0 {

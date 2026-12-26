@@ -5530,6 +5530,141 @@ fn theme_save_command_writes_loads_selects_and_persists() {
 }
 
 #[test]
+fn theme_save_command_avoids_redundant_settings_and_theme_writes() {
+    let dir = TestDir::new("theme-save-writes");
+    let cfg = dir.path().join("config");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(cfg.clone(), lib, Vec::new(), cable_settings());
+    assert_eq!(e.settings.theme, "graphite");
+    e.dirty.settings = false;
+
+    let palette: ThemePalette = serde_json::from_str(&theme_json("Cozy", "#00aa88")).unwrap();
+    // Saving a new theme selects it and dirties settings so the new selection persists.
+    e.handle_command(Command::SaveCustomTheme {
+        id: "cozy".into(),
+        palette: palette.clone(),
+    });
+    assert_eq!(e.settings.theme, "cozy");
+    assert!(e.dirty.settings, "new selection must persist");
+    assert_eq!(e.notice.as_ref().unwrap().seq, 1);
+    assert_eq!(
+        e.notice.as_ref().unwrap().message,
+        "Saved custom theme \"Cozy\""
+    );
+
+    // Flush settings.json once, then record bytes + mtimes of settings.json and the theme file.
+    e.last_save = Instant::now() - Duration::from_secs(2);
+    e.on_tick();
+    assert!(!e.dirty.settings);
+    let settings_path = cfg.join("settings.json");
+    let theme_path = storage::themes_dir(&cfg).join("cozy.json");
+    assert!(settings_path.is_file());
+    assert!(theme_path.is_file());
+    let settings_bytes = std::fs::read(&settings_path).unwrap();
+    let settings_mtime = std::fs::metadata(&settings_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let theme_bytes = std::fs::read(&theme_path).unwrap();
+    let theme_mtime = std::fs::metadata(&theme_path).unwrap().modified().unwrap();
+    assert_eq!(storage::load_settings(&cfg).theme, "cozy");
+
+    // Repeat-saving the identical selected theme: no theme file write, no settings dirty.
+    e.handle_command(Command::SaveCustomTheme {
+        id: "cozy".into(),
+        palette: palette.clone(),
+    });
+    assert_eq!(e.notice.as_ref().unwrap().seq, 2);
+    assert_eq!(
+        e.notice.as_ref().unwrap().message,
+        "Saved custom theme \"Cozy\""
+    );
+    assert!(
+        !e.dirty.settings,
+        "repeat save of the selected theme must not dirty settings"
+    );
+    assert_eq!(
+        std::fs::read(&theme_path).unwrap(),
+        theme_bytes,
+        "repeat identical save leaves the theme file unchanged"
+    );
+    assert_eq!(
+        std::fs::metadata(&theme_path).unwrap().modified().unwrap(),
+        theme_mtime,
+        "repeat identical save skips the theme file write entirely"
+    );
+    // Force a flush window: because settings are not dirty, settings.json is not rewritten.
+    e.last_save = Instant::now() - Duration::from_secs(2);
+    e.on_tick();
+    assert!(!e.dirty.settings);
+    assert_eq!(std::fs::read(&settings_path).unwrap(), settings_bytes);
+    assert_eq!(
+        std::fs::metadata(&settings_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        settings_mtime
+    );
+
+    // Overwriting the already-selected custom theme with a new palette/name: the theme
+    // file is updated and the notice reports it, but settings stay clean and
+    // settings.json stays byte-identical.
+    let mut edited: ThemePalette =
+        serde_json::from_str(&theme_json("Cozy Night", "#ff8800")).unwrap();
+    edited.light = true;
+    e.handle_command(Command::SaveCustomTheme {
+        id: "COZY".into(),
+        palette: edited.clone(),
+    });
+    assert_eq!(e.notice.as_ref().unwrap().seq, 3);
+    assert_eq!(
+        e.notice.as_ref().unwrap().message,
+        "Saved custom theme \"Cozy Night\""
+    );
+    assert_eq!(e.settings.theme, "cozy");
+    assert!(
+        !e.dirty.settings,
+        "editing the selected custom theme must not dirty settings"
+    );
+    assert_ne!(
+        std::fs::read(&theme_path).unwrap(),
+        theme_bytes,
+        "palette edit updates the theme file"
+    );
+    assert_eq!(e.custom_themes.len(), 1);
+    assert_eq!(e.custom_themes[0].id, "cozy");
+    assert_eq!(e.custom_themes[0].palette, edited);
+    e.last_save = Instant::now() - Duration::from_secs(2);
+    e.on_tick();
+    assert!(!e.dirty.settings);
+    assert_eq!(
+        std::fs::read(&settings_path).unwrap(),
+        settings_bytes,
+        "settings.json bytes stay unchanged while only the theme file changed"
+    );
+    assert_eq!(
+        std::fs::metadata(&settings_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        settings_mtime
+    );
+    assert_eq!(storage::load_settings(&cfg).theme, "cozy");
+
+    // Saving a different new theme changes the selection again => settings dirty once more.
+    let second: ThemePalette = serde_json::from_str(&theme_json("Harbor", "#3366ff")).unwrap();
+    e.handle_command(Command::SaveCustomTheme {
+        id: "harbor".into(),
+        palette: second,
+    });
+    assert_eq!(e.settings.theme, "harbor");
+    assert!(
+        e.dirty.settings,
+        "switching to another theme persists the selection"
+    );
+}
+
+#[test]
 fn theme_save_command_errors_leave_themes_and_selection_unchanged() {
     let dir = TestDir::new("theme-save-cmd-err");
     let cfg = dir.path().join("config");

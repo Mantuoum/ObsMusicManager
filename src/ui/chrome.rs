@@ -145,6 +145,7 @@ pub(super) fn top_bar(
                 .on_press(|s: &mut AppState| {
                     s.screen = Screen::Main;
                     close_overlays(s);
+                    s.theme_editor = None;
                     s.recording_shortcut = None;
                     s.shortcut_error = None;
                 })

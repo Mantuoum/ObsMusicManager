@@ -22,6 +22,7 @@ mod scenes;
 mod settings;
 mod shortcuts;
 mod theme;
+mod theme_editor;
 mod track_widgets;
 mod widgets;
 
@@ -489,6 +490,9 @@ pub struct AppState {
     pub theme_name: String,
     /// Theme chosen in the UI and sent to the core, not yet reflected by a snapshot.
     pub pending_theme: Option<String>,
+    /// Open in-app theme maker/editor draft (Settings → Appearance). Purely local UI
+    /// state: nothing is sent to the core or written to disk until Save theme.
+    pub theme_editor: Option<theme_editor::ThemeEditorState>,
     pub pal: Pal,
     pub kit: Kit,
     /// App kit with the larger Settings-screen button metrics ([`theme::settings_kit`]).
@@ -590,6 +594,7 @@ impl AppState {
             device_seq: 0,
             theme_name: theme_name.clone(),
             pending_theme: None,
+            theme_editor: None,
             pal,
             kit,
             settings_kit,
@@ -965,6 +970,9 @@ pub(super) fn text_editing(s: &AppState) -> bool {
         || s.obs_password.focused
         || s.obs_source.focused
         || s.ytdlp.focused
+        || s.theme_editor
+            .as_ref()
+            .is_some_and(theme_editor::ThemeEditorState::any_focused)
 }
 
 /// True while a menu, dropdown, confirmation dialog or the log dialog covers the main screen.
@@ -1699,6 +1707,16 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    // The theme maker only exists on Settings → Appearance; leaving the tab or screen
+    // discards the unsaved draft (purely local state, no disk or engine work).
+    if s.theme_editor.is_some()
+        && (s.screen != Screen::Settings || s.settings_tab != SettingsTab::Appearance)
+    {
+        s.theme_editor = None;
+        s.open_select = None;
+        changed = true;
+    }
+
     // Finish a scene-transition slider drag once the saved setting matches the dragged value
     // (or the user released it back on the current value).
     if let Some(ms) = s.transition_ms_drag {
@@ -2098,6 +2116,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_overlays(s);
         s.recording_shortcut = None;
         s.shortcut_error = None;
+        s.theme_editor = None;
         sync_drafts(s);
         s.settings_tab = SettingsTab::Obs;
         s.screen = Screen::Settings;
@@ -2108,6 +2127,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !(editing && !binding_allowed_while_editing(&shortcuts.help))
     {
         close_overlays(s);
+        s.theme_editor = None;
         s.screen = Screen::Help;
         return true;
     }
@@ -2117,6 +2137,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         close_overlays(s);
         s.recording_shortcut = None;
+        s.theme_editor = None;
         s.screen = Screen::Shortcuts;
         return true;
     }
@@ -2192,6 +2213,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.log_open {
             s.log_open = false;
+            return true;
+        }
+        // Close the in-app theme maker first; Esc must not leave Settings while the draft
+        // editor is open (a second Esc then goes back as usual).
+        if s.theme_editor.take().is_some() {
+            s.open_select = None;
             return true;
         }
         if s.screen != Screen::Main {

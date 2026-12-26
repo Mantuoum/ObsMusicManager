@@ -1978,6 +1978,12 @@ mod tests {
             err.contains("built-in") && err.contains("graphite"),
             "{err}"
         );
+        for promoted in ["Ember", "Lavender-Haze"] {
+            let file = src_dir.join(format!("{promoted}.json"));
+            fs::write(&file, theme_json(promoted, "#0097ff")).unwrap();
+            let err = import_custom_theme(d.path(), &file).unwrap_err();
+            assert!(err.contains("built-in"), "{promoted}: {err}");
+        }
 
         let bad_id = src_dir.join("bad theme!.json");
         fs::write(&bad_id, theme_json("Bad", "#0097ff")).unwrap();
@@ -2126,7 +2132,20 @@ mod tests {
         let d = TempDir::new("theme-save-reject");
         let palette = valid_palette();
 
-        for builtin in ["graphite", "Graphite", "  MOCHA  ", "latte"] {
+        for builtin in [
+            "graphite",
+            "Graphite",
+            "  MOCHA  ",
+            "latte",
+            "ember",
+            "  EMBER ",
+            "lavender-haze",
+            "Lavender-Haze",
+            "nordic-frost",
+            "oatgrass",
+            "mosslight",
+            "foundry",
+        ] {
             let err = save_custom_theme(d.path(), builtin, &palette).unwrap_err();
             assert!(
                 err.contains("built-in") && err.contains("choose another name"),
@@ -2135,6 +2154,10 @@ mod tests {
         }
         let err = save_custom_theme(d.path(), "  LATTE ", &palette).unwrap_err();
         assert!(err.contains("'latte' is a built-in"), "{err}");
+        let err = save_custom_theme(d.path(), "ember", &palette).unwrap_err();
+        assert!(err.contains("'ember' is a built-in"), "{err}");
+        let err = save_custom_theme(d.path(), " Lavender-Haze ", &palette).unwrap_err();
+        assert!(err.contains("'lavender-haze' is a built-in"), "{err}");
         assert!(!themes_dir(d.path()).exists(), "nothing written");
 
         for bad in ["", "   ", "bad id", "bad/id", "../evil", "a.b", "caf\u{e9}"] {
