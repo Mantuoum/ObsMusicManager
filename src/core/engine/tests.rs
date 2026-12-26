@@ -5438,6 +5438,156 @@ fn theme_import_reload_template_delete_commands_publish_notices() {
 }
 
 #[test]
+fn theme_save_command_writes_loads_selects_and_persists() {
+    let dir = TestDir::new("theme-save-cmd");
+    let cfg = dir.path().join("config");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(cfg.clone(), lib, Vec::new(), cable_settings());
+    assert_eq!(e.settings.theme, "graphite");
+
+    // New theme: id/name trimmed and lowercased, file written under config/themes/,
+    // loaded into the snapshot and selected.
+    let palette: ThemePalette = serde_json::from_str(&theme_json("  Aurora  ", "#00ffaa")).unwrap();
+    e.handle_command(Command::SaveCustomTheme {
+        id: "  Aurora  ".into(),
+        palette: palette.clone(),
+    });
+    let n = e.notice.clone().unwrap();
+    assert_eq!(n.seq, 1);
+    assert_eq!(n.level, NoticeLevel::Success);
+    assert_eq!(n.message, "Saved custom theme \"Aurora\"");
+    let saved_palette = ThemePalette {
+        name: "Aurora".into(),
+        ..palette
+    };
+    let theme_path = storage::themes_dir(&cfg).join("aurora.json");
+    assert!(theme_path.is_file());
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&theme_path).unwrap()).unwrap();
+    assert_eq!(written["id"], "aurora");
+    assert_eq!(written["name"], "Aurora");
+    assert_eq!(written["accent"], "#00ffaa");
+    assert_eq!(
+        e.custom_themes,
+        vec![CustomTheme {
+            id: "aurora".into(),
+            palette: saved_palette.clone(),
+        }]
+    );
+    assert_eq!(e.settings.theme, "aurora");
+    assert!(e.dirty.settings, "selection must persist");
+
+    e.publish();
+    let snap = e.snap_slot.lock().unwrap().clone();
+    assert_eq!(snap.settings.theme, "aurora");
+    assert_eq!(snap.custom_themes, e.custom_themes);
+    assert_eq!(snap.notice.as_ref(), Some(&n));
+
+    // Persisted to settings.json after the debounce window.
+    e.last_save = Instant::now() - Duration::from_secs(2);
+    e.on_tick();
+    assert!(!e.dirty.settings);
+    assert_eq!(storage::load_settings(&cfg).theme, "aurora");
+
+    // Overwriting the same id (case-insensitive id) updates the palette and keeps it selected.
+    let mut edited: ThemePalette =
+        serde_json::from_str(&theme_json("Aurora Night", "#ff8800")).unwrap();
+    edited.light = true;
+    e.handle_command(Command::SaveCustomTheme {
+        id: "AURORA".into(),
+        palette: edited.clone(),
+    });
+    let n = e.notice.clone().unwrap();
+    assert_eq!(n.seq, 2);
+    assert_eq!(n.level, NoticeLevel::Success);
+    assert_eq!(n.message, "Saved custom theme \"Aurora Night\"");
+    assert_eq!(e.custom_themes.len(), 1);
+    assert_eq!(e.custom_themes[0].id, "aurora");
+    assert_eq!(e.custom_themes[0].palette, edited);
+    assert_eq!(e.settings.theme, "aurora");
+    let (loaded, warnings) = storage::load_custom_themes(&cfg);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].palette, edited);
+
+    // A second theme with a blank name falls back to its id in the notice and is selected.
+    let quiet: ThemePalette = serde_json::from_str(&theme_json("   ", "#336699")).unwrap();
+    e.handle_command(Command::SaveCustomTheme {
+        id: "Breeze".into(),
+        palette: quiet,
+    });
+    let n = e.notice.clone().unwrap();
+    assert_eq!(n.seq, 3);
+    assert_eq!(n.level, NoticeLevel::Success);
+    assert_eq!(n.message, "Saved custom theme \"breeze\"");
+    let ids: Vec<&str> = e.custom_themes.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["aurora", "breeze"]);
+    assert_eq!(e.custom_themes[1].palette.name, "");
+    assert_eq!(e.settings.theme, "breeze");
+    e.last_save = Instant::now() - Duration::from_secs(2);
+    e.on_tick();
+    assert_eq!(storage::load_settings(&cfg).theme, "breeze");
+}
+
+#[test]
+fn theme_save_command_errors_leave_themes_and_selection_unchanged() {
+    let dir = TestDir::new("theme-save-cmd-err");
+    let cfg = dir.path().join("config");
+    let lib = fixture(dir.path(), 1);
+    let (mut e, _w) = Engine::for_test(cfg.clone(), lib, Vec::new(), cable_settings());
+    let ocean: ThemePalette = serde_json::from_str(&theme_json("Ocean", "#0097ff")).unwrap();
+    e.handle_command(Command::SaveCustomTheme {
+        id: "ocean".into(),
+        palette: ocean.clone(),
+    });
+    assert_eq!(e.settings.theme, "ocean");
+    assert_eq!(e.notice.as_ref().unwrap().seq, 1);
+    let themes_before = e.custom_themes.clone();
+    let ocean_path = storage::themes_dir(&cfg).join("ocean.json");
+    let bytes_before = std::fs::read(&ocean_path).unwrap();
+    e.dirty.settings = false;
+
+    let check = |e: &mut Engine, id: &str, palette: &ThemePalette, needle: &str, seq: u64| {
+        e.handle_command(Command::SaveCustomTheme {
+            id: id.into(),
+            palette: palette.clone(),
+        });
+        let n = e.notice.clone().expect("error notice");
+        assert_eq!(n.seq, seq);
+        assert_eq!(n.level, NoticeLevel::Error);
+        assert!(
+            n.message.starts_with("Could not save theme: "),
+            "{}",
+            n.message
+        );
+        assert!(n.message.contains(needle), "{}", n.message);
+        assert_eq!(e.custom_themes, themes_before);
+        assert_eq!(e.settings.theme, "ocean");
+        assert!(!e.dirty.settings, "failed save must not dirty settings");
+        assert_eq!(
+            std::fs::read(&ocean_path).unwrap(),
+            bytes_before,
+            "existing theme file untouched"
+        );
+    };
+
+    check(&mut e, "Graphite", &ocean, "built-in", 2);
+    check(&mut e, "bad id!", &ocean, "Theme id", 3);
+    check(&mut e, "   ", &ocean, "Theme id is required", 4);
+    check(&mut e, &"a".repeat(65), &ocean, "too long", 5);
+    let mut bad_color = ocean.clone();
+    bad_color.accent = "not-a-color".into();
+    check(&mut e, "ocean", &bad_color, "accent", 6);
+    check(&mut e, "fresh", &bad_color, "accent", 7);
+
+    let entries: Vec<String> = std::fs::read_dir(storage::themes_dir(&cfg))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["ocean.json"], "failed saves wrote no file");
+}
+
+#[test]
 fn theme_reload_missing_selection_and_update_settings_validation() {
     let dir = TestDir::new("theme-reload-reset");
     let lib = fixture(dir.path(), 1);

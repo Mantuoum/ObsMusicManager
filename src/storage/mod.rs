@@ -21,8 +21,8 @@
 //!
 //! Custom themes are one JSON file per theme under `config/themes/{id}.json`
 //! (SoundDeck theme template: `name`, `light` and the 16 colour tokens). The id is the
-//! file stem lowercased; built-in theme ids are reserved. Import/delete/template are
-//! atomic and tolerant of bad files (warnings instead of panics).
+//! file stem lowercased; built-in theme ids are reserved. Import/save/delete/template
+//! are atomic and tolerant of bad files (warnings instead of panics).
 
 use std::fs;
 use std::io::Write;
@@ -42,6 +42,9 @@ pub const SCHEMA_VERSION: u32 = 7;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
+
+/// Upper bound on a theme id (file stem) length in bytes.
+const MAX_THEME_ID_LEN: usize = 64;
 
 /// File name of the generated custom-theme template (inside `config/themes/`).
 const THEME_TEMPLATE_FILE: &str = "custom-theme.json";
@@ -181,9 +184,10 @@ pub fn themes_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("themes")
 }
 
-/// Lowercase id valid for a theme file stem: `[a-z0-9_-]+`.
+/// Lowercase id valid for a theme file stem: `[a-z0-9_-]+`, at most 64 characters.
 fn valid_theme_id(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= MAX_THEME_ID_LEN
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -233,7 +237,7 @@ pub fn load_custom_themes(config_dir: &Path) -> (Vec<CustomTheme>, Vec<String>) 
         let id = stem.trim().to_ascii_lowercase();
         if !valid_theme_id(&id) {
             warnings.push(format!(
-                "Skipped theme file '{label}': id '{id}' must use lowercase letters, digits, '-' or '_'"
+                "Skipped theme file '{label}': id '{id}' must use 1-64 lowercase letters, digits, '-' or '_'"
             ));
             continue;
         }
@@ -309,7 +313,7 @@ pub fn import_custom_theme(config_dir: &Path, source: &Path) -> Result<CustomThe
     let id = stem.trim().to_ascii_lowercase();
     if !valid_theme_id(&id) {
         return Err(format!(
-            "Theme id '{id}' must use lowercase letters, digits, '-' or '_'"
+            "Theme id '{id}' must use 1-64 lowercase letters, digits, '-' or '_'"
         ));
     }
     if is_builtin_theme_id(&id) {
@@ -342,6 +346,57 @@ pub fn import_custom_theme(config_dir: &Path, source: &Path) -> Result<CustomThe
     if same_file(source, &dest) {
         return Ok(theme);
     }
+    write_doc(&dest, &theme)?;
+    Ok(theme)
+}
+
+/// Validate an in-app theme palette and save it as `config/themes/{id}.json`
+/// (creating the folder as needed; overwrites an existing custom theme with the
+/// same id). The id is trimmed and ASCII-lowercased, must be 1-64 characters of
+/// `[a-z0-9_-]` and must not be a built-in id. The palette name is trimmed
+/// (empty allowed; `ThemePalette::display_name` falls back to the id). All 16
+/// hex tokens must validate; nothing is written on any error.
+pub fn save_custom_theme(
+    config_dir: &Path,
+    id: &str,
+    palette: &ThemePalette,
+) -> Result<CustomTheme, String> {
+    let id = id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return Err("Theme id is required".into());
+    }
+    if id.len() > MAX_THEME_ID_LEN {
+        return Err(format!(
+            "Theme id '{id}' is too long (maximum {MAX_THEME_ID_LEN} characters)"
+        ));
+    }
+    if !valid_theme_id(&id) {
+        return Err(format!(
+            "Theme id '{id}' must use lowercase letters, digits, '-' or '_'"
+        ));
+    }
+    if is_builtin_theme_id(&id) {
+        return Err(format!(
+            "'{id}' is a built-in theme id; choose another name"
+        ));
+    }
+    let mut palette = palette.clone();
+    palette.name = palette.name.trim().to_string();
+    palette
+        .validate()
+        .map_err(|e| format!("Invalid theme: {e}"))?;
+    let theme = CustomTheme { id, palette };
+    // A saved theme must stay loadable: `load_custom_themes` skips files above
+    // MAX_THEME_FILE_BYTES, so refuse oversized content before writing.
+    let json = serde_json::to_string_pretty(&theme)
+        .map_err(|e| format!("Could not serialize theme: {e}"))?;
+    if json.len() as u64 > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "Theme is too large (maximum {} KB)",
+            MAX_THEME_FILE_BYTES / 1024
+        ));
+    }
+    let dest = themes_dir(config_dir).join(format!("{}.json", theme.id));
     write_doc(&dest, &theme)?;
     Ok(theme)
 }
@@ -1980,6 +2035,157 @@ mod tests {
             !themes_dir(d.path()).join("forest.json.bak").exists(),
             "no backup churn on self-import"
         );
+    }
+
+    #[test]
+    fn save_custom_theme_creates_missing_dir_writes_flat_shape_and_loads_it() {
+        let d = TempDir::new("theme-save-new");
+        assert!(!themes_dir(d.path()).exists());
+        let mut palette = valid_palette();
+        palette.name = "  Aurora  ".into();
+        palette.accent = "#00ffaa".into();
+        let saved = save_custom_theme(d.path(), "  My-Aurora_1  ", &palette).unwrap();
+        assert_eq!(saved.id, "my-aurora_1");
+        assert_eq!(saved.palette.name, "Aurora");
+        assert_eq!(saved.palette.accent, "#00ffaa");
+
+        let dest = themes_dir(d.path()).join("my-aurora_1.json");
+        assert!(dest.is_file(), "themes dir created and file written");
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+        let obj = written.as_object().unwrap();
+        assert_eq!(written["id"], "my-aurora_1");
+        assert_eq!(written["name"], "Aurora");
+        assert_eq!(written["light"], false);
+        assert_eq!(written["bg"], "#101010");
+        assert_eq!(written["accent"], "#00ffaa");
+        assert!(written.get("palette").is_none(), "palette is flattened");
+        assert_eq!(obj.len(), 19, "id + 18 flattened ThemePalette fields");
+
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes, vec![saved]);
+        let parsed: ThemePalette = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+        assert_eq!(parsed.name, "Aurora");
+        assert_eq!(parsed.accent, "#00ffaa");
+    }
+
+    #[test]
+    fn save_custom_theme_allows_empty_name_falling_back_to_id() {
+        let d = TempDir::new("theme-save-noname");
+        let mut palette = valid_palette();
+        palette.name = "   ".into();
+        let saved = save_custom_theme(d.path(), "quiet", &palette).unwrap();
+        assert_eq!(saved.palette.name, "", "name trimmed to empty");
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes, vec![saved]);
+        assert_eq!(themes[0].palette.display_name("quiet"), "quiet");
+    }
+
+    #[test]
+    fn save_custom_theme_overwrites_same_id_and_coexists_with_others() {
+        let d = TempDir::new("theme-save-edit");
+        let mut first = valid_palette();
+        first.name = "Ocean".into();
+        first.accent = "#111111".into();
+        save_custom_theme(d.path(), "ocean", &first).unwrap();
+
+        let mut second = valid_palette();
+        second.name = "Forest".into();
+        second.accent = "#00ff00".into();
+        save_custom_theme(d.path(), "forest", &second).unwrap();
+
+        // Overwrite (edit) an existing custom theme: updated palette, same id.
+        let mut edited = valid_palette();
+        edited.name = "Ocean Night".into();
+        edited.accent = "#222222".into();
+        edited.light = true;
+        let updated = save_custom_theme(d.path(), "OCEAN", &edited).unwrap();
+        assert_eq!(updated.id, "ocean");
+        assert!(updated.palette.light);
+
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let ids: Vec<&str> = themes.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["forest", "ocean"], "both themes coexist, sorted");
+        let ocean = themes.iter().find(|t| t.id == "ocean").unwrap();
+        assert_eq!(ocean.palette.name, "Ocean Night");
+        assert_eq!(ocean.palette.accent, "#222222");
+        assert!(ocean.palette.light);
+
+        // No stray temp file and saving identical content is a safe no-op.
+        let ocean_path = themes_dir(d.path()).join("ocean.json");
+        assert!(!themes_dir(d.path()).join("ocean.json.tmp").exists());
+        let before = fs::read(&ocean_path).unwrap();
+        save_custom_theme(d.path(), "ocean", &edited).unwrap();
+        assert_eq!(fs::read(&ocean_path).unwrap(), before);
+    }
+
+    #[test]
+    fn save_custom_theme_rejects_builtin_invalid_ids_and_bad_palettes_without_writing() {
+        let d = TempDir::new("theme-save-reject");
+        let palette = valid_palette();
+
+        for builtin in ["graphite", "Graphite", "  MOCHA  ", "latte"] {
+            let err = save_custom_theme(d.path(), builtin, &palette).unwrap_err();
+            assert!(
+                err.contains("built-in") && err.contains("choose another name"),
+                "{builtin}: {err}"
+            );
+        }
+        let err = save_custom_theme(d.path(), "  LATTE ", &palette).unwrap_err();
+        assert!(err.contains("'latte' is a built-in"), "{err}");
+        assert!(!themes_dir(d.path()).exists(), "nothing written");
+
+        for bad in ["", "   ", "bad id", "bad/id", "../evil", "a.b", "caf\u{e9}"] {
+            let err = save_custom_theme(d.path(), bad, &palette).unwrap_err();
+            assert!(err.contains("Theme id"), "{bad:?}: {err}");
+        }
+        let long = "a".repeat(MAX_THEME_ID_LEN + 1);
+        let err = save_custom_theme(d.path(), &long, &palette).unwrap_err();
+        assert!(err.contains("too long") && err.contains("64"), "{err}");
+        // Exactly 64 characters is accepted.
+        let max = "b".repeat(MAX_THEME_ID_LEN);
+        let saved = save_custom_theme(d.path(), &max, &palette).unwrap();
+        assert_eq!(saved.id, max);
+        fs::remove_file(themes_dir(d.path()).join(format!("{max}.json"))).unwrap();
+
+        // A bad colour token writes nothing and preserves an existing file.
+        let mut good = valid_palette();
+        good.name = "Keep".into();
+        good.accent = "#123456".into();
+        save_custom_theme(d.path(), "keep", &good).unwrap();
+        let keep_path = themes_dir(d.path()).join("keep.json");
+        let before = fs::read(&keep_path).unwrap();
+        let mut bad = good.clone();
+        bad.accent = "blue".into();
+        let err = save_custom_theme(d.path(), "keep", &bad).unwrap_err();
+        assert!(
+            err.contains("accent") && err.contains("Invalid theme"),
+            "{err}"
+        );
+        let mut short_hex = good.clone();
+        short_hex.bg = "#fff".into();
+        assert!(save_custom_theme(d.path(), "keep", &short_hex).is_err());
+        let mut bad_red = good.clone();
+        bad_red.red = "not-a-color".into();
+        assert!(save_custom_theme(d.path(), "other", &bad_red).is_err());
+        assert_eq!(fs::read(&keep_path).unwrap(), before, "existing file kept");
+        assert!(!themes_dir(d.path()).join("other.json").exists());
+        let (themes, warnings) = load_custom_themes(d.path());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].palette, good);
+    }
+
+    #[test]
+    fn save_custom_theme_rejects_oversized_name_before_writing() {
+        let d = TempDir::new("theme-save-huge");
+        let mut palette = valid_palette();
+        palette.name = "x".repeat(MAX_THEME_FILE_BYTES as usize + 1);
+        let err = save_custom_theme(d.path(), "huge", &palette).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(!themes_dir(d.path()).exists(), "nothing written");
     }
 
     #[test]

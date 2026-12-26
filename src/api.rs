@@ -1480,6 +1480,9 @@ impl Snapshot {
 }
 
 /// Commands sent from the UI to the core.
+// `SaveCustomTheme` carries its `ThemePalette` by value so the UI↔core command shape
+// stays direct (commands are short-lived and not hot-path cloned).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Command {
     // Library
@@ -1597,6 +1600,13 @@ pub enum Command {
     /// Delete one user theme by id.
     DeleteCustomTheme {
         id: String,
+    },
+    /// Validate a theme palette, save/update it as `config/themes/{id}.json`,
+    /// reload custom themes and select it. Validation errors surface as an
+    /// Error notice and leave the loaded themes and selection unchanged.
+    SaveCustomTheme {
+        id: String,
+        palette: ThemePalette,
     },
 }
 

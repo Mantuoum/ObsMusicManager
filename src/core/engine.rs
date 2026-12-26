@@ -17,7 +17,7 @@ use crate::api::{
     is_builtin_theme_id, AudioRoute, AudioView, Command, CoverImage, CustomTheme, JobView, Library,
     LogLine, Notice, NoticeLevel, ObsState, PlayState, PlaybackMode, PlaybackView, Playlist,
     PlaylistId, PluginInstallView, PluginLinkState, PluginLinkView, PreviewView, SceneTransition,
-    Settings, Snapshot, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
+    Settings, Snapshot, ThemePalette, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
 };
 use crate::audio::{self, AudioCommand, AudioEvent, AudioHandle};
 use crate::obs::{self, ObsCommand, ObsConfig, ObsEvent, ObsHandle};
@@ -1793,6 +1793,7 @@ impl Engine {
             Command::ReloadCustomThemes => self.cmd_reload_custom_themes(),
             Command::CreateCustomThemeTemplate => self.cmd_create_custom_theme_template(),
             Command::DeleteCustomTheme { id } => self.cmd_delete_custom_theme(id),
+            Command::SaveCustomTheme { id, palette } => self.cmd_save_custom_theme(id, palette),
         }
     }
 
@@ -1955,6 +1956,35 @@ impl Engine {
                 self.set_notice(NoticeLevel::Success, message);
             }
             Err(e) => self.set_notice(NoticeLevel::Error, format!("Could not delete theme: {e}")),
+        }
+    }
+
+    /// Save/update a user theme from the in-app theme maker, reload custom
+    /// themes and select it (persisted via the settings save). On error the
+    /// loaded custom themes and selected theme stay untouched.
+    fn cmd_save_custom_theme(&mut self, id: String, palette: ThemePalette) {
+        match storage::save_custom_theme(&self.dir, &id, &palette) {
+            Ok(theme) => {
+                let display = theme.palette.display_name(&theme.id);
+                // Select the saved theme before reloading so the reconcile keeps it.
+                self.settings.theme = theme.id.clone();
+                self.dirty.settings = true;
+                let (warnings, reset) = self.load_themes_into_state();
+                let mut message = format!("Saved custom theme \"{display}\"");
+                if warnings > 0 {
+                    message.push_str(&format!(
+                        " with {}; see the log",
+                        plural(warnings, "warning")
+                    ));
+                }
+                if let Some(old) = reset {
+                    message.push_str(&format!(
+                        "; selected theme \"{old}\" not found, reset to Graphite"
+                    ));
+                }
+                self.set_notice(NoticeLevel::Success, message);
+            }
+            Err(e) => self.set_notice(NoticeLevel::Error, format!("Could not save theme: {e}")),
         }
     }
 
