@@ -14,6 +14,7 @@ use super::super::{toast, toast_error, toast_info, AppState, Confirm, WizardStep
 use super::common::{
     cta_button, field_block, heading_style, message_card, nav_button, step_title_style,
 };
+use super::source_management;
 use crate::api::{
     obs_source_name, AudioRoute, Command, ObsKind, ObsState, PendingPluginAction,
     PluginInstallState, PluginInstallView, PluginLinkState, PluginLinkView,
@@ -4160,6 +4161,8 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
         .child(connection_manage_card(s, k, p))
         .child(route_manage_card(k, p, route))
         .child(plugin_manage_card(s, k, p, obs, install))
+        .child(source_management::audio_tracks_card(s, k, p))
+        .child(source_management::auto_source_card(s, k, p, snap))
 }
 
 #[cfg(test)]

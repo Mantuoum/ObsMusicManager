@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::api::{
-    is_builtin_theme_id, AudioRoute, AudioView, Command, CoverImage, CustomTheme, JobView, Library,
-    LogLine, Notice, NoticeLevel, ObsState, PlayState, PlaybackMode, PlaybackView, Playlist,
-    PlaylistId, PluginInstallView, PluginLinkState, PluginLinkView, PreviewView, SceneTransition,
-    Settings, Snapshot, ThemePalette, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
+    audio_tracks_label, is_builtin_theme_id, AudioRoute, AudioView, Command, CoverImage,
+    CustomTheme, JobView, Library, LogLine, Notice, NoticeLevel, ObsSourcePresence, ObsState,
+    PlayState, PlaybackMode, PlaybackView, Playlist, PlaylistId, PluginInstallState,
+    PluginInstallView, PluginLinkState, PluginLinkView, PreviewView, SceneTransition, Settings,
+    Snapshot, ThemePalette, TrackId, TrackSource, YtdlpInstallState, YtdlpInstallView,
 };
 use crate::audio::{self, AudioCommand, AudioEvent, AudioHandle};
 use crate::obs::{self, ObsCommand, ObsConfig, ObsEvent, ObsHandle};
@@ -26,6 +27,7 @@ use crate::plugin::{LinkHandle, PluginEvent};
 use crate::source::{self, SourceEvent, StreamInput, YoutubeInfo};
 use crate::storage;
 
+use super::auto_source;
 use super::library as lib_logic;
 use super::player::{self, PlaylistRuntime, ResumePoint, Rng};
 use super::playlists as pl_logic;
@@ -48,6 +50,63 @@ const COVER_SIZE: u32 = 96;
 const COVER_CACHE_CAP: usize = 64;
 /// Recent transient notices kept for the UI (oldest→newest).
 const MAX_RECENT_NOTICES: usize = 8;
+/// How long an in-flight OBS audio track apply blocks OBS→app track adoption before
+/// it is assumed lost (the worker always answers; safety net only).
+const TRACKS_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Signature of one `SyncAutoSources` request: reconciliation sends only when this
+/// changes (or after a failed attempt when one of its inputs changes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutoSyncSignature {
+    route: AudioRoute,
+    /// Previous route whose source scene items are removed once the new source is
+    /// ensured (cleared after a successful sync; `None` when no swap is pending).
+    previous_route: Option<AudioRoute>,
+    target_scenes: Vec<String>,
+    cleanup_scenes: Vec<String>,
+    audio_tracks: Vec<u8>,
+    /// Plugin readiness (link state + install state) on the plugin route; pinned to a
+    /// constant on the cable route so plugin events never resend a cable sync.
+    plugin_ready: (PluginLinkState, PluginInstallState),
+    /// Target scenes where OBS currently has no top-level item of the source (from
+    /// the last observed presence, updated optimistically after a successful sync).
+    missing_targets: Vec<String>,
+}
+
+/// An app-side `SetInputAudioTracks` apply that is in flight: stale OBS polls must not
+/// overwrite the newly requested selection while it is pending (loop prevention).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingTracksApply {
+    route: AudioRoute,
+    tracks: Vec<u8>,
+    at: Instant,
+}
+
+/// Engine-side state for automatic source management and two-way OBS track sync.
+#[derive(Default)]
+struct AutoSyncState {
+    last_signature: Option<AutoSyncSignature>,
+    /// Route left by the last route change whose source scene items still need to be
+    /// removed from managed scenes once the new route's source is ensured.
+    cleanup_route: Option<AudioRoute>,
+    pending_tracks: Option<PendingTracksApply>,
+    /// Last track selection requested for or adopted from OBS on `route`; avoids
+    /// re-sending identical `ApplySourceAudioTracks` commands (and echoing OBS-side
+    /// changes back to OBS).
+    last_tracks: Option<(AudioRoute, Vec<u8>)>,
+}
+
+impl AutoSyncState {
+    fn for_settings(settings: &Settings) -> Self {
+        AutoSyncState {
+            last_tracks: Some((
+                settings.audio_route,
+                settings.obs_source_audio_tracks.clone(),
+            )),
+            ..AutoSyncState::default()
+        }
+    }
+}
 
 pub(crate) type SnapSlot = Arc<Mutex<Arc<Snapshot>>>;
 
@@ -169,6 +228,8 @@ pub(crate) struct Engine {
     /// Set when a plugin-link loss warning was shown while playback was active on
     /// the plugin route; cleared on reconnect so an Info reconnect notice follows.
     plugin_link_loss_warned: bool,
+    /// Automatic OBS source management / two-way audio track sync state.
+    auto_sync: AutoSyncState,
     notice: Option<Notice>,
     /// Bounded history of recent notices, oldest→newest (includes `notice`).
     recent_notices: VecDeque<Notice>,
@@ -418,6 +479,11 @@ impl Engine {
             source_name: settings.obs_source_name.clone(),
             capture_device_id: capture_device_id.clone(),
         }));
+        // Watch the active route's source for two-way track/presence sync.
+        let _ = obs_cmd.send(ObsCommand::WatchSource {
+            route: initial_route,
+        });
+        let auto_sync = AutoSyncState::for_settings(&settings);
 
         let audio_view = AudioView {
             device_name: settings.output_device_name.clone(),
@@ -442,6 +508,7 @@ impl Engine {
             plugin_link: PluginLinkView::default(),
             plugin_install: PluginInstallView::default(),
             plugin_link_loss_warned: false,
+            auto_sync,
             notice: None,
             recent_notices: VecDeque::new(),
             notice_seq: 1,
@@ -755,6 +822,9 @@ impl Engine {
             }
         }
         self.sync_install_context();
+        // Link state is part of the auto-sync signature (plugin readiness): a plugin
+        // link becoming ready retries a previously failed plugin-route sync.
+        self.reconcile_auto_sources();
     }
 
     /// True when a voice is active (playing or paused) and the main audio route
@@ -784,10 +854,213 @@ impl Engine {
         );
     }
 
+    // ------------------------------------------------------------------ automatic OBS source management
+
+    /// True when `scene` is excluded from automatic source management.
+    fn scene_excluded(&self, scene: &str) -> bool {
+        self.settings
+            .source_excluded_scenes
+            .iter()
+            .any(|excluded| excluded == scene)
+    }
+
+    /// Signature of the sync that would currently be sent (route, previous route,
+    /// target/cleanup scenes, audio tracks, plugin readiness, missing target scenes).
+    fn auto_sync_signature(&self) -> AutoSyncSignature {
+        let route = self.settings.audio_route;
+        let previous_route = self.auto_sync.cleanup_route.filter(|prev| *prev != route);
+        let target_scenes = auto_source::source_target_scenes(
+            &self.obs.scenes,
+            &self.settings.source_excluded_scenes,
+            &self.playlists,
+        );
+        let cleanup_scenes =
+            auto_source::cleanup_scenes(&self.obs.scenes, &self.settings.source_excluded_scenes);
+        let missing_targets: Vec<String> = target_scenes
+            .iter()
+            .filter(|scene| !self.obs.source_presence.present_in(scene))
+            .cloned()
+            .collect();
+        let plugin_ready = match route {
+            AudioRoute::ObsPlugin => (self.plugin_link.state, self.plugin_install.state),
+            AudioRoute::Cable => (PluginLinkState::Connected, PluginInstallState::Current),
+        };
+        AutoSyncSignature {
+            route,
+            previous_route,
+            target_scenes,
+            cleanup_scenes,
+            audio_tracks: self.settings.obs_source_audio_tracks.clone(),
+            plugin_ready,
+            missing_targets,
+        }
+    }
+
+    /// Reconcile automatic source management and audio track state with OBS. Cheap
+    /// and safe to call from any trigger: it sends `SyncAutoSources` only when the
+    /// computed signature differs from the last one sent, and otherwise only sends
+    /// `ApplySourceAudioTracks` when the active route's tracks differ from the last
+    /// requested/adopted selection and no apply is in flight.
+    fn reconcile_auto_sources(&mut self) {
+        if !self.obs.connected {
+            return;
+        }
+        let route = self.settings.audio_route;
+        if self.settings.auto_manage_obs_source && !self.obs.scenes.is_empty() {
+            let signature = self.auto_sync_signature();
+            if self.auto_sync.last_signature.as_ref() == Some(&signature) {
+                return;
+            }
+            let audio_tracks = self.settings.obs_source_audio_tracks.clone();
+            let _ = self.obs_cmd.send(ObsCommand::SyncAutoSources {
+                route,
+                previous_route: signature.previous_route,
+                target_scenes: signature.target_scenes.clone(),
+                cleanup_scenes: signature.cleanup_scenes.clone(),
+                audio_tracks: audio_tracks.clone(),
+            });
+            self.auto_sync.pending_tracks = Some(PendingTracksApply {
+                route,
+                tracks: audio_tracks.clone(),
+                at: Instant::now(),
+            });
+            self.auto_sync.last_tracks = Some((route, audio_tracks));
+            self.auto_sync.last_signature = Some(signature);
+        } else {
+            self.ensure_tracks_applied();
+        }
+    }
+
+    /// Tracks-only path (auto management off, or no scenes yet): applies the current
+    /// audio track selection to the active route's existing source when it differs
+    /// from the last requested/adopted selection and no apply is in flight.
+    fn ensure_tracks_applied(&mut self) {
+        if !self.obs.connected {
+            return;
+        }
+        let route = self.settings.audio_route;
+        let tracks = self.settings.obs_source_audio_tracks.clone();
+        if self.auto_sync.last_tracks.as_ref() == Some(&(route, tracks.clone())) {
+            return;
+        }
+        // A newer selection supersedes an in-flight apply; an identical one is not
+        // resent while it is pending.
+        if self
+            .auto_sync
+            .pending_tracks
+            .as_ref()
+            .is_some_and(|pending| pending.route == route && pending.tracks == tracks)
+        {
+            return;
+        }
+        let _ = self.obs_cmd.send(ObsCommand::ApplySourceAudioTracks {
+            route,
+            audio_tracks: tracks.clone(),
+        });
+        self.auto_sync.pending_tracks = Some(PendingTracksApply {
+            route,
+            tracks: tracks.clone(),
+            at: Instant::now(),
+        });
+        self.auto_sync.last_tracks = Some((route, tracks));
+    }
+
+    /// Records a route change for automatic source management: the previous route's
+    /// source becomes the cleanup target (cancelled when returning to it before the
+    /// cleanup ran), the sync signature resets, the old route's presence is dropped
+    /// and the worker starts watching the new route.
+    fn note_route_change_for_auto_sync(&mut self, old: AudioRoute, new: AudioRoute) {
+        if old == new {
+            return;
+        }
+        if self.auto_sync.cleanup_route == Some(new) {
+            self.auto_sync.cleanup_route = None;
+        } else {
+            self.auto_sync.cleanup_route = Some(old);
+        }
+        self.auto_sync.last_signature = None;
+        self.auto_sync.pending_tracks = None;
+        self.auto_sync.last_tracks = Some((new, self.settings.obs_source_audio_tracks.clone()));
+        self.obs.source_presence = ObsSourcePresence::default();
+        let _ = self.obs_cmd.send(ObsCommand::WatchSource { route: new });
+    }
+
+    /// Keeps `obs.source_presence` scene lists in OBS scene order (so a signature
+    /// computed before and after a poll compares equal when the set is the same).
+    fn sort_presence_scenes(&mut self) {
+        let scenes = &self.obs.scenes;
+        let present = &mut self.obs.source_presence.present_scenes;
+        present.sort_by_key(|scene| {
+            scenes
+                .iter()
+                .position(|known| known == scene)
+                .unwrap_or(usize::MAX)
+        });
+        let disabled = &mut self.obs.source_presence.disabled_scenes;
+        disabled.sort_by_key(|scene| {
+            scenes
+                .iter()
+                .position(|known| known == scene)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Auto-created/added source in the active scene while playback is stopped (not
+    /// paused): start the scene's playlist through the normal scene-entry path
+    /// (respects the playlist's `on_enter` rule and all playback notices).
+    fn maybe_start_after_auto_source(&mut self, added_scenes: &[String]) {
+        if !self.settings.auto_manage_obs_source {
+            return;
+        }
+        let Some(scene) = self
+            .live_scene
+            .clone()
+            .or_else(|| self.obs.current_scene.clone())
+        else {
+            return;
+        };
+        if !added_scenes.iter().any(|added| added == &scene) || self.scene_excluded(&scene) {
+            return;
+        }
+        if self.playback.state != PlayState::Stopped {
+            return; // playing is unaffected; a paused voice stays paused
+        }
+        let Some(pid) = self
+            .playlists
+            .iter()
+            .find(|playlist| {
+                playlist.scene.as_deref() == Some(scene.as_str())
+                    && !playlist.items.is_empty()
+                    && !playlist.paused
+            })
+            .map(|playlist| playlist.id)
+        else {
+            return;
+        };
+        self.manual_stopped = false;
+        self.consecutive_failures = 0;
+        self.playback.last_error = None;
+        self.playback.playlist_id = Some(pid);
+        self.playback.scene = Some(scene.clone());
+        self.live_scene = Some(scene.clone());
+        self.log(
+            "info",
+            format!("OBS source is ready in \"{scene}\" \u{2014} starting playback"),
+        );
+        self.start_for_on_enter(pid, None);
+    }
+
     fn handle_install_event(&mut self, ev: InstallEvent) {
         match ev {
             InstallEvent::View(view) => {
+                let state_changed = self.plugin_install.state != view.state
+                    || self.plugin_install.pending != view.pending;
                 self.plugin_install = view;
+                if state_changed {
+                    // Plugin readiness changed (e.g. installed/current): retry a
+                    // previously failed plugin-route auto-sync when connected.
+                    self.reconcile_auto_sources();
+                }
             }
             InstallEvent::PathAccepted(path) => {
                 if self.settings.obs_install_path != path {
@@ -821,6 +1094,18 @@ impl Engine {
     fn on_tick(&mut self) {
         let now = Instant::now();
         self.process_deferred_cancels(now);
+        if self
+            .auto_sync
+            .pending_tracks
+            .as_ref()
+            .is_some_and(|pending| now.duration_since(pending.at) >= TRACKS_APPLY_TIMEOUT)
+        {
+            self.auto_sync.pending_tracks = None;
+            self.log(
+                "warn",
+                "OBS audio track update timed out; syncing with OBS again",
+            );
+        }
         if self.dirty.any() && now.duration_since(self.last_save) >= SAVE_DEBOUNCE {
             self.flush_saves();
             self.last_save = now;
@@ -1058,9 +1343,12 @@ impl Engine {
         if route == self.settings.audio_route {
             return;
         }
+        let old = self.settings.audio_route;
         self.settings.audio_route = route;
         self.dirty.settings = true;
         self.after_audio_route_changed(route);
+        self.note_route_change_for_auto_sync(old, route);
+        self.reconcile_auto_sources();
     }
 
     fn after_audio_route_changed(&mut self, route: AudioRoute) {
@@ -1748,7 +2036,19 @@ impl Engine {
             }
             Command::SetupObsSource => {
                 let route = self.settings.audio_route;
-                let _ = self.obs_cmd.send(ObsCommand::SetupSource { route });
+                let audio_tracks = self.settings.obs_source_audio_tracks.clone();
+                let _ = self.obs_cmd.send(ObsCommand::SetupSource {
+                    route,
+                    audio_tracks: audio_tracks.clone(),
+                });
+                if self.obs.connected {
+                    self.auto_sync.pending_tracks = Some(PendingTracksApply {
+                        route,
+                        tracks: audio_tracks.clone(),
+                        at: Instant::now(),
+                    });
+                    self.auto_sync.last_tracks = Some((route, audio_tracks));
+                }
                 self.log(
                     "info",
                     format!(
@@ -2316,6 +2616,9 @@ impl Engine {
         }
         if affected > 0 {
             self.dirty.playlists = true;
+            // A playlist may have become empty/non-empty: recheck which scenes need
+            // the auto-managed source.
+            self.reconcile_auto_sources();
         }
         let suffix = if affected > 0 {
             format!(" and from {}", plural(affected, "playlist"))
@@ -2450,6 +2753,8 @@ impl Engine {
                 "info",
                 format!("Added {} to playlist \"{name}\"", plural(added, "track")),
             );
+            // The scene playlist has songs now: make sure its scene gets the source.
+            self.reconcile_auto_sources();
         }
     }
 
@@ -2466,6 +2771,8 @@ impl Engine {
             return;
         };
         self.dirty.playlists = true;
+        // A scene playlist may have just become empty: recheck auto-managed scenes.
+        self.reconcile_auto_sources();
         let title = self
             .library
             .track(removed_id)
@@ -2885,6 +3192,9 @@ impl Engine {
             || old.obs_source_name != new.obs_source_name;
         let device_changed = old.output_device != new.output_device;
         let route_changed = old.audio_route != new.audio_route;
+        let tracks_changed = old.obs_source_audio_tracks != new.obs_source_audio_tracks;
+        let auto_manage_changed = old.auto_manage_obs_source != new.auto_manage_obs_source;
+        let excluded_changed = old.source_excluded_scenes != new.source_excluded_scenes;
         // The OBS folder is validated by the installer worker; never persist the raw
         // candidate here. Keep our value and forward it; `PathAccepted` persists it.
         let install_path_candidate = if old.obs_install_path != new.obs_install_path {
@@ -3018,6 +3328,24 @@ impl Engine {
             let cfg = self.build_obs_config();
             let _ = self.obs_cmd.send(ObsCommand::Connect(cfg));
             self.log("info", "OBS connection settings changed; reconnecting");
+        }
+        // --- automatic OBS source management / two-way audio tracks ---
+        if route_changed {
+            let old_route = old.audio_route;
+            let new_route = self.settings.audio_route;
+            self.note_route_change_for_auto_sync(old_route, new_route);
+        }
+        if tracks_changed {
+            // The new selection must reach OBS (a sync carries it when auto
+            // management is on; otherwise an explicit track apply is sent).
+            self.auto_sync.last_tracks = None;
+        }
+        if auto_manage_changed && !self.settings.auto_manage_obs_source {
+            // Re-enabling later sends a fresh sync even if nothing else changed.
+            self.auto_sync.last_signature = None;
+        }
+        if route_changed || tracks_changed || auto_manage_changed || excluded_changed {
+            self.reconcile_auto_sources();
         }
     }
 
@@ -3364,8 +3692,14 @@ impl Engine {
                 self.obs.version = version.clone();
                 self.obs.error = None;
                 self.clear_setup_message();
+                // Fresh OBS session: presence and the sync signature start over (the
+                // pending route-swap cleanup is kept so it still runs after a reconnect).
+                self.obs.source_presence = ObsSourcePresence::default();
+                self.auto_sync.last_signature = None;
+                self.auto_sync.pending_tracks = None;
                 self.log("info", format!("Connected to OBS (WebSocket {version})"));
                 self.sync_install_context();
+                self.reconcile_auto_sources();
             }
             ObsEvent::Disconnected { reason } => {
                 // While OBS is unreachable the worker retries with backoff and
@@ -3382,6 +3716,9 @@ impl Engine {
                 self.clear_setup_message();
                 self.obs.streaming = false;
                 self.obs.recording = false;
+                self.obs.source_presence = ObsSourcePresence::default();
+                self.auto_sync.last_signature = None;
+                self.auto_sync.pending_tracks = None;
                 if was_connected || reason_changed {
                     self.obs.error = Some(reason.clone());
                     // Keep playing and keep `live_scene`: a reconnect that reports
@@ -3411,6 +3748,8 @@ impl Engine {
                         }
                     }
                 }
+                self.sort_presence_scenes();
+                self.reconcile_auto_sources();
             }
             ObsEvent::CurrentScene { scene } => {
                 // A scene can be reported before any scene list contains it.
@@ -3419,8 +3758,11 @@ impl Engine {
                 if self.live_scene.as_deref() != Some(scene.as_str()) {
                     self.activate_scene(scene);
                 }
+                self.reconcile_auto_sources();
             }
             ObsEvent::SetupResult { ok, message } => {
+                // Manual setup applies the current tracks too; the pending gate ends.
+                self.auto_sync.pending_tracks = None;
                 self.obs.setup_message = Some(message.clone());
                 self.obs.setup_ok = ok;
                 if ok {
@@ -3459,6 +3801,139 @@ impl Engine {
                     NoticeLevel::Info
                 };
                 self.set_notice(level, message);
+                // The manual removal stays in place until the next natural trigger:
+                // resetting the signature lets that next trigger re-sync when automatic
+                // management is on (nothing is re-sent right now).
+                self.auto_sync.last_signature = None;
+            }
+            ObsEvent::AutoSourcesSynced {
+                route,
+                ok,
+                changed: _,
+                added_scenes,
+                removed_scenes: _,
+                message,
+            } => {
+                if self
+                    .auto_sync
+                    .pending_tracks
+                    .as_ref()
+                    .is_some_and(|pending| pending.route == route)
+                {
+                    self.auto_sync.pending_tracks = None;
+                }
+                if ok {
+                    if route == self.settings.audio_route {
+                        self.auto_sync.cleanup_route = None;
+                        // Optimistically record the newly added scenes as present so the
+                        // next poll confirms an already-accounted state (no echo sync).
+                        if !added_scenes.is_empty() {
+                            let presence = &mut self.obs.source_presence;
+                            presence.source_found = true;
+                            for scene in &added_scenes {
+                                if !presence.present_scenes.iter().any(|known| known == scene) {
+                                    presence.present_scenes.push(scene.clone());
+                                }
+                            }
+                            self.sort_presence_scenes();
+                        }
+                        if self.settings.auto_manage_obs_source
+                            && self.obs.connected
+                            && !self.obs.scenes.is_empty()
+                        {
+                            let fresh = self.auto_sync_signature();
+                            self.auto_sync.last_signature = Some(fresh);
+                        }
+                    }
+                    self.log("info", format!("OBS source auto-sync: {message}"));
+                    if route == self.settings.audio_route {
+                        self.maybe_start_after_auto_source(&added_scenes);
+                    }
+                } else {
+                    // Keep the attempted signature: repeated triggers with identical
+                    // inputs do not resend; a changed input (scenes, tracks, plugin
+                    // readiness) retries automatically.
+                    self.log("warn", format!("OBS source auto-sync: {message}"));
+                }
+            }
+            ObsEvent::SourceTracksApplied {
+                ok,
+                route,
+                audio_tracks,
+                message,
+            } => {
+                let matches_pending =
+                    self.auto_sync
+                        .pending_tracks
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.route == route && pending.tracks == audio_tracks
+                        });
+                if matches_pending
+                    || (!ok
+                        && self
+                            .auto_sync
+                            .pending_tracks
+                            .as_ref()
+                            .is_some_and(|pending| pending.route == route))
+                {
+                    self.auto_sync.pending_tracks = None;
+                }
+                if ok {
+                    self.log("info", format!("OBS audio tracks: {message}"));
+                } else {
+                    self.set_notice(
+                        NoticeLevel::Warning,
+                        format!("Could not set OBS audio tracks: {message}"),
+                    );
+                }
+            }
+            ObsEvent::SourceObserved {
+                route,
+                source_found,
+                present_scenes,
+                disabled_scenes,
+                audio_tracks,
+            } => {
+                if route != self.settings.audio_route {
+                    return; // observation from the route we just left
+                }
+                let presence = ObsSourcePresence {
+                    source_found,
+                    present_scenes,
+                    disabled_scenes,
+                };
+                let presence_changed = self.obs.source_presence != presence;
+                if presence_changed {
+                    self.obs.source_presence = presence;
+                }
+                // Two-way track sync: adopt OBS-side changes unless an app-side apply
+                // is in flight (prevents a stale poll from overwriting a fresh choice).
+                if let Some(tracks) = audio_tracks {
+                    let pending_apply = self
+                        .auto_sync
+                        .pending_tracks
+                        .as_ref()
+                        .is_some_and(|pending| pending.route == route);
+                    if !pending_apply && tracks != self.settings.obs_source_audio_tracks {
+                        let label = audio_tracks_label(&tracks);
+                        self.settings.obs_source_audio_tracks = tracks.clone();
+                        self.dirty.settings = true;
+                        self.auto_sync.last_tracks = Some((route, tracks.clone()));
+                        if let Some(signature) = self.auto_sync.last_signature.as_mut() {
+                            signature.audio_tracks = tracks;
+                        }
+                        self.log(
+                            "info",
+                            format!("OBS audio tracks changed in OBS \u{2014} now {label}"),
+                        );
+                    }
+                }
+                if presence_changed {
+                    // A scene may now be missing the source (e.g. removed in OBS):
+                    // the missing-target signature changes and re-syncs it.
+                    self.reconcile_auto_sources();
+                }
             }
             ObsEvent::Activity {
                 streaming,
@@ -3669,6 +4144,7 @@ pub(crate) mod test_support {
             let (install_cmd, install_rx) = crossbeam_channel::unbounded::<InstallCommand>();
             let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
             let snap_slot: SnapSlot = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
+            let auto_sync = AutoSyncState::for_settings(&settings);
             let engine = Engine {
                 dir,
                 library,
@@ -3686,6 +4162,7 @@ pub(crate) mod test_support {
                 plugin_link: PluginLinkView::default(),
                 plugin_install: PluginInstallView::default(),
                 plugin_link_loss_warned: false,
+                auto_sync,
                 notice: None,
                 recent_notices: VecDeque::new(),
                 notice_seq: 1,

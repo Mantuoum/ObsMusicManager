@@ -1050,6 +1050,118 @@ impl<'de> Deserialize<'de> for AudioRoute {
     }
 }
 
+/// Number of audio tracks OBS offers for a source (tracks 1..=6).
+pub const OBS_AUDIO_TRACK_COUNT: u8 = 6;
+
+/// Normalize an OBS audio track selection: keep only tracks `1..=6`, sorted ascending
+/// with duplicates removed. An empty selection is valid (the source is mixed into no
+/// tracks); the default is Track 1.
+pub fn normalize_audio_tracks(tracks: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = tracks
+        .iter()
+        .copied()
+        .filter(|track| (1..=OBS_AUDIO_TRACK_COUNT).contains(track))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Toggle `track` (`1..=6`) in a selection and return the normalized result (out of
+/// range input leaves the normalized selection unchanged).
+pub fn toggle_audio_track(tracks: &[u8], track: u8) -> Vec<u8> {
+    let mut next = tracks.to_vec();
+    if (1..=OBS_AUDIO_TRACK_COUNT).contains(&track) {
+        if let Some(pos) = next.iter().position(|t| *t == track) {
+            next.remove(pos);
+        } else {
+            next.push(track);
+        }
+    }
+    normalize_audio_tracks(&next)
+}
+
+/// Human-readable track selection for logs and accessible labels: `Track 1, Track 3`
+/// or `No tracks` for an empty selection.
+pub fn audio_tracks_label(tracks: &[u8]) -> String {
+    let normalized = normalize_audio_tracks(tracks);
+    if normalized.is_empty() {
+        "No tracks".to_owned()
+    } else {
+        normalized
+            .iter()
+            .map(|track| format!("Track {track}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Normalize a scene exclusion list: trim each name, drop blanks and remove duplicates
+/// while preserving first-seen order (exact, case-sensitive scene names).
+pub fn normalize_excluded_scenes(scenes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for scene in scenes {
+        let name = scene.trim();
+        if name.is_empty() || out.iter().any(|seen| seen == name) {
+            continue;
+        }
+        out.push(name.to_owned());
+    }
+    out
+}
+
+/// Add (`excluded = true`) or remove (`excluded = false`) `scene` from an exclusion
+/// list, keeping the normalized order (existing entries stay first, a new exclusion is
+/// appended). Returns true when the list changed.
+pub fn set_scene_excluded(scenes: &mut Vec<String>, scene: &str, excluded: bool) -> bool {
+    let name = scene.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let before = scenes.clone();
+    scenes.retain(|existing| existing.trim() != name);
+    if excluded {
+        scenes.push(name.to_owned());
+    }
+    *scenes = normalize_excluded_scenes(scenes);
+    *scenes != before
+}
+
+/// Runtime view of the active audio route's OBS source inside OBS scenes (never
+/// persisted). Updated from the OBS worker's periodic `SourceObserved` events and
+/// used by the UI to show live per-scene source status.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObsSourcePresence {
+    /// True when an OBS input with the active route's exact derived name exists and
+    /// has that route's kind (VB-Cable: `wasapi_input_capture`; plugin: the direct
+    /// source plugin kind). A foreign input with the same name counts as absent.
+    pub source_found: bool,
+    /// Scenes (OBS order) with at least one top-level scene item of the source,
+    /// enabled or disabled.
+    pub present_scenes: Vec<String>,
+    /// Scenes where the source is present but every matching top-level scene item
+    /// is disabled in OBS (the source produces no audio there).
+    pub disabled_scenes: Vec<String>,
+}
+
+impl ObsSourcePresence {
+    /// True when at least one top-level scene item of the source exists in `scene`
+    /// (enabled or disabled).
+    pub fn present_in(&self, scene: &str) -> bool {
+        self.present_scenes.iter().any(|s| s == scene)
+    }
+
+    /// True when the source is present in `scene` but every matching item is disabled.
+    pub fn disabled_in(&self, scene: &str) -> bool {
+        self.disabled_scenes.iter().any(|s| s == scene)
+    }
+
+    /// True when the source is present and enabled in `scene`.
+    pub fn enabled_in(&self, scene: &str) -> bool {
+        self.present_in(scene) && !self.disabled_in(scene)
+    }
+}
+
 /// Connection state of the direct OBS source plugin link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PluginLinkState {
@@ -1239,6 +1351,22 @@ pub struct Settings {
     /// User-chosen OBS installation folder (trimmed; `None` = auto-discover).
     #[serde(default)]
     pub obs_install_path: Option<String>,
+    /// Automatic OBS source management: keep the active route's source in scenes
+    /// whose playlist has songs, switch sources when the audio route changes, and
+    /// start playing when the source is auto-created in the active scene.
+    pub auto_manage_obs_source: bool,
+    /// OBS scene names excluded from automatic source management (exact names,
+    /// normalized: trimmed, no blanks, no duplicates).
+    #[serde(default)]
+    pub source_excluded_scenes: Vec<String>,
+    /// OBS audio tracks (`1..=6`) the app's source is mixed into for recording and
+    /// streaming; normalized ascending without duplicates. Default Track 1.
+    #[serde(default = "default_obs_source_audio_tracks")]
+    pub obs_source_audio_tracks: Vec<u8>,
+}
+
+fn default_obs_source_audio_tracks() -> Vec<u8> {
+    vec![1]
 }
 
 impl Default for Settings {
@@ -1270,6 +1398,9 @@ impl Default for Settings {
             preview_volume: 0.5,
             audio_route: AudioRoute::ObsPlugin,
             obs_install_path: None,
+            auto_manage_obs_source: true,
+            source_excluded_scenes: Vec::new(),
+            obs_source_audio_tracks: vec![1],
         }
     }
 }
@@ -1313,6 +1444,8 @@ impl Settings {
             .take()
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty());
+        self.source_excluded_scenes = normalize_excluded_scenes(&self.source_excluded_scenes);
+        self.obs_source_audio_tracks = normalize_audio_tracks(&self.obs_source_audio_tracks);
     }
 }
 
@@ -1333,6 +1466,8 @@ pub struct ObsState {
     pub streaming: bool,
     /// OBS is currently recording.
     pub recording: bool,
+    /// Runtime presence/track view of the active route's OBS source (never persisted).
+    pub source_presence: ObsSourcePresence,
 }
 
 impl Default for ObsState {
@@ -1347,6 +1482,7 @@ impl Default for ObsState {
             setup_ok: true,
             streaming: false,
             recording: false,
+            source_presence: ObsSourcePresence::default(),
         }
     }
 }
@@ -1577,6 +1713,7 @@ impl Snapshot {
                 setup_ok: true,
                 streaming: false,
                 recording: false,
+                source_presence: ObsSourcePresence::default(),
             },
             playback: PlaybackView {
                 state: PlayState::Playing,
@@ -2158,6 +2295,74 @@ mod tests {
             s.normalize();
             assert_eq!(s.preview_device, None, "{blank:?}");
         }
+    }
+
+    #[test]
+    fn audio_track_helpers_normalize_toggle_and_label() {
+        assert_eq!(OBS_AUDIO_TRACK_COUNT, 6);
+        assert_eq!(normalize_audio_tracks(&[]), Vec::<u8>::new());
+        assert_eq!(
+            normalize_audio_tracks(&[6, 0, 2, 2, 7, 4, 1]),
+            vec![1, 2, 4, 6]
+        );
+        assert_eq!(normalize_audio_tracks(&[9, 10]), Vec::<u8>::new());
+
+        assert_eq!(toggle_audio_track(&[1], 1), Vec::<u8>::new());
+        assert_eq!(toggle_audio_track(&[], 4), vec![4]);
+        assert_eq!(toggle_audio_track(&[1, 2], 5), vec![1, 2, 5]);
+        assert_eq!(toggle_audio_track(&[1, 2, 5], 2), vec![1, 5]);
+        assert_eq!(toggle_audio_track(&[1], 0), vec![1]);
+        assert_eq!(toggle_audio_track(&[1], 7), vec![1]);
+
+        assert_eq!(audio_tracks_label(&[]), "No tracks");
+        assert_eq!(audio_tracks_label(&[3]), "Track 3");
+        assert_eq!(audio_tracks_label(&[4, 1, 4]), "Track 1, Track 4");
+    }
+
+    #[test]
+    fn excluded_scene_helpers_trim_dedupe_and_toggle() {
+        assert_eq!(
+            normalize_excluded_scenes(&[
+                " Scene 1 ".into(),
+                "".into(),
+                "Scene 1".into(),
+                "Scene 2".into()
+            ]),
+            vec!["Scene 1", "Scene 2"]
+        );
+        let mut list = vec!["Scene 2".to_string()];
+        assert!(set_scene_excluded(&mut list, " Scene 1 ", true));
+        assert_eq!(list, vec!["Scene 2", "Scene 1"]);
+        assert!(
+            !set_scene_excluded(&mut list, "Scene 1", true),
+            "already excluded"
+        );
+        assert!(set_scene_excluded(&mut list, "Scene 2", false));
+        assert_eq!(list, vec!["Scene 1"]);
+        assert!(!set_scene_excluded(&mut list, "   ", true));
+    }
+
+    #[test]
+    fn source_presence_helpers_report_present_and_disabled_scenes() {
+        let presence = ObsSourcePresence {
+            source_found: true,
+            present_scenes: vec!["Scene 1".into(), "Scene 2".into()],
+            disabled_scenes: vec!["Scene 2".into()],
+        };
+        assert!(presence.present_in("Scene 1"));
+        assert!(
+            presence.present_in("Scene 2"),
+            "disabled scenes are still present"
+        );
+        assert!(presence.enabled_in("Scene 1"));
+        assert!(!presence.enabled_in("Scene 2"));
+        assert!(!presence.disabled_in("Scene 1"));
+        assert!(presence.disabled_in("Scene 2"));
+        assert!(!presence.present_in("Scene 3"));
+        assert!(!presence.enabled_in("Scene 3"));
+        let missing = ObsSourcePresence::default();
+        assert!(!missing.source_found);
+        assert!(!missing.present_in("Scene 1"));
     }
 
     #[test]

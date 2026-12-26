@@ -531,6 +531,31 @@ fn handle_mock_request(
             }
             MockReply::ok(None)
         }
+        "SetInputAudioTracks" => {
+            let name = data["inputName"].as_str().unwrap_or("");
+            if !st.inputs.iter().any(|input| input.name == name) {
+                return MockReply::err(600, "No source was found by the name of `inputName`.");
+            }
+            if data
+                .get("inputAudioTracks")
+                .and_then(Value::as_object)
+                .is_none()
+            {
+                return MockReply::err(600, "inputAudioTracks is required.");
+            }
+            MockReply::ok(None)
+        }
+        "GetInputAudioTracks" => {
+            let name = data["inputName"].as_str().unwrap_or("");
+            if !st.inputs.iter().any(|input| input.name == name) {
+                return MockReply::err(600, "No source was found by the name of `inputName`.");
+            }
+            MockReply::ok(Some(json!({
+                "inputAudioTracks": {
+                    "1": true, "2": false, "3": false, "4": false, "5": false, "6": false
+                }
+            })))
+        }
         "GetSceneItemList" => {
             let scene = data["sceneName"].as_str().unwrap_or("").to_owned();
             if !st.scenes.iter().any(|known| known == &scene) {

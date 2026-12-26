@@ -891,10 +891,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
         .child(divider(p))
         .child(setting_row(k, p, "Start minimized", None, start_switch));
 
-    let mut page = col()
-        .key("settings-appearance")
-        .w_full()
-        .gap(Space::LG);
+    let mut page = col().key("settings-appearance").w_full().gap(Space::LG);
     if editor_open {
         page = page.child(theme_editor_card(s, k, p, layer));
     } else {

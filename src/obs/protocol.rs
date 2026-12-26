@@ -309,6 +309,38 @@ pub fn parse_current_scene(data: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Number of audio tracks OBS offers for an input (`1..=6`).
+pub const AUDIO_TRACK_COUNT: u8 = 6;
+
+/// `SetInputAudioTracks` `inputAudioTracks` map for all six OBS track keys:
+/// `{"1": true, "2": false, ..., "6": false}`. Only tracks in `1..=6` can be true.
+pub fn audio_tracks_payload(tracks: &[u8]) -> Value {
+    let mut map = Map::new();
+    for track in 1..=AUDIO_TRACK_COUNT {
+        map.insert(track.to_string(), Value::Bool(tracks.contains(&track)));
+    }
+    Value::Object(map)
+}
+
+/// Parses `GetInputAudioTracks`'s `responseData.inputAudioTracks` map (`{"1": true, ...}`)
+/// into the sorted list of enabled tracks (`1..=6`). Returns `None` when the response
+/// has no `inputAudioTracks` object (malformed / unsupported server).
+pub fn parse_input_audio_tracks(data: &Value) -> Option<Vec<u8>> {
+    let map = data.get("inputAudioTracks")?.as_object()?;
+    let mut tracks: Vec<u8> = Vec::new();
+    for (key, value) in map {
+        let Ok(track) = key.parse::<u8>() else {
+            continue;
+        };
+        if (1..=AUDIO_TRACK_COUNT).contains(&track) && value.as_bool() == Some(true) {
+            tracks.push(track);
+        }
+    }
+    tracks.sort_unstable();
+    tracks.dedup();
+    Some(tracks)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputInfo {
     pub name: String,

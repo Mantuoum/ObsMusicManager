@@ -3,7 +3,7 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 7, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 8, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse — or
 //! carries a schema version newer than this build supports — is moved to
@@ -15,7 +15,9 @@
 //! trimmed scene. Older schema versions load with defaults for fields added later
 //! (v3 added pause/track crossfade and shortcuts; v4 added item scale factors;
 //! v5 added Library preview device/name/volume; v6 added `output_device_selected`;
-//! v7 added `audio_route` and `obs_install_path`). `audio_route` defaults to the
+//! v7 added `audio_route` and `obs_install_path`; v8 added `auto_manage_obs_source`
+//! (default true), `source_excluded_scenes` (default empty) and
+//! `obs_source_audio_tracks` (default `[1]`)). `audio_route` defaults to the
 //! direct OBS plugin route for fresh installs and v7 files missing the key, while
 //! pre-v7 files without the key migrate to `Cable` (those users were on VB-Audio).
 //!
@@ -38,7 +40,7 @@ use crate::api::{
 };
 
 /// Schema version written into every document (newer versions are rejected on load).
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
@@ -735,6 +737,9 @@ mod tests {
             preview_volume: 0.25,
             audio_route: AudioRoute::ObsPlugin,
             obs_install_path: Some("C:/Program Files/obs-studio".into()),
+            auto_manage_obs_source: false,
+            source_excluded_scenes: vec!["Scene B".into(), "Scene C".into()],
+            obs_source_audio_tracks: vec![2, 4],
         }
     }
 
@@ -832,7 +837,7 @@ mod tests {
 
     #[test]
     fn docs_are_versioned_and_have_no_bom() {
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
         let d = TempDir::new("versioned");
         save_settings(d.path(), &sample_settings()).unwrap();
         save_library(d.path(), &sample_library()).unwrap();
@@ -1653,7 +1658,7 @@ mod tests {
         save_settings(d.path(), &s).unwrap();
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
-        assert_eq!(written["version"], 7);
+        assert_eq!(written["version"], SCHEMA_VERSION);
         assert_eq!(written["settings"]["audio_route"], "obs_plugin");
         assert_eq!(
             written["settings"]["obs_install_path"],
@@ -1748,6 +1753,103 @@ mod tests {
                 "{value}: settings.json must not be quarantined"
             );
         }
+    }
+
+    #[test]
+    fn v8_source_management_defaults_in_fresh_settings() {
+        let s = Settings::default();
+        assert!(s.auto_manage_obs_source, "auto management defaults on");
+        assert!(s.source_excluded_scenes.is_empty());
+        assert_eq!(s.obs_source_audio_tracks, vec![1], "default Track 1");
+    }
+
+    #[test]
+    fn v7_settings_load_v8_source_fields_with_defaults() {
+        let d = TempDir::new("v7-to-v8");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 7, "settings": { "audio_route": "cable", "obs_source_name": "My Tunes" } }"#,
+        );
+        let s = load_settings(d.path());
+        assert!(s.auto_manage_obs_source, "v8 default: auto manage on");
+        assert!(
+            s.source_excluded_scenes.is_empty(),
+            "v8 default: no exclusions"
+        );
+        assert_eq!(s.obs_source_audio_tracks, vec![1], "v8 default: Track 1");
+        assert_eq!(s.audio_route, AudioRoute::Cable, "v7 route preserved");
+        assert_eq!(s.obs_source_name, "My Tunes");
+    }
+
+    #[test]
+    fn source_exclusions_and_audio_tracks_are_normalized_on_load() {
+        let d = TempDir::new("v8-normalize");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 8,
+                "settings": {
+                    "source_excluded_scenes": [" Scene 1 ", "", "Scene 1", "Scene 2", "  ", "Scene 2"],
+                    "obs_source_audio_tracks": [6, 0, 2, 2, 9, 4, 1, 7]
+                }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.source_excluded_scenes, vec!["Scene 1", "Scene 2"]);
+        assert_eq!(s.obs_source_audio_tracks, vec![1, 2, 4, 6]);
+
+        // An explicitly empty track selection stays empty (no tracks assigned).
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{ "version": 8, "settings": { "obs_source_audio_tracks": [], "auto_manage_obs_source": false } }"#,
+        );
+        let s = load_settings(d.path());
+        assert!(s.obs_source_audio_tracks.is_empty());
+        assert!(!s.auto_manage_obs_source);
+    }
+
+    #[test]
+    fn v8_source_settings_round_trip_through_disk() {
+        let d = TempDir::new("v8-roundtrip");
+        let mut s = Settings {
+            auto_manage_obs_source: false,
+            source_excluded_scenes: vec!["Scene 3".into(), "Scene 1".into()],
+            obs_source_audio_tracks: vec![1, 3, 6],
+            ..Settings::default()
+        };
+        save_settings(d.path(), &s).unwrap();
+        assert_eq!(load_settings(d.path()), s);
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["version"], 8);
+        assert_eq!(written["settings"]["auto_manage_obs_source"], false);
+        assert_eq!(
+            written["settings"]["source_excluded_scenes"],
+            serde_json::json!(["Scene 3", "Scene 1"])
+        );
+        assert_eq!(
+            written["settings"]["obs_source_audio_tracks"],
+            serde_json::json!([1, 3, 6])
+        );
+
+        s.obs_source_audio_tracks = vec![5, 5, 0, 2];
+        s.source_excluded_scenes = vec![" Scene X ".into(), "".into(), "Scene X".into()];
+        s.normalize();
+        assert_eq!(s.obs_source_audio_tracks, vec![2, 5]);
+        assert_eq!(s.source_excluded_scenes, vec!["Scene X"]);
+    }
+
+    #[test]
+    fn future_v9_settings_are_quarantined() {
+        let d = TempDir::new("v9-quarantine");
+        let body = r#"{ "version": 9, "settings": { "obs_host": "from-v9", "auto_manage_obs_source": false } }"#;
+        raw_doc(&d.path().join("settings.json"), body);
+        assert_eq!(load_settings(d.path()), Settings::default());
+        assert_eq!(
+            fs::read_to_string(d.path().join("settings.json.corrupt")).unwrap(),
+            body
+        );
+        assert!(!d.path().join("settings.json").exists());
     }
 
     #[test]

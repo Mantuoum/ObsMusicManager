@@ -22,13 +22,20 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Error as WsError, Message, WebSocket};
 
-use crate::api::{obs_source_name, AudioRoute};
+use crate::api::{audio_tracks_label, obs_source_name, AudioRoute};
 
 use super::protocol::{self, Incoming, Response};
 use super::{is_plugin_input_kind, ObsCommand, ObsConfig, ObsEvent, INPUT_KIND_OBS_PLUGIN};
 
 /// Socket read timeout while connected: also the worst-case command latency.
 const READ_POLL: Duration = Duration::from_millis(100);
+/// How often the watched active-route source (OBS audio tracks + top-level scene
+/// presence) is polled while connected. Deliberately modest and constant; nothing is
+/// polled while disconnected or during reconnect backoff.
+const SOURCE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// Per-request timeout for those best-effort source polls, so a slow server cannot
+/// stall commands or scene events for long.
+const SOURCE_POLL_TIMEOUT: Duration = Duration::from_millis(750);
 /// TCP connect timeout per resolved address.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long OBS gets to send Hello / Identified during the handshake.
@@ -54,6 +61,8 @@ pub(crate) fn run(cmd_rx: Receiver<ObsCommand>, ev_tx: Sender<ObsEvent>) {
         config: None,
         backoff_ms: BACKOFF_START_MS,
         deferred: VecDeque::new(),
+        watch_route: None,
+        known_scenes: Vec::new(),
     };
     worker.main_loop();
 }
@@ -108,6 +117,72 @@ fn removal_exit_message(exit: &SessionExit) -> Option<String> {
     }
 }
 
+/// Message for an automatic source sync / audio track apply interrupted by a session
+/// exit. `None` while the worker is shutting down (queued commands emit nothing then).
+fn source_action_exit_message(action: &str, exit: &SessionExit) -> Option<String> {
+    match exit {
+        SessionExit::Lost(reason) => Some(format!(
+            "Connection to OBS was lost during {action}: {reason}"
+        )),
+        SessionExit::Disconnect => Some(format!("Disconnected from OBS during {action}")),
+        SessionExit::Reconnect(_) => Some(format!(
+            "Reconnecting to OBS; {action} cancelled, try again"
+        )),
+        SessionExit::Shutdown => None,
+    }
+}
+
+/// Result of one `SyncAutoSources` step (`AutoSourcesSynced` fields minus `route`).
+struct SyncReport {
+    ok: bool,
+    changed: bool,
+    added_scenes: Vec<String>,
+    removed_scenes: Vec<String>,
+    message: String,
+}
+
+impl SyncReport {
+    fn failure(message: String) -> Self {
+        SyncReport {
+            ok: false,
+            changed: false,
+            added_scenes: Vec::new(),
+            removed_scenes: Vec::new(),
+            message,
+        }
+    }
+}
+
+/// Last observed state of the watched source: `SourceObserved` is only emitted when
+/// this value changes, so identical polls emit nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedSource {
+    route: AudioRoute,
+    source_found: bool,
+    present_scenes: Vec<String>,
+    disabled_scenes: Vec<String>,
+    audio_tracks: Option<Vec<u8>>,
+}
+
+/// Periodic source poll state for one session.
+struct SourceWatch {
+    next_poll: Instant,
+    last_emitted: Option<ObservedSource>,
+    /// Set after `GetInputAudioTracks` answers UnknownRequestType: tracks stay
+    /// unknown for this session while presence polling continues.
+    tracks_unsupported: bool,
+}
+
+impl SourceWatch {
+    fn new() -> Self {
+        SourceWatch {
+            next_poll: Instant::now(),
+            last_emitted: None,
+            tracks_unsupported: false,
+        }
+    }
+}
+
 /// User-facing result of a removal step (`SourceRemoved` fields).
 struct RemovalReport {
     ok: bool,
@@ -154,6 +229,9 @@ enum CallResult {
 struct SessionFlags {
     /// Set by `SceneListChanged` / `CurrentSceneCollectionChanged`; acted on by the session loop.
     refresh_scenes: bool,
+    /// Set after a source-affecting command (setup/remove/sync/tracks): the next source
+    /// poll runs right away so presence/state reflects the change promptly.
+    source_poll_now: bool,
 }
 
 /// Last known streaming/recording state for one session.
@@ -261,8 +339,14 @@ struct Worker {
     config: Option<ObsConfig>,
     /// Delay before the next reconnect attempt (500 → 1000 → 2000 → 4000 → 8000 ms).
     backoff_ms: u64,
-    /// `RefreshScenes` / `SetupSource` / `RemoveSource` that arrived while a request was in flight.
+    /// `RefreshScenes` / `SetupSource` / `RemoveSource` / source-sync commands that
+    /// arrived while a request was in flight.
     deferred: VecDeque<ObsCommand>,
+    /// Active route whose source the periodic poll observes (`WatchSource`).
+    watch_route: Option<AudioRoute>,
+    /// Scene names from the session's last successful `GetSceneList` (OBS order),
+    /// reused by the source poll instead of re-fetching the scene list every poll.
+    known_scenes: Vec<String>,
 }
 
 impl Worker {
@@ -296,10 +380,39 @@ impl Worker {
                         });
                     }
                 }
+                ObsCommand::SyncAutoSources { route, .. } => {
+                    if let Some(message) = source_action_exit_message("OBS source auto-sync", exit)
+                    {
+                        self.emit(ObsEvent::AutoSourcesSynced {
+                            route,
+                            ok: false,
+                            changed: false,
+                            added_scenes: Vec::new(),
+                            removed_scenes: Vec::new(),
+                            message,
+                        });
+                    }
+                }
+                ObsCommand::ApplySourceAudioTracks {
+                    route,
+                    audio_tracks,
+                } => {
+                    if let Some(message) =
+                        source_action_exit_message("OBS audio track update", exit)
+                    {
+                        self.emit(ObsEvent::SourceTracksApplied {
+                            ok: false,
+                            route,
+                            audio_tracks,
+                            message,
+                        });
+                    }
+                }
                 ObsCommand::Connect(_)
                 | ObsCommand::Disconnect
                 | ObsCommand::Shutdown
-                | ObsCommand::RefreshScenes => {}
+                | ObsCommand::RefreshScenes
+                | ObsCommand::WatchSource { .. } => {}
             }
         }
     }
@@ -430,6 +543,33 @@ impl Worker {
                 });
                 IdleResult::Continue
             }
+            ObsCommand::SyncAutoSources { route, .. } => {
+                self.emit(ObsEvent::AutoSourcesSynced {
+                    route,
+                    ok: false,
+                    changed: false,
+                    added_scenes: Vec::new(),
+                    removed_scenes: Vec::new(),
+                    message: NOT_CONNECTED.to_owned(),
+                });
+                IdleResult::Continue
+            }
+            ObsCommand::ApplySourceAudioTracks {
+                route,
+                audio_tracks,
+            } => {
+                self.emit(ObsEvent::SourceTracksApplied {
+                    ok: false,
+                    route,
+                    audio_tracks,
+                    message: NOT_CONNECTED.to_owned(),
+                });
+                IdleResult::Continue
+            }
+            ObsCommand::WatchSource { route } => {
+                self.watch_route = Some(route);
+                IdleResult::Continue
+            }
             ObsCommand::Disconnect | ObsCommand::RefreshScenes => IdleResult::Continue,
         }
     }
@@ -455,6 +595,26 @@ impl Worker {
                     changed: false,
                     message: NOT_CONNECTED.to_owned(),
                 }),
+                Ok(ObsCommand::SyncAutoSources { route, .. }) => {
+                    self.emit(ObsEvent::AutoSourcesSynced {
+                        route,
+                        ok: false,
+                        changed: false,
+                        added_scenes: Vec::new(),
+                        removed_scenes: Vec::new(),
+                        message: NOT_CONNECTED.to_owned(),
+                    });
+                }
+                Ok(ObsCommand::ApplySourceAudioTracks {
+                    route,
+                    audio_tracks,
+                }) => self.emit(ObsEvent::SourceTracksApplied {
+                    ok: false,
+                    route,
+                    audio_tracks,
+                    message: NOT_CONNECTED.to_owned(),
+                }),
+                Ok(ObsCommand::WatchSource { route }) => self.watch_route = Some(route),
                 Ok(ObsCommand::RefreshScenes) => {}
                 Err(RecvTimeoutError::Timeout) => return WaitResult::Timeout,
                 Err(RecvTimeoutError::Disconnected) => return WaitResult::Shutdown,
@@ -467,6 +627,8 @@ impl Worker {
     fn run_session(&mut self, session: &mut Session, config: &ObsConfig) -> (SessionExit, bool) {
         let mut flags = SessionFlags::default();
         let mut healthy = false;
+        let mut source_watch = SourceWatch::new();
+        self.known_scenes.clear();
 
         // Streaming/recording state: query and emit the real Activity BEFORE Connected,
         // so the core's Connected handler (installer streaming/recording guards) already
@@ -498,6 +660,14 @@ impl Worker {
                     Err(exit) => return (exit, healthy),
                 }
                 continue;
+            }
+            if flags.source_poll_now || Instant::now() >= source_watch.next_poll {
+                flags.source_poll_now = false;
+                if let Err(exit) =
+                    self.poll_source_watch(session, config, &mut flags, &mut source_watch)
+                {
+                    return (exit, healthy);
+                }
             }
             if Instant::now() >= activity.next_poll {
                 if let Err(exit) = self.poll_activity(session, &mut flags, &mut activity) {
@@ -548,15 +718,58 @@ impl Worker {
                         return Some(exit);
                     }
                 }
-                ObsCommand::SetupSource { route } => {
-                    if let Err(exit) = self.setup_source(session, config, flags, route) {
+                ObsCommand::SetupSource {
+                    route,
+                    audio_tracks,
+                } => {
+                    if let Err(exit) =
+                        self.setup_source(session, config, flags, route, &audio_tracks)
+                    {
                         return Some(exit);
                     }
+                    flags.source_poll_now = true;
                 }
                 ObsCommand::RemoveSource { route } => {
                     if let Err(exit) = self.remove_source(session, config, flags, route) {
                         return Some(exit);
                     }
+                    flags.source_poll_now = true;
+                }
+                ObsCommand::SyncAutoSources {
+                    route,
+                    previous_route,
+                    target_scenes,
+                    cleanup_scenes,
+                    audio_tracks,
+                } => {
+                    if let Err(exit) = self.sync_auto_sources(
+                        session,
+                        config,
+                        flags,
+                        route,
+                        previous_route,
+                        &target_scenes,
+                        &cleanup_scenes,
+                        &audio_tracks,
+                    ) {
+                        return Some(exit);
+                    }
+                    flags.source_poll_now = true;
+                }
+                ObsCommand::ApplySourceAudioTracks {
+                    route,
+                    audio_tracks,
+                } => {
+                    if let Err(exit) =
+                        self.apply_source_audio_tracks(session, config, flags, route, &audio_tracks)
+                    {
+                        return Some(exit);
+                    }
+                    flags.source_poll_now = true;
+                }
+                ObsCommand::WatchSource { route } => {
+                    self.watch_route = Some(route);
+                    flags.source_poll_now = true;
                 }
             }
         }
@@ -825,6 +1038,8 @@ impl Worker {
             CallResult::Exit(exit) => return Err(exit),
         };
         let scenes = protocol::parse_scene_names(&list.data);
+        // The source poll reuses this snapshot instead of re-fetching the scene list.
+        self.known_scenes = scenes.clone();
         let list_current = list
             .data
             .get("currentProgramSceneName")
@@ -864,10 +1079,11 @@ impl Worker {
         config: &ObsConfig,
         flags: &mut SessionFlags,
         route: AudioRoute,
+        audio_tracks: &[u8],
     ) -> Result<(), SessionExit> {
         let outcome = match route {
-            AudioRoute::Cable => self.setup_steps(session, config, flags),
-            AudioRoute::ObsPlugin => self.setup_plugin_steps(session, config, flags),
+            AudioRoute::Cable => self.setup_steps(session, config, flags, audio_tracks),
+            AudioRoute::ObsPlugin => self.setup_plugin_steps(session, config, flags, audio_tracks),
         };
         match outcome {
             Ok(Ok(message)) => {
@@ -938,6 +1154,7 @@ impl Worker {
         session: &mut Session,
         config: &ObsConfig,
         flags: &mut SessionFlags,
+        audio_tracks: &[u8],
     ) -> Result<Result<String, String>, SessionExit> {
         let source_name = obs_source_name(&config.source_name, AudioRoute::Cable);
         let name = source_name.as_str();
@@ -1079,6 +1296,11 @@ impl Worker {
         // --- 4. Monitor type NONE, so the source never plays back into the stream mix ---
         self.set_monitor_none(session, flags, name)?;
 
+        // --- 4b. OBS audio tracks (all six track keys) ---
+        let tracks_error = self
+            .apply_input_audio_tracks(session, flags, name, audio_tracks)?
+            .err();
+
         // --- 5. Make sure the source is an enabled scene item in every scene ---
         let coverage =
             self.cover_scenes(session, flags, name, &scenes, created_scene.as_deref())?;
@@ -1100,6 +1322,9 @@ impl Worker {
         if let Some(error) = &device_error {
             parts.push(format!("could not set the capture device ({error})"));
         }
+        if let Some(error) = &tracks_error {
+            parts.push(format!("could not set the OBS audio tracks ({error})"));
+        }
         let (scene_parts, scenes_ok) = scene_coverage_parts(&coverage, total, created);
         parts.extend(scene_parts);
         if want_device.is_none() {
@@ -1108,7 +1333,7 @@ impl Worker {
             ));
         }
 
-        let ok = scenes_ok && device_error.is_none();
+        let ok = scenes_ok && device_error.is_none() && tracks_error.is_none();
         let message = format!("{}.", parts.join("; "));
         Ok(if ok { Ok(message) } else { Err(message) })
     }
@@ -1120,6 +1345,7 @@ impl Worker {
         session: &mut Session,
         config: &ObsConfig,
         flags: &mut SessionFlags,
+        audio_tracks: &[u8],
     ) -> Result<Result<String, String>, SessionExit> {
         let cable_name = obs_source_name(&config.source_name, AudioRoute::Cable);
         let derived_name = obs_source_name(&config.source_name, AudioRoute::ObsPlugin);
@@ -1261,6 +1487,11 @@ impl Worker {
         // --- 5. Monitor type NONE, best effort (plugin input has no device settings) ---
         self.set_monitor_none(session, flags, &name)?;
 
+        // --- 5b. OBS audio tracks (all six track keys) ---
+        let tracks_error = self
+            .apply_input_audio_tracks(session, flags, &name, audio_tracks)?
+            .err();
+
         // --- 6. Make sure the plugin input is an enabled scene item in every scene ---
         let coverage =
             self.cover_scenes(session, flags, &name, &scenes, created_scene.as_deref())?;
@@ -1273,13 +1504,20 @@ impl Worker {
         } else {
             format!("Plugin source '{name}' already exists")
         });
+        if let Some(error) = &tracks_error {
+            parts.push(format!("could not set the OBS audio tracks ({error})"));
+        }
         let (scene_parts, scenes_ok) = scene_coverage_parts(&coverage, total, created);
         parts.extend(scene_parts);
         parts.push(format!(
             "the VB-Cable source '{cable_name}' is left in place"
         ));
         let message = format!("{}.", parts.join("; "));
-        Ok(if scenes_ok { Ok(message) } else { Err(message) })
+        Ok(if scenes_ok && tracks_error.is_none() {
+            Ok(message)
+        } else {
+            Err(message)
+        })
     }
 
     /// `RemoveSource` for `AudioRoute::Cable`: resolve the exact
@@ -1506,6 +1744,647 @@ impl Worker {
                 details.join("; ")
             ),
         })
+    }
+
+    /// `ObsCommand::SyncAutoSources`: always emits exactly one `AutoSourcesSynced`
+    /// (unless the worker is shutting down). `Err(exit)` means the session ended.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_auto_sources(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        route: AudioRoute,
+        previous_route: Option<AudioRoute>,
+        target_scenes: &[String],
+        cleanup_scenes: &[String],
+        audio_tracks: &[u8],
+    ) -> Result<(), SessionExit> {
+        let outcome = self.sync_auto_steps(
+            session,
+            config,
+            flags,
+            route,
+            previous_route,
+            target_scenes,
+            cleanup_scenes,
+            audio_tracks,
+        );
+        match outcome {
+            Ok(report) => {
+                self.emit(ObsEvent::AutoSourcesSynced {
+                    route,
+                    ok: report.ok,
+                    changed: report.changed,
+                    added_scenes: report.added_scenes,
+                    removed_scenes: report.removed_scenes,
+                    message: report.message,
+                });
+                Ok(())
+            }
+            Err(exit) => {
+                if let Some(message) = source_action_exit_message("OBS source auto-sync", &exit) {
+                    self.emit(ObsEvent::AutoSourcesSynced {
+                        route,
+                        ok: false,
+                        changed: false,
+                        added_scenes: Vec::new(),
+                        removed_scenes: Vec::new(),
+                        message,
+                    });
+                }
+                Err(exit)
+            }
+        }
+    }
+
+    /// The automatic source management sequence. `Ok(report)` covers success, no-op and
+    /// reportable failure; `Err(exit)` means the session ended.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_auto_steps(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        route: AudioRoute,
+        previous_route: Option<AudioRoute>,
+        target_scenes: &[String],
+        cleanup_scenes: &[String],
+        audio_tracks: &[u8],
+    ) -> Result<SyncReport, SessionExit> {
+        let name = obs_source_name(&config.source_name, route);
+
+        // --- 1. Plugin route needs the plugin source kind in OBS ---
+        if route == AudioRoute::ObsPlugin {
+            match self.call(session, flags, "GetInputKindList", None) {
+                CallResult::Ok(response) => {
+                    let kinds = parse_input_kinds(&response.data);
+                    if !kinds.iter().any(|kind| is_plugin_input_kind(kind)) {
+                        return Ok(SyncReport::failure(PLUGIN_MISSING_ERROR.to_owned()));
+                    }
+                }
+                CallResult::Failed(response)
+                    if response.status.code == protocol::REQUEST_UNKNOWN_TYPE => {}
+                CallResult::Failed(response) => {
+                    return Ok(SyncReport::failure(format!(
+                        "Could not read the OBS input kind list: {}",
+                        response.error_text()
+                    )));
+                }
+                CallResult::Timeout => {
+                    return Ok(SyncReport::failure(
+                        "OBS did not answer GetInputKindList in time".to_owned(),
+                    ))
+                }
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        }
+
+        // --- 2. Exact derived name: wrong-kind collision, or the existing input ---
+        let inputs = match self.call(session, flags, "GetInputList", None) {
+            CallResult::Ok(response) => protocol::parse_input_list(&response.data),
+            CallResult::Failed(response) => {
+                return Ok(SyncReport::failure(format!(
+                    "Could not read the OBS input list: {}",
+                    response.error_text()
+                )));
+            }
+            CallResult::Timeout => {
+                return Ok(SyncReport::failure(
+                    "OBS did not answer GetInputList in time".to_owned(),
+                ))
+            }
+            CallResult::Exit(exit) => return Err(exit),
+        };
+        let existing = inputs.iter().find(|input| input.name == name).cloned();
+        if let Some(input) = &existing {
+            if !input_matches_route(input, route) {
+                return Ok(SyncReport::failure(wrong_kind_message(&name, route, input)));
+            }
+        }
+
+        // --- 3. Never create an input without a target scene ---
+        // `CreateInput` always adds the new input to a scene; with no managed target
+        // scene (all excluded or empty) excluded scenes must stay untouched.
+        if existing.is_none() && target_scenes.is_empty() {
+            return Ok(SyncReport {
+                ok: true,
+                changed: false,
+                added_scenes: Vec::new(),
+                removed_scenes: Vec::new(),
+                message: format!(
+                    "No managed scene needs '{name}' yet \u{2014} nothing was changed."
+                ),
+            });
+        }
+
+        // --- 4. Create the input when missing, inside a managed target scene only ---
+        let mut created = false;
+        let mut created_scene: Option<String> = None;
+        if existing.is_none() {
+            let current = match self.call(session, flags, "GetCurrentProgramScene", None) {
+                CallResult::Ok(response) => protocol::parse_current_scene(&response.data),
+                CallResult::Failed(_) | CallResult::Timeout => None,
+                CallResult::Exit(exit) => return Err(exit),
+            };
+            let target = current
+                .filter(|scene| target_scenes.iter().any(|known| known == scene))
+                .unwrap_or_else(|| target_scenes[0].clone());
+
+            let mut data = Map::new();
+            data.insert("inputName".into(), json!(name));
+            data.insert(
+                "inputKind".into(),
+                json!(match route {
+                    AudioRoute::Cable => protocol::INPUT_KIND_WASAPI,
+                    AudioRoute::ObsPlugin => INPUT_KIND_OBS_PLUGIN,
+                }),
+            );
+            data.insert("sceneName".into(), json!(target));
+            data.insert("sceneItemEnabled".into(), json!(true));
+            if route == AudioRoute::Cable {
+                if let Some(device) = config
+                    .capture_device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|device| !device.is_empty())
+                {
+                    data.insert("inputSettings".into(), json!({ "device_id": device }));
+                }
+            }
+            match self.call(session, flags, "CreateInput", Some(Value::Object(data))) {
+                CallResult::Ok(_) => {
+                    created = true;
+                    created_scene = Some(target);
+                }
+                // Raced with someone else creating it; treat as existing.
+                CallResult::Failed(response) if response.is_already_exists() => {}
+                CallResult::Failed(response) => {
+                    return Ok(SyncReport::failure(format!(
+                        "Could not create '{name}' in OBS: {}",
+                        response.error_text()
+                    )));
+                }
+                CallResult::Timeout => {
+                    return Ok(SyncReport::failure(format!(
+                        "OBS did not answer CreateInput for '{name}' in time"
+                    )));
+                }
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        }
+
+        // --- 5. Monitor type NONE, best effort (same as setup) ---
+        self.set_monitor_none(session, flags, &name)?;
+
+        // --- 6. Always converge the OBS audio tracks to the current selection ---
+        if let Err(error) = self.apply_input_audio_tracks(session, flags, &name, audio_tracks)? {
+            return Ok(SyncReport::failure(format!(
+                "Could not set the OBS audio tracks for '{name}': {error}. Scene items were not changed."
+            )));
+        }
+
+        // --- 7. Ensure an enabled top-level scene item in every target scene ---
+        // Existing items (even disabled ones) are left alone; no duplicates are added.
+        let mut added_scenes: Vec<String> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for scene in target_scenes {
+            if created_scene.as_deref() == Some(scene.as_str()) {
+                // CreateInput already added an enabled item in this scene.
+                added_scenes.push(scene.clone());
+                continue;
+            }
+            let items = match self.call(
+                session,
+                flags,
+                "GetSceneItemList",
+                Some(json!({ "sceneName": scene })),
+            ) {
+                CallResult::Ok(response) => protocol::parse_scene_items(&response.data),
+                CallResult::Failed(response) => {
+                    failures.push(format!(
+                        "could not check \u{201c}{scene}\u{201d}: {}",
+                        response.error_text()
+                    ));
+                    continue;
+                }
+                CallResult::Timeout => {
+                    failures.push(format!(
+                        "could not check \u{201c}{scene}\u{201d}: OBS did not answer GetSceneItemList in time"
+                    ));
+                    continue;
+                }
+                CallResult::Exit(exit) => return Err(exit),
+            };
+            if items.iter().any(|item| item.source_name == name) {
+                continue;
+            }
+            let data = json!({
+                "sceneName": scene,
+                "sourceName": name,
+                "sceneItemEnabled": true,
+            });
+            match self.call(session, flags, "CreateSceneItem", Some(data)) {
+                CallResult::Ok(_) => added_scenes.push(scene.clone()),
+                CallResult::Failed(response) if response.is_already_exists() => {}
+                CallResult::Failed(response) => failures.push(format!(
+                    "could not add it to \u{201c}{scene}\u{201d}: {}",
+                    response.error_text()
+                )),
+                CallResult::Timeout => failures.push(format!(
+                    "could not add it to \u{201c}{scene}\u{201d}: OBS did not answer CreateSceneItem in time"
+                )),
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        }
+
+        // --- 8. Route swap cleanup: only after the new source is fully ensured ---
+        let previous = previous_route.filter(|prev| *prev != route);
+        let mut removed_scenes: Vec<String> = Vec::new();
+        if failures.is_empty() {
+            if let Some(previous) = previous {
+                self.cleanup_previous_source(
+                    session,
+                    config,
+                    flags,
+                    previous,
+                    cleanup_scenes,
+                    &mut removed_scenes,
+                    &mut failures,
+                )?;
+            }
+        }
+
+        // --- 9. Result ---
+        let ok = failures.is_empty();
+        let changed = !added_scenes.is_empty() || !removed_scenes.is_empty();
+        let message = if !ok {
+            format!("Could not auto-sync '{name}': {}.", failures.join("; "))
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if created {
+                parts.push(format!("created '{name}'"));
+            }
+            if !added_scenes.is_empty() {
+                parts.push(format!(
+                    "added '{name}' to {} ({})",
+                    scene_count(added_scenes.len()),
+                    added_scenes.join(", ")
+                ));
+            }
+            if !removed_scenes.is_empty() {
+                let prev_name = previous
+                    .map(|prev| obs_source_name(&config.source_name, prev))
+                    .unwrap_or_default();
+                parts.push(format!(
+                    "removed '{prev_name}' from {} ({})",
+                    scene_count(removed_scenes.len()),
+                    removed_scenes.join(", ")
+                ));
+            }
+            if parts.is_empty() {
+                format!("'{name}' is already in place \u{2014} no changes.")
+            } else {
+                format!("{}.", capitalize_first(parts.join("; ")))
+            }
+        };
+        Ok(SyncReport {
+            ok,
+            changed,
+            added_scenes,
+            removed_scenes,
+            message,
+        })
+    }
+
+    /// Route-swap cleanup: removes top-level scene items of the previous route's exact
+    /// source from `cleanup_scenes`. The name must exist in `GetInputList` and have the
+    /// previous route's kind (a missing input or a foreign kind is left alone). Inputs
+    /// are never deleted; scenes outside `cleanup_scenes` (excluded scenes) are untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn cleanup_previous_source(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        previous: AudioRoute,
+        cleanup_scenes: &[String],
+        removed_scenes: &mut Vec<String>,
+        failures: &mut Vec<String>,
+    ) -> Result<(), SessionExit> {
+        let prev_name = obs_source_name(&config.source_name, previous);
+        let inputs = match self.call(session, flags, "GetInputList", None) {
+            CallResult::Ok(response) => protocol::parse_input_list(&response.data),
+            // Best-effort check: a failed read removes nothing.
+            CallResult::Failed(_) | CallResult::Timeout => return Ok(()),
+            CallResult::Exit(exit) => return Err(exit),
+        };
+        let Some(input) = inputs.iter().find(|input| input.name == prev_name) else {
+            return Ok(());
+        };
+        if !input_matches_route(input, previous) {
+            return Ok(());
+        }
+        for scene in cleanup_scenes {
+            let items = match self.call(
+                session,
+                flags,
+                "GetSceneItemList",
+                Some(json!({ "sceneName": scene })),
+            ) {
+                CallResult::Ok(response) => protocol::parse_scene_items(&response.data),
+                CallResult::Failed(response) => {
+                    failures.push(format!(
+                        "could not check \u{201c}{scene}\u{201d} for the previous source: {}",
+                        response.error_text()
+                    ));
+                    continue;
+                }
+                CallResult::Timeout => {
+                    failures.push(format!(
+                        "could not check \u{201c}{scene}\u{201d} for the previous source: OBS did not answer GetSceneItemList in time"
+                    ));
+                    continue;
+                }
+                CallResult::Exit(exit) => return Err(exit),
+            };
+            let mut scene_removed = false;
+            for item in items.iter().filter(|item| item.source_name == prev_name) {
+                let data = json!({
+                    "sceneName": scene,
+                    "sceneItemId": item.scene_item_id,
+                });
+                match self.call(session, flags, "RemoveSceneItem", Some(data)) {
+                    CallResult::Ok(_) => {
+                        if !scene_removed {
+                            scene_removed = true;
+                            removed_scenes.push(scene.clone());
+                        }
+                    }
+                    CallResult::Failed(response) => failures.push(format!(
+                        "could not remove the previous source item in \u{201c}{scene}\u{201d}: {}",
+                        response.error_text()
+                    )),
+                    CallResult::Timeout => failures.push(format!(
+                        "could not remove the previous source item in \u{201c}{scene}\u{201d}: OBS did not answer RemoveSceneItem in time"
+                    )),
+                    CallResult::Exit(exit) => return Err(exit),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `ObsCommand::ApplySourceAudioTracks`: always emits exactly one
+    /// `SourceTracksApplied` (unless the worker is shutting down).
+    fn apply_source_audio_tracks(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        route: AudioRoute,
+        audio_tracks: &[u8],
+    ) -> Result<(), SessionExit> {
+        let outcome =
+            self.apply_source_audio_tracks_steps(session, config, flags, route, audio_tracks);
+        match outcome {
+            Ok(Ok(message)) => {
+                self.emit(ObsEvent::SourceTracksApplied {
+                    ok: true,
+                    route,
+                    audio_tracks: audio_tracks.to_vec(),
+                    message,
+                });
+                Ok(())
+            }
+            Ok(Err(message)) => {
+                self.emit(ObsEvent::SourceTracksApplied {
+                    ok: false,
+                    route,
+                    audio_tracks: audio_tracks.to_vec(),
+                    message,
+                });
+                Ok(())
+            }
+            Err(exit) => {
+                if let Some(message) = source_action_exit_message("OBS audio track update", &exit) {
+                    self.emit(ObsEvent::SourceTracksApplied {
+                        ok: false,
+                        route,
+                        audio_tracks: audio_tracks.to_vec(),
+                        message,
+                    });
+                }
+                Err(exit)
+            }
+        }
+    }
+
+    fn apply_source_audio_tracks_steps(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        route: AudioRoute,
+        audio_tracks: &[u8],
+    ) -> Result<Result<String, String>, SessionExit> {
+        let name = obs_source_name(&config.source_name, route);
+        let inputs = match self.call(session, flags, "GetInputList", None) {
+            CallResult::Ok(response) => protocol::parse_input_list(&response.data),
+            CallResult::Failed(response) => {
+                return Ok(Err(format!(
+                    "Could not read the OBS input list: {}",
+                    response.error_text()
+                )));
+            }
+            CallResult::Timeout => {
+                return Ok(Err("OBS did not answer GetInputList in time".to_owned()));
+            }
+            CallResult::Exit(exit) => return Err(exit),
+        };
+        let Some(input) = inputs.iter().find(|input| input.name == name) else {
+            return Ok(Ok(format!(
+                "No source named '{name}' exists in OBS yet \u{2014} audio tracks will be set when it is created."
+            )));
+        };
+        if !input_matches_route(input, route) {
+            return Ok(Err(wrong_kind_message(&name, route, input)));
+        }
+        match self.apply_input_audio_tracks(session, flags, &name, audio_tracks)? {
+            Ok(()) => Ok(Ok(format!(
+                "Set '{name}' to {}.",
+                audio_tracks_label(audio_tracks)
+            ))),
+            Err(error) => Ok(Err(format!(
+                "Could not set the OBS audio tracks for '{name}': {error}"
+            ))),
+        }
+    }
+
+    /// Applies the OBS audio track selection (`SetInputAudioTracks`, all six track
+    /// keys) to `name`. Nested result: `Ok(Ok(()))` applied, `Ok(Err(message))`
+    /// reportable failure, `Err(exit)` session ended.
+    fn apply_input_audio_tracks(
+        &mut self,
+        session: &mut Session,
+        flags: &mut SessionFlags,
+        name: &str,
+        audio_tracks: &[u8],
+    ) -> Result<Result<(), String>, SessionExit> {
+        let data = json!({
+            "inputName": name,
+            "inputAudioTracks": protocol::audio_tracks_payload(audio_tracks),
+        });
+        match self.call(session, flags, "SetInputAudioTracks", Some(data)) {
+            CallResult::Ok(_) => Ok(Ok(())),
+            CallResult::Failed(response) => Ok(Err(format!(
+                "SetInputAudioTracks failed: {}",
+                response.error_text()
+            ))),
+            CallResult::Timeout => Ok(Err(
+                "OBS did not answer SetInputAudioTracks in time".to_owned()
+            )),
+            CallResult::Exit(exit) => Err(exit),
+        }
+    }
+
+    /// One cheap poll of the watched active-route source: input presence (exact name
+    /// and route kind via `GetInputList`), `GetInputAudioTracks`, and top-level scene
+    /// item presence per cached scene (`GetSceneItemList`; skipped when the input is
+    /// absent). Emits `SourceObserved` only when the observed state changed; OBS-level
+    /// failures skip the poll silently (no log spam).
+    fn poll_source_watch(
+        &mut self,
+        session: &mut Session,
+        config: &ObsConfig,
+        flags: &mut SessionFlags,
+        watch: &mut SourceWatch,
+    ) -> Result<(), SessionExit> {
+        watch.next_poll = Instant::now() + SOURCE_POLL_INTERVAL;
+        let Some(route) = self.watch_route else {
+            return Ok(());
+        };
+        let name = obs_source_name(&config.source_name, route);
+        if self.known_scenes.is_empty() {
+            // No scene list yet: nothing to observe.
+            return Ok(());
+        }
+        let scenes = self.known_scenes.clone();
+
+        // 1. Input list: exact name with the route's kind.
+        let inputs =
+            match self.call_with_timeout(session, flags, "GetInputList", None, SOURCE_POLL_TIMEOUT)
+            {
+                CallResult::Ok(response) => protocol::parse_input_list(&response.data),
+                CallResult::Failed(_) | CallResult::Timeout => return Ok(()),
+                CallResult::Exit(exit) => return Err(exit),
+            };
+        let found = inputs
+            .iter()
+            .any(|input| input.name == name && input_matches_route(input, route));
+        if !found {
+            let observed = ObservedSource {
+                route,
+                source_found: false,
+                present_scenes: Vec::new(),
+                disabled_scenes: Vec::new(),
+                audio_tracks: None,
+            };
+            return self.emit_observed(watch, observed);
+        }
+
+        // 2. OBS audio tracks (skipped after UnknownRequestType in this session).
+        let mut audio_tracks: Option<Vec<u8>> = if watch.tracks_unsupported {
+            None
+        } else {
+            match self.call_with_timeout(
+                session,
+                flags,
+                "GetInputAudioTracks",
+                Some(json!({ "inputName": name })),
+                SOURCE_POLL_TIMEOUT,
+            ) {
+                CallResult::Ok(response) => {
+                    let parsed = protocol::parse_input_audio_tracks(&response.data);
+                    if parsed.is_none() {
+                        self.log(format!("OBS returned no audio tracks for '{name}'"));
+                    }
+                    parsed
+                }
+                CallResult::Failed(response)
+                    if response.status.code == protocol::REQUEST_UNKNOWN_TYPE =>
+                {
+                    watch.tracks_unsupported = true;
+                    None
+                }
+                CallResult::Failed(_) | CallResult::Timeout => None,
+                CallResult::Exit(exit) => return Err(exit),
+            }
+        };
+        // A failed track read keeps the last observed selection so the state does not
+        // flap (presence-only changes still emit with the previous tracks).
+        if audio_tracks.is_none() {
+            audio_tracks = watch
+                .last_emitted
+                .as_ref()
+                .and_then(|last| last.audio_tracks.clone());
+        }
+
+        // 3. Top-level scene item presence in the cached scenes (OBS order).
+        let mut present_scenes: Vec<String> = Vec::new();
+        let mut disabled_scenes: Vec<String> = Vec::new();
+        for scene in &scenes {
+            let items = match self.call_with_timeout(
+                session,
+                flags,
+                "GetSceneItemList",
+                Some(json!({ "sceneName": scene })),
+                SOURCE_POLL_TIMEOUT,
+            ) {
+                CallResult::Ok(response) => protocol::parse_scene_items(&response.data),
+                CallResult::Failed(_) | CallResult::Timeout => continue,
+                CallResult::Exit(exit) => return Err(exit),
+            };
+            let mut matching = items
+                .iter()
+                .filter(|item| item.source_name == name)
+                .peekable();
+            if matching.peek().is_none() {
+                continue;
+            }
+            present_scenes.push(scene.clone());
+            if matching.all(|item| !item.enabled) {
+                disabled_scenes.push(scene.clone());
+            }
+        }
+        let observed = ObservedSource {
+            route,
+            source_found: true,
+            present_scenes,
+            disabled_scenes,
+            audio_tracks,
+        };
+        self.emit_observed(watch, observed)
+    }
+
+    /// Emits `SourceObserved` only when `observed` differs from the last emitted state.
+    fn emit_observed(
+        &mut self,
+        watch: &mut SourceWatch,
+        observed: ObservedSource,
+    ) -> Result<(), SessionExit> {
+        if watch.last_emitted.as_ref() == Some(&observed) {
+            return Ok(());
+        }
+        watch.last_emitted = Some(observed.clone());
+        self.emit(ObsEvent::SourceObserved {
+            route: observed.route,
+            source_found: observed.source_found,
+            present_scenes: observed.present_scenes,
+            disabled_scenes: observed.disabled_scenes,
+            audio_tracks: observed.audio_tracks,
+        });
+        Ok(())
     }
 
     /// Monitor type NONE, so the source never plays back into the stream mix.
@@ -1750,6 +2629,43 @@ fn input_is_plugin_kind(input: &protocol::InputInfo) -> bool {
             .unversioned_kind
             .as_deref()
             .is_some_and(is_plugin_input_kind)
+}
+
+/// True when an OBS input matches the exact source kind of `route`.
+fn input_matches_route(input: &protocol::InputInfo, route: AudioRoute) -> bool {
+    match route {
+        AudioRoute::Cable => input.is_kind(protocol::INPUT_KIND_WASAPI),
+        AudioRoute::ObsPlugin => input_is_plugin_kind(input),
+    }
+}
+
+/// Message for an exact-name collision with an input of another kind (same wording as
+/// the manual setup collision errors).
+fn wrong_kind_message(name: &str, route: AudioRoute, input: &protocol::InputInfo) -> String {
+    let kind = input.unversioned_kind.as_deref().unwrap_or({
+        if input.kind.is_empty() {
+            "unknown kind"
+        } else {
+            &input.kind
+        }
+    });
+    match route {
+        AudioRoute::Cable => format!(
+            "'{name}' already exists in OBS but is not an Audio Input Capture ({kind}). Rename or remove it, or choose another source name in Settings."
+        ),
+        AudioRoute::ObsPlugin => format!(
+            "'{name}' already exists in OBS but is not an Obs Music Manager direct source ({kind}). Rename or remove it, or choose another source name in Settings."
+        ),
+    }
+}
+
+/// Uppercases the first character of `text` (for sentence-style status messages).
+fn capitalize_first(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => text,
+    }
 }
 
 fn output_active(data: &Value) -> bool {

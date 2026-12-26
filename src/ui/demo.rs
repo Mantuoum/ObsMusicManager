@@ -990,6 +990,56 @@ fn scene_demo_settings_first_run(s: &mut AppState) {
     set_frozen_snapshot(s, snap);
 }
 
+/// Settings → OBS manage screen (setup complete) with automatic source management
+/// active: one excluded scene, tracks 1/2/4 selected and mixed per-scene live source
+/// status from the snapshot (Present, Disabled in OBS, Excluded, Not present).
+fn scene_demo_settings_source_management(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.auto_manage_obs_source = true;
+    snap.settings.source_excluded_scenes = vec!["Scene 3".into()];
+    snap.settings.obs_source_audio_tracks = vec![1, 2, 4];
+    snap.obs.scenes = vec![
+        "Scene 1".into(),
+        "Scene 2".into(),
+        "Scene 3".into(),
+        "Scene 4".into(),
+    ];
+    snap.obs.current_scene = Some("Scene 1".into());
+    snap.obs.source_presence = crate::api::ObsSourcePresence {
+        source_found: true,
+        present_scenes: vec!["Scene 1".into(), "Scene 2".into()],
+        disabled_scenes: vec!["Scene 2".into()],
+    };
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-auto-source-card");
+}
+
+/// Headless fixture helper: queues a scroll-into-view for `key` so the first rendered
+/// frame shows the lower management cards (the manage page is longer than one viewport).
+fn scroll_demo_to(s: &AppState, key: &'static str) {
+    let app = s.app.clone();
+    app.update(move |_st, tx| {
+        tx.scroll_into_view(key);
+    });
+}
+
+/// Settings → OBS manage screen with automatic source management turned off, no
+/// scenes known (empty OBS scene list) and only Track 6 selected: the exclusion list
+/// shows the muted connect hint.
+fn scene_demo_settings_source_management_offline(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.auto_manage_obs_source = false;
+    snap.settings.source_excluded_scenes.clear();
+    snap.settings.obs_source_audio_tracks = vec![6];
+    snap.obs.scenes.clear();
+    snap.obs.current_scene = None;
+    snap.obs.source_presence = crate::api::ObsSourcePresence::default();
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-auto-source-card");
+}
+
 /// Settings → OBS with a failed source removal result (`setup_ok = false`): the setup message
 /// card renders in the failure tone with the exact-name collision message.
 fn scene_demo_setup_failed(s: &mut AppState) {
@@ -1159,6 +1209,14 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-plugin-route-missing", scene_demo_plugin_route_missing),
     ("demo-setup-message", scene_demo_setup_message),
     ("demo-setup-failed", scene_demo_setup_failed),
+    (
+        "demo-settings-source-management",
+        scene_demo_settings_source_management,
+    ),
+    (
+        "demo-settings-source-management-offline",
+        scene_demo_settings_source_management_offline,
+    ),
     // Guided OBS setup states (numbered checklist + step-by-step wizard + Done action tiles).
     // Aliases name the flow steps explicitly; the setup card derives its expanded step from
     // the snapshot (Connect offline, Route once connected on the default route, Plugin once
