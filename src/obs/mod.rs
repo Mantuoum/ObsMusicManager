@@ -29,27 +29,35 @@
 //!     create it in the current program scene, monitor type NONE best effort, and
 //!     cover every scene with an enabled scene item. The cable input and its scene
 //!     items are left untouched.
-//! - `ObsCommand::SyncAutoSources { route, previous_route, target_scenes,
-//!   cleanup_scenes, audio_tracks }`: automatic source management. Emits exactly one
-//!   `AutoSourcesSynced { route, ok, changed, added_scenes, removed_scenes, message }`
-//!   (unless shutting down). The active route's input is resolved by exact derived
-//!   name (`obs_source_name`, never an arbitrary differently named plugin input):
+//! - `ObsCommand::SyncAutoSources { generation, route, target_scenes,
+//!   cleanup_scenes, cleanup_sources, audio_tracks }`: automatic source management.
+//!   Emits exactly one `AutoSourcesSynced { generation, route, ok, changed,
+//!   added_scenes, removed_scenes, cleanup_failed, message }` (unless shutting down).
+//!   The active route's input is resolved by exact derived name (`obs_source_name`,
+//!   never an arbitrary differently named plugin input):
 //!   - Plugin route needs the plugin kind in `GetInputKindList`; missing plugin or a
 //!     wrong-kind collision on the exact name -> `ok: false`, `changed: false`, no
-//!     modifications and no removal of the previous source.
+//!     modifications and no removal of any cleanup source.
 //!   - The input is created when missing (in a target scene only, so excluded
 //!     scenes are never touched; nothing is created when `target_scenes` is empty)
 //!     or reused; monitor type NONE best effort; `SetInputAudioTracks` is always
-//!     applied (a track failure fails the sync before scene items change).
+//!     applied to an ensured/existing active source (a track failure fails the sync
+//!     before scene items change). With no target scenes and no existing input the
+//!     active source is not ensured at all, but pending cleanup still runs.
 //!   - Each scene in `target_scenes` without any top-level scene item of that exact
 //!     source gets an enabled `CreateSceneItem`. Existing items (even disabled) are
 //!     left untouched; duplicates are never added; no other scene is touched.
-//!   - Only after the new route source is fully ensured/applied (and no scene item
-//!     operation failed) and `previous_route` differs from `route`: top-level scene
-//!     items of the previous route's exact source (verified by kind via
-//!     `GetInputList`) are removed from `cleanup_scenes`; inputs are never deleted;
-//!     the previous route's source is never adopted or modified if its kind does
-//!     not match or the name is missing.
+//!   - Cleanup of `cleanup_sources` (exact `{ route, name }` targets, never the
+//!     active route+name) runs once the active source is ensured/applied (or when
+//!     no target scene needs the active source): each cleanup source's top-level
+//!     scene items are removed from `cleanup_scenes` via `GetSceneItemList` +
+//!     `RemoveSceneItem` after verifying its kind via `GetInputList`. Inputs are
+//!     never deleted; a missing input is a confirmed no-op; a wrong-kind input is
+//!     left alone (never adopted/modified). A failure reading `GetInputList` for
+//!     cleanup, or a scene read/remove failure, makes the sync `ok: false` with
+//!     `cleanup_failed: true` while still reporting what was done; the caller keeps
+//!     those cleanup entries for retry. Superseded queued syncs are skipped with a
+//!     `changed: false` result for their generation instead of being executed.
 //!   - Idempotent: an already-satisfied state returns `ok: true, changed: false`
 //!     with empty `added_scenes`/`removed_scenes`. `changed` is true iff at least
 //!     one scene item was added or removed. Top-level scene items only; scene items
@@ -57,16 +65,28 @@
 //! - `ObsCommand::ApplySourceAudioTracks { route, audio_tracks }`: applies the track
 //!   selection (`SetInputAudioTracks`, all six keys) to the active route's existing
 //!   source by exact name; emits one `SourceTracksApplied { ok, route, audio_tracks,
-//!   message }`. A missing exact-name input is an ok no-op (`ok: true`); a wrong-kind
-//!   collision is `ok: false`; a `SetInputAudioTracks` error is `ok: false`.
+//!   source_found, message }`. A missing exact-name input is an ok no-op with
+//!   `source_found: false` (the caller must not treat the selection as applied); a
+//!   wrong-kind collision is `ok: false` with `source_found: true`; a
+//!   `SetInputAudioTracks` error is `ok: false` with `source_found: true`.
 //! - `ObsCommand::WatchSource { route }`: while connected, the worker watches that
-//!   route's exact source every `SOURCE_POLL_INTERVAL` (1.5 s, constant) and emits
+//!   route's exact source and polls input presence + `GetInputAudioTracks` every
+//!   `SOURCE_POLL_INTERVAL` (1.5 s, constant); top-level scene-item presence is
+//!   scanned less often (first poll / route or scene change and every
+//!   `SOURCE_PRESENCE_SCAN_EVERY`-th poll) with one bounded overall budget per poll
+//!   (remaining scene scans abort on the first timeout/failure). The next poll is
+//!   scheduled after the current poll finishes. Emits
 //!   `SourceObserved { route, source_found, present_scenes, disabled_scenes,
 //!   audio_tracks }` only when the observed state changes (presence of top-level
 //!   scene items per scene, all-disabled scenes, tracks from
 //!   `GetInputAudioTracks`). Polls reuse the last fetched scene list (no extra
 //!   `GetSceneList` per poll), skip scene-item queries when the input is absent, and
 //!   emit nothing while disconnected (the worker blocks on its command channel).
+//!   A malformed/missing `inputAudioTracks` map logs at most once per watch route
+//!   instead of every poll; a failed track read only reuses previously observed
+//!   tracks when they belong to the same route. A `WatchSource` deferred behind an
+//!   in-flight request survives a session loss/reconnect and stays the active watch
+//!   route.
 //! - `ObsCommand::RemoveSource { route }`: route-aware cleanup mirroring
 //!   `SetupSource`. Emits exactly one `SourceRemoved { ok, changed, message }` and
 //!   never deletes OBS inputs. Only top-level scene items are removed; scene items
@@ -149,6 +169,14 @@ pub struct ObsConfig {
     pub capture_device_id: Option<String>,
 }
 
+/// One exact source identity that automatic source management still needs to clean
+/// up (for example the previous audio route's source, or a renamed source).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupSource {
+    pub route: AudioRoute,
+    pub name: String,
+}
+
 #[derive(Debug)]
 pub enum ObsCommand {
     Connect(ObsConfig),
@@ -168,21 +196,24 @@ pub enum ObsCommand {
     },
     /// Automatic source management (see the module docs for the full contract).
     SyncAutoSources {
+        /// Monotonic request generation; echoed in `AutoSourcesSynced` so the
+        /// engine can ignore superseded results.
+        generation: u64,
         route: AudioRoute,
-        /// Route whose source scene items are removed from `cleanup_scenes` once
-        /// the new route's source is ensured (only when it differs from `route`).
-        previous_route: Option<AudioRoute>,
         /// Scenes that must contain the active route's source (non-excluded scenes
         /// with a playlist that has songs).
         target_scenes: Vec<String>,
-        /// Scenes from which the previous route's source items are removed after a
-        /// route swap (all current non-excluded scenes).
+        /// Scenes from which pending cleanup sources' scene items are removed.
         cleanup_scenes: Vec<String>,
+        /// Exact `{ route, name }` sources to clean up (previous routes / old names);
+        /// never the active route+name.
+        cleanup_sources: Vec<CleanupSource>,
         /// OBS audio tracks (`1..=6`) applied to the active route's source.
         audio_tracks: Vec<u8>,
     },
     /// Apply the track selection to the active route's existing source (ok no-op when
-    /// no source with the exact derived name exists yet).
+    /// no source with the exact derived name exists yet; `SourceTracksApplied`
+    /// reports `source_found: false` then).
     ApplySourceAudioTracks {
         route: AudioRoute,
         audio_tracks: Vec<u8>,
@@ -224,23 +255,29 @@ pub enum ObsEvent {
         message: String,
     },
     /// Result of `ObsCommand::SyncAutoSources` (one per command unless the worker is
-    /// shutting down). Handled quietly (log only) by the engine; manual feedback stays
-    /// in `SetupResult`/`SourceRemoved`. `changed` is true iff at least one scene item
-    /// was added or removed.
+    /// shutting down). Handled by the engine only when `generation` is still the
+    /// newest request; stale/superseded results are ignored. `cleanup_failed` is
+    /// true when pending cleanup could not be confirmed (retry on the next trigger).
+    /// `changed` is true iff at least one scene item was added or removed.
     AutoSourcesSynced {
+        generation: u64,
         route: AudioRoute,
         ok: bool,
         changed: bool,
         added_scenes: Vec<String>,
         removed_scenes: Vec<String>,
+        cleanup_failed: bool,
         message: String,
     },
     /// Result of `ObsCommand::ApplySourceAudioTracks`. Echoes the requested `route`
     /// and `audio_tracks` so the engine can match it to its in-flight request.
+    /// `source_found` is false for the missing-input ok no-op: the selection was not
+    /// applied and must not be marked confirmed.
     SourceTracksApplied {
         ok: bool,
         route: AudioRoute,
         audio_tracks: Vec<u8>,
+        source_found: bool,
         message: String,
     },
     /// Observed runtime state of the watched active-route source, emitted only when

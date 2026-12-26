@@ -1809,6 +1809,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_audio_track_values_do_not_quarantine_settings() {
+        let d = TempDir::new("v8-tracks-tolerant");
+        for (bad, want) in [
+            (r#"[-1]"#, vec![1u8]),
+            (r#"[300]"#, vec![1]),
+            (r#""2,4""#, vec![1]),
+            (r#"{"1":true}"#, vec![1]),
+            (r#"5"#, vec![1]),
+            (r#"null"#, vec![1]),
+            (r#"[0, 9]"#, vec![1]),
+            (r#"["2", null, 4]"#, vec![4]),
+        ] {
+            raw_doc(
+                &d.path().join("settings.json"),
+                &format!(
+                    r#"{{ "version": 8, "settings": {{ "obs_source_audio_tracks": {bad}, "volume": 0.42, "theme": "mocha", "obs_source_name": "Kept" }} }}"#
+                ),
+            );
+            let s = load_settings(d.path());
+            assert_eq!(s.obs_source_audio_tracks, want, "{bad}");
+            assert_eq!(s.volume, 0.42, "other fields survive {bad}");
+            assert_eq!(s.theme, "mocha", "other fields survive {bad}");
+            assert_eq!(s.obs_source_name, "Kept", "other fields survive {bad}");
+            assert!(
+                !d.path().join("settings.json.corrupt").exists(),
+                "tolerated value must not quarantine settings: {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn v8_source_settings_round_trip_through_disk() {
         let d = TempDir::new("v8-roundtrip");
         let mut s = Settings {

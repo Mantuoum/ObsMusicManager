@@ -76,9 +76,6 @@ fn next_tab(tab: SettingsTab, delta: isize) -> SettingsTab {
 }
 
 fn activate_tab(s: &mut AppState, tab: SettingsTab) {
-    if tab != SettingsTab::Appearance {
-        s.theme_editor = None;
-    }
     s.settings_tab = tab;
     if tab == SettingsTab::Audio && matches!(s.devices, DeviceList::Unloaded) {
         spawn_devices(s);
@@ -160,7 +157,6 @@ pub fn view(s: &AppState, _k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
             .control_size(ControlSize::Small)
             .help("Long explanations live in the Help & Guide (F1)")
             .on_press(|s: &mut AppState| {
-                s.theme_editor = None;
                 s.screen = Screen::Help;
             })
             .build(k)

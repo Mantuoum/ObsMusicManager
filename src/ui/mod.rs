@@ -970,9 +970,11 @@ pub(super) fn text_editing(s: &AppState) -> bool {
         || s.obs_password.focused
         || s.obs_source.focused
         || s.ytdlp.focused
-        || s.theme_editor
-            .as_ref()
-            .is_some_and(theme_editor::ThemeEditorState::any_focused)
+        || (s.screen == Screen::Settings
+            && s.settings_tab == SettingsTab::Appearance
+            && s.theme_editor
+                .as_ref()
+                .is_some_and(theme_editor::ThemeEditorState::any_focused))
 }
 
 /// True while a menu, dropdown, confirmation dialog or the log dialog covers the main screen.
@@ -1633,6 +1635,11 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         let notices = unseen_notices(&s.last_snapshot, s.last_notice_seq);
         for notice in notices {
             s.last_notice_seq = s.last_notice_seq.max(notice.seq);
+            if notice.level == NoticeLevel::Error && notice.message.contains("save theme") {
+                // A failed theme save keeps the Theme maker draft open with the engine's
+                // message inline instead of discarding it with only a transient toast.
+                theme_editor::fail_pending_save(s, &notice.message);
+            }
             match notice.level {
                 NoticeLevel::Success => toast(s, tx, notice.message),
                 NoticeLevel::Info => toast_info(s, tx, notice.message),
@@ -1707,13 +1714,23 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
-    // The theme maker only exists on Settings → Appearance; leaving the tab or screen
-    // discards the unsaved draft (purely local state, no disk or engine work).
+    // The theme maker draft is kept when leaving the tab or screen (Cancel / Save /
+    // discarding the draft are the only ways to end it). Blur its text fields while it is
+    // off screen so an unmounted focused field never blocks plain shortcuts on return.
     if s.theme_editor.is_some()
         && (s.screen != Screen::Settings || s.settings_tab != SettingsTab::Appearance)
     {
-        s.theme_editor = None;
-        s.open_select = None;
+        if let Some(ed) = s.theme_editor.as_mut() {
+            if theme_editor::blur_editor(ed) {
+                s.open_select = None;
+                changed = true;
+            }
+        }
+    }
+
+    // A theme save keeps the editor open until the engine snapshot confirms the saved
+    // theme is selected (or the engine reports an error / the bounded wait expires).
+    if theme_editor::confirm_pending_save(s, Instant::now()) {
         changed = true;
     }
 
@@ -2116,7 +2133,6 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_overlays(s);
         s.recording_shortcut = None;
         s.shortcut_error = None;
-        s.theme_editor = None;
         sync_drafts(s);
         s.settings_tab = SettingsTab::Obs;
         s.screen = Screen::Settings;
@@ -2127,7 +2143,6 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !(editing && !binding_allowed_while_editing(&shortcuts.help))
     {
         close_overlays(s);
-        s.theme_editor = None;
         s.screen = Screen::Help;
         return true;
     }
@@ -2137,7 +2152,6 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         close_overlays(s);
         s.recording_shortcut = None;
-        s.theme_editor = None;
         s.screen = Screen::Shortcuts;
         return true;
     }
@@ -2215,9 +2229,13 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.log_open = false;
             return true;
         }
-        // Close the in-app theme maker first; Esc must not leave Settings while the draft
-        // editor is open (a second Esc then goes back as usual).
-        if s.theme_editor.take().is_some() {
+        // Close the in-app theme maker first, but only on its own screen: Esc must not leave
+        // Settings → Appearance while the draft editor is open (a second Esc then goes back
+        // as usual). On other screens the open draft is kept untouched.
+        if s.screen == Screen::Settings
+            && s.settings_tab == SettingsTab::Appearance
+            && s.theme_editor.take().is_some()
+        {
             s.open_select = None;
             return true;
         }

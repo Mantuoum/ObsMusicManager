@@ -4,11 +4,17 @@
 //! resetting and cancelling never send a command or touch the disk. Only "Save theme"
 //! validates the draft and sends one `Command::SaveCustomTheme` to the core.
 
+use std::time::{Duration, Instant};
+
 use rune::{color::hex, Color, TextEdit, Tx};
 
 use super::theme::Pal;
 use super::{toast_info, AppState};
 use crate::api::{builtin_palette, is_builtin_theme_id, Command, CustomTheme, ThemePalette};
+
+/// How long the editor waits for the engine snapshot to confirm a submitted save before
+/// re-enabling Save with an inline error (the draft is never discarded by a timeout).
+pub const SAVE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Token keys in palette order (`ThemePalette` field order). The same order is used by
 /// `ThemeEditorState::colors`.
@@ -60,6 +66,17 @@ pub const TOKEN_GROUPS: [(&str, &[usize]); 4] = [
     ("Accent & status", &[11, 12, 13, 14, 15]),
 ];
 
+/// A `SaveCustomTheme` command sent to the engine and awaiting confirmation in the
+/// snapshot. The editor stays open with this pending save set until the snapshot shows
+/// the saved theme selected (close the editor), the engine reports an error (keep the
+/// draft with an inline error), or [`SAVE_CONFIRM_TIMEOUT`] elapses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingThemeSave {
+    pub id: String,
+    pub palette: ThemePalette,
+    pub started_at: Instant,
+}
+
 /// Draft state of the in-app theme maker/editor. Bounded: one name plus 16 hex strings,
 /// the selected base id and (when editing) the existing custom theme id.
 pub struct ThemeEditorState {
@@ -75,6 +92,8 @@ pub struct ThemeEditorState {
     pub colors: [TextEdit; 16],
     /// Inline validation error from the last Save attempt.
     pub error: Option<String>,
+    /// A save sent to the engine that is not yet confirmed by the snapshot.
+    pub pending_save: Option<PendingThemeSave>,
 }
 
 impl ThemeEditorState {
@@ -92,6 +111,7 @@ impl ThemeEditorState {
             base,
             colors: std::array::from_fn(|i| TextEdit::new(colors[i].clone())),
             error: None,
+            pending_save: None,
         }
     }
 
@@ -99,6 +119,22 @@ impl ThemeEditorState {
     pub fn any_focused(&self) -> bool {
         self.name.focused || self.colors.iter().any(|c| c.focused)
     }
+
+    /// True while a Save is awaiting engine confirmation (Save/Reset/Cancel are disabled).
+    pub fn saving(&self) -> bool {
+        self.pending_save.is_some()
+    }
+}
+
+/// Clear keyboard focus from the editor's text fields (called when the open draft leaves
+/// the Appearance screen so shortcuts are not blocked by an unmounted focused field).
+/// Returns true when any field was focused.
+pub fn blur_editor(ed: &mut ThemeEditorState) -> bool {
+    let mut changed = std::mem::replace(&mut ed.name.focused, false);
+    for field in &mut ed.colors {
+        changed |= std::mem::replace(&mut field.focused, false);
+    }
+    changed
 }
 
 /// True for `#RRGGBB` (ASCII hex digits, case-insensitive, surrounding whitespace ignored).
@@ -383,14 +419,19 @@ pub fn build_palette(ed: &ThemeEditorState) -> Result<ThemePalette, String> {
     })
 }
 
-/// Validate the draft and, when valid, send one `SaveCustomTheme` command, close the
-/// editor and show an informational toast. Invalid drafts stay open with an inline error.
-/// Nothing is sent or written while the user is editing.
+/// Validate the draft and, when valid, send one `SaveCustomTheme` command. The editor stays
+/// open with a pending save until the engine confirms it in the snapshot (see
+/// [`confirm_pending_save`]); invalid drafts stay open with an inline error and send
+/// nothing. Nothing is sent or written while the user is editing.
 pub fn save_theme_editor(s: &mut AppState, tx: &mut Tx) {
     let outcome: Result<(String, ThemePalette), String> = (|| {
         let Some(ed) = s.theme_editor.as_ref() else {
             return Err(String::new());
         };
+        if ed.pending_save.is_some() {
+            // A save is already in flight; ignore repeated presses.
+            return Err(String::new());
+        }
         let palette = build_palette(ed)?;
         let id = match &ed.editing_id {
             Some(id) => id.clone(),
@@ -408,17 +449,90 @@ pub fn save_theme_editor(s: &mut AppState, tx: &mut Tx) {
     })();
     match outcome {
         Ok((id, palette)) => {
-            s.theme_editor = None;
+            if let Some(ed) = s.theme_editor.as_mut() {
+                ed.error = None;
+                // Keep the id so a retry after a failed/timed-out save overwrites this
+                // theme instead of creating a duplicate with a `-2` suffix.
+                ed.editing_id = Some(id.clone());
+                ed.pending_save = Some(PendingThemeSave {
+                    id: id.clone(),
+                    palette: palette.clone(),
+                    started_at: Instant::now(),
+                });
+            }
             s.open_select = None;
             s.send(Command::SaveCustomTheme { id, palette });
             toast_info(s, tx, "Saving theme\u{2026}");
         }
         Err(msg) => {
             if let Some(ed) = s.theme_editor.as_mut() {
-                ed.error = if msg.is_empty() { None } else { Some(msg) };
+                if !msg.is_empty() {
+                    ed.error = Some(msg);
+                }
             }
         }
     }
+}
+
+/// True when the snapshot confirms `pending` was written and selected: a custom theme with
+/// the same id and exact palette exists and `settings.theme` selects it.
+fn save_confirmed(pending: &PendingThemeSave, custom_themes: &[CustomTheme], theme: &str) -> bool {
+    theme.trim().eq_ignore_ascii_case(&pending.id)
+        && custom_themes
+            .iter()
+            .any(|t| t.id.eq_ignore_ascii_case(&pending.id) && t.palette == pending.palette)
+}
+
+/// Reconcile a pending save with the latest engine snapshot (called from the UI poll, no
+/// timer of its own). Closes the editor once the snapshot confirms the theme was saved and
+/// selected; if the engine has not confirmed within [`SAVE_CONFIRM_TIMEOUT`], clears the
+/// pending state and keeps the draft open with an inline error. Returns true when state
+/// changed.
+pub fn confirm_pending_save(s: &mut AppState, now: Instant) -> bool {
+    let Some(ed) = s.theme_editor.as_ref() else {
+        return false;
+    };
+    let Some(pending) = ed.pending_save.as_ref() else {
+        return false;
+    };
+    let id = pending.id.clone();
+    let palette = pending.palette.clone();
+    let started_at = pending.started_at;
+    if save_confirmed(
+        &PendingThemeSave {
+            id,
+            palette,
+            started_at,
+        },
+        &s.last_snapshot.custom_themes,
+        &s.last_snapshot.settings.theme,
+    ) {
+        s.theme_editor = None;
+        s.open_select = None;
+        return true;
+    }
+    if now.saturating_duration_since(started_at) >= SAVE_CONFIRM_TIMEOUT {
+        if let Some(ed) = s.theme_editor.as_mut() {
+            ed.pending_save = None;
+            ed.error = Some("Saving the theme took too long \u{2014} try again.".to_string());
+        }
+        return true;
+    }
+    false
+}
+
+/// A failed save reported by the engine (Error notice): keep the draft open, clear the
+/// pending state and show the message inline. Returns true when a pending save was waiting.
+pub fn fail_pending_save(s: &mut AppState, message: &str) -> bool {
+    let Some(ed) = s.theme_editor.as_mut() else {
+        return false;
+    };
+    if ed.pending_save.is_none() {
+        return false;
+    }
+    ed.pending_save = None;
+    ed.error = Some(message.trim().to_string());
+    true
 }
 
 /// Preview palette built from the draft. Invalid tokens fall back to `fallback` colours
@@ -545,7 +659,7 @@ pub fn contrast_message(check: &ContrastCheck) -> Option<(bool, String)> {
     match &check.worst {
         None => Some((
             true,
-            "Contrast looks good \u{2014} text colours are at least 4.5:1 on the main surfaces."
+            "Text contrast looks good \u{2014} text colours are at least 4.5:1 on the main surfaces."
                 .to_string(),
         )),
         Some(issue) => {
@@ -557,7 +671,7 @@ pub fn contrast_message(check: &ContrastCheck) -> Option<(bool, String)> {
             Some((
                 false,
                 format!(
-                    "Contrast: {} on {} is {:.1}:1 (aim for 4.5:1).{}",
+                    "Text contrast: {} on {} is {:.1}:1 (aim for 4.5:1).{}",
                     issue.ink, issue.surface, issue.ratio, more
                 ),
             ))
@@ -729,7 +843,7 @@ mod tests {
         assert!(check.worst.is_none());
         let (ok, msg) = contrast_message(&check).expect("message");
         assert!(ok);
-        assert!(msg.contains("Contrast looks good"), "{msg}");
+        assert!(msg.contains("Text contrast looks good"), "{msg}");
 
         // Every built-in palette passes the same check (checked via a draft of its tokens).
         for bp in &crate::api::BUILTIN_PALETTES {
@@ -762,7 +876,7 @@ mod tests {
         assert!(check.issue_count > 0);
         let (ok, msg) = contrast_message(&check).expect("message");
         assert!(!ok);
-        assert!(msg.starts_with("Contrast: muted on card is "), "{msg}");
+        assert!(msg.starts_with("Text contrast: muted on card is "), "{msg}");
         assert!(msg.contains("(aim for 4.5:1)."), "{msg}");
         assert!(msg.contains("more pairs are below 4.5:1."), "{msg}");
         // Warnings never block saving: the palette itself is still valid.
@@ -802,5 +916,44 @@ mod tests {
         assert_eq!(id, "ocean");
         assert!(light);
         assert_eq!(colors[0], "#0E1013");
+    }
+
+    #[test]
+    fn blur_editor_clears_field_focus() {
+        let mut ed = editor("Focus", graphite_colors());
+        assert!(!blur_editor(&mut ed));
+        ed.name.focused = true;
+        ed.colors[3].focused = true;
+        assert!(blur_editor(&mut ed));
+        assert!(!ed.any_focused());
+        assert!(!blur_editor(&mut ed));
+    }
+
+    #[test]
+    fn pending_save_confirms_only_for_matching_id_palette_and_selection() {
+        let palette = build_palette(&editor("Ocean", graphite_colors())).unwrap();
+        let pending = PendingThemeSave {
+            id: "ocean".into(),
+            palette: palette.clone(),
+            started_at: Instant::now(),
+        };
+        let custom = CustomTheme {
+            id: "ocean".into(),
+            palette: palette.clone(),
+        };
+        let only = std::slice::from_ref(&custom);
+        assert!(save_confirmed(&pending, only, "ocean"));
+        assert!(save_confirmed(&pending, only, " OCEAN "));
+        // Wrong selection, different palette or missing theme never confirms.
+        assert!(!save_confirmed(&pending, only, "graphite"));
+        assert!(!save_confirmed(&pending, only, "ember"));
+        let mut other = palette.clone();
+        other.accent = "#000000".into();
+        let other_custom = CustomTheme {
+            id: "ocean".into(),
+            palette: other,
+        };
+        assert!(!save_confirmed(&pending, &[other_custom], "ocean"));
+        assert!(!save_confirmed(&pending, &[], "ocean"));
     }
 }

@@ -55,7 +55,12 @@ fn editor_field(k: &Kit, p: &Pal, label: &str, control: El) -> El {
         .child(control)
 }
 
-/// One colour row: live swatch, friendly label + technical token, hex input.
+/// Technical token shown under a friendly label only when the two differ
+/// (`muted` → "Muted text" repeats, `panel_deep` → "Deep panel" adds the exact key).
+const DISTINCT_TOKENS: [&str; 4] = ["panel_deep", "card_hover", "border_soft", "accent_soft"];
+
+/// One colour row: live swatch, friendly label (+ technical token only when it adds
+/// information; the tooltip always names both) and hex input.
 fn token_row(i: usize, ed: &ThemeEditorState, k: &Kit, p: &Pal) -> El {
     let token = theme_editor::TOKEN_KEYS[i];
     let label = theme_editor::TOKEN_LABELS[i];
@@ -92,6 +97,22 @@ fn token_row(i: usize, ed: &ThemeEditorState, k: &Kit, p: &Pal) -> El {
         })
         .build(k)
         .key(format!("theme-editor-{token}"));
+    let mut label_col = col().grow(1.0).min_w(0.0).gap(Space::XXS).child(
+        text(label)
+            .font(k.ty.small_medium)
+            .color(p.text)
+            .truncate()
+            .help(format!("{label} ({token})")),
+    );
+    if DISTINCT_TOKENS.contains(&token) {
+        label_col = label_col.child(
+            text(token)
+                .key(format!("theme-editor-token-{token}"))
+                .font(k.ty.small)
+                .color(p.faint)
+                .truncate(),
+        );
+    }
     row()
         .key(format!("theme-editor-row-{token}"))
         .w_full()
@@ -99,14 +120,7 @@ fn token_row(i: usize, ed: &ThemeEditorState, k: &Kit, p: &Pal) -> El {
         .gap(Space::MD)
         .center_y()
         .child(swatch)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(Space::XXS)
-                .child(text(label).font(k.ty.small_medium).color(p.text).truncate())
-                .child(text(token).font(k.ty.small).color(p.faint).truncate()),
-        )
+        .child(label_col)
         .child(input)
 }
 
@@ -300,6 +314,50 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
     } else {
         "Build a custom theme from any palette. Nothing is saved until you press Save theme."
     };
+    let saving = ed.saving();
+    let reset_btn = Button::new("Reset colours")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Large)
+        .icon(&widgets::REFRESH)
+        .disabled(saving)
+        .help(if saving {
+            "Saving the theme\u{2026}"
+        } else {
+            "Restore the colours of the last chosen Start from theme"
+        })
+        .on_press(|s: &mut AppState| theme_editor::reset_theme_editor(s))
+        .build(k)
+        .key("theme-editor-reset");
+    let cancel_btn = Button::new("Cancel")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Large)
+        .disabled(saving)
+        .help(if saving {
+            "Saving the theme\u{2026}"
+        } else {
+            "Close the editor without saving (Esc also cancels)"
+        })
+        .on_press(|s: &mut AppState| {
+            s.theme_editor = None;
+            s.open_select = None;
+        })
+        .build(k)
+        .key("theme-editor-cancel");
+    let save_btn = Button::new("Save theme")
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Large)
+        .icon(&widgets::CHECK)
+        .disabled(saving)
+        .help(if saving {
+            "Saving the theme\u{2026}"
+        } else {
+            "Validate and save this theme; nothing is written before you press this"
+        })
+        .on_press(|s: &mut AppState, tx: &mut Tx| theme_editor::save_theme_editor(s, tx))
+        .build(k)
+        .key("theme-editor-save");
+    // Primary actions live in the header so Save theme and Cancel are visible without
+    // scrolling (especially at 960x600); the colour editor scrolls below them.
     let header = col()
         .key("theme-editor-header")
         .w_full()
@@ -316,14 +374,18 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
                     text(title)
                         .key("theme-editor-title")
                         .font(k.ty.ui_medium)
-                        .color(p.text),
+                        .color(p.text)
+                        .nowrap(),
                 )
                 .child(pill(
                     if editing { "Custom theme" } else { "New theme" },
                     p.accent_soft,
                     p.accent_text(),
                     k.ty.small,
-                )),
+                ))
+                .child(el().grow(1.0))
+                .child(cancel_btn)
+                .child(save_btn),
         )
         .child(text(subtitle).font(k.ty.small).color(p.muted).wrap());
 
@@ -417,7 +479,7 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
         Some((ok, msg)) => (Some(ok), msg),
         None => (
             None,
-            "Contrast: fix the invalid colours above to see contrast hints.".to_string(),
+            "Text contrast: fix the invalid colours above to see contrast hints.".to_string(),
         ),
     };
     let (contrast_icon, contrast_color) = match contrast_ok {
@@ -463,32 +525,8 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
         .child(left)
         .child(right);
 
-    let reset_btn = Button::new("Reset colors")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Large)
-        .icon(&widgets::REFRESH)
-        .help("Restore the colours of the last chosen Start from theme")
-        .on_press(|s: &mut AppState| theme_editor::reset_theme_editor(s))
-        .build(k)
-        .key("theme-editor-reset");
-    let cancel_btn = Button::new("Cancel")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Large)
-        .help("Close the editor without saving (Esc also cancels)")
-        .on_press(|s: &mut AppState| {
-            s.theme_editor = None;
-            s.open_select = None;
-        })
-        .build(k)
-        .key("theme-editor-cancel");
-    let save_btn = Button::new("Save theme")
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Large)
-        .icon(&widgets::CHECK)
-        .help("Validate and save this theme; nothing is written before you press this")
-        .on_press(|s: &mut AppState, tx: &mut Tx| theme_editor::save_theme_editor(s, tx))
-        .build(k)
-        .key("theme-editor-save");
+    // Quiet secondary action below the colour grid; Save theme and Cancel stay in the
+    // header so the primary actions are visible in the first viewport.
     let footer = row()
         .key("theme-editor-footer")
         .w_full()
@@ -496,18 +534,12 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
         .gap(Space::MD)
         .center_y()
         .child(reset_btn)
-        .child(el().grow(1.0))
-        .child(cancel_btn)
-        .child(save_btn);
+        .child(el().grow(1.0));
 
-    let mut editor_el = card(p)
-        .key("theme-editor")
-        .child(header)
-        .child(fields)
-        .child(preview)
-        .child(contrast_el)
-        .child(grid);
+    let mut editor_el = card(p).key("theme-editor").child(header);
     if let Some(err) = &ed.error {
+        // Inline error right under the header so a rejected or failed save is visible
+        // without scrolling while the draft stays open.
         editor_el = editor_el.child(
             row()
                 .key("theme-editor-error")
@@ -516,7 +548,7 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
                 .w_full()
                 .min_w(0.0)
                 .gap(Space::SM)
-                .center_y()
+                .items_start()
                 .padding(Space::SM)
                 .radius(Radius::MD)
                 .fill(p.red.alpha(0.12))
@@ -536,7 +568,12 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
                 ),
         );
     }
-    editor_el.child(footer)
+    editor_el
+        .child(fields)
+        .child(preview)
+        .child(contrast_el)
+        .child(grid)
+        .child(footer)
 }
 
 pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
@@ -686,9 +723,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
                     .truncate(),
             );
         if active {
-            row_el = row_el
-                .child(icon(&widgets::CHECK, 13.0).color(p.accent))
-                .child(pill("Active", p.accent_soft, p.accent_text(), k.ty.small));
+            row_el = row_el.child(pill("Active", p.accent_soft, p.accent_text(), k.ty.small));
         } else {
             row_el = row_el.child(
                 Button::new("Use")
@@ -759,14 +794,14 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
                 .key("theme-import"),
         )
         .child(
-            Button::new("New theme template")
+            Button::new("Create JSON template")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .icon(&widgets::PLUS)
                 .help("Create an editable theme JSON template in config/themes")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.send(Command::CreateCustomThemeTemplate);
-                    toast_info(s, tx, "Creating a theme template\u{2026}");
+                    toast_info(s, tx, "Creating a JSON theme template\u{2026}");
                 })
                 .build(k)
                 .key("theme-template"),

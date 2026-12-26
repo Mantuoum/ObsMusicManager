@@ -15,9 +15,10 @@ use super::{
 };
 use crate::api::{
     AudioRoute, CoverImage, CustomTheme, ItemScale, ItemView, JobView, LogLine, Notice,
-    NoticeLevel, ObsInstallView, ObsKind, PendingPluginAction, PlayState, PluginInstallState,
-    PluginInstallView, PluginLinkState, PluginLinkView, PluginStats, PluginTargetView,
-    ShortcutAction, Snapshot, ThemePalette, TrackId, YtdlpInstallState, YtdlpInstallView,
+    NoticeLevel, ObsInstallView, ObsKind, ObsSourcePresence, PendingPluginAction, PlayState,
+    PluginInstallState, PluginInstallView, PluginLinkState, PluginLinkView, PluginStats,
+    PluginTargetView, ShortcutAction, Snapshot, ThemePalette, TrackId, YtdlpInstallState,
+    YtdlpInstallView,
 };
 use crate::audio::AudioDevice;
 
@@ -992,7 +993,8 @@ fn scene_demo_settings_first_run(s: &mut AppState) {
 
 /// Settings → OBS manage screen (setup complete) with automatic source management
 /// active: one excluded scene, tracks 1/2/4 selected and mixed per-scene live source
-/// status from the snapshot (Present, Disabled in OBS, Excluded, Not present).
+/// status from the snapshot (Present, Disabled in OBS, Excluded, No songs — skipped for
+/// the empty Scene 4 playlist).
 fn scene_demo_settings_source_management(s: &mut AppState) {
     scene_demo_setup_message(s);
     let mut snap = (*s.last_snapshot).clone();
@@ -1006,11 +1008,106 @@ fn scene_demo_settings_source_management(s: &mut AppState) {
         "Scene 4".into(),
     ];
     snap.obs.current_scene = Some("Scene 1".into());
-    snap.obs.source_presence = crate::api::ObsSourcePresence {
+    snap.obs.source_presence = ObsSourcePresence {
         source_found: true,
         present_scenes: vec!["Scene 1".into(), "Scene 2".into()],
         disabled_scenes: vec!["Scene 2".into()],
     };
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-auto-source-card");
+}
+
+/// Guided setup complete from live source presence only (`setup_message` is `None`):
+/// plugin route connected with a current plugin, source found and enabled in every
+/// song-bearing scene (Scene 1–3; Scene 4 has an empty playlist). Expected: the "You're
+/// set up" summary, without a setup result callout.
+fn scene_wizard_live_done(s: &mut AppState) {
+    scene_demo_plugin_connected(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.obs.setup_message = None;
+    snap.obs.setup_ok = true;
+    snap.obs.source_presence = ObsSourcePresence {
+        source_found: true,
+        present_scenes: vec!["Scene 1".into(), "Scene 2".into(), "Scene 3".into()],
+        disabled_scenes: Vec::new(),
+    };
+    set_frozen_snapshot(s, snap);
+}
+
+/// Wizard Set up source step with a failed automatic source sync: the readiness line
+/// turns red and the engine error shows inline (also in the Automatic source management
+/// card below).
+fn scene_wizard_auto_source_error(s: &mut AppState) {
+    scene_demo_plugin_connected(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.obs.auto_source_error = Some(
+        "Could not add the source to scene \"Scene 2\": OBS refused the scene item request.".into(),
+    );
+    set_frozen_snapshot(s, snap);
+}
+
+/// Completed setup with a failed automatic source sync: the Automatic source management
+/// card shows the engine error in red (scrolled into view).
+fn scene_auto_source_error(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.obs.auto_source_error = Some(
+        "Could not add the source to scene \"Scene 2\": OBS refused the scene item request.".into(),
+    );
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-auto-source-card");
+}
+
+/// Completed setup after a manual Remove source from all scenes while automatic source
+/// management is on: the card shows the paused-placement hint.
+fn scene_source_paused(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.auto_manage_obs_source = true;
+    snap.obs.auto_source_suppressed = true;
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-auto-source-card");
+}
+
+/// Completed setup with no OBS audio tracks selected: the tracks card shows the amber
+/// warning instead of a "Mixed into" summary.
+fn scene_audio_tracks_empty(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.obs_source_audio_tracks.clear();
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-audio-tracks-card");
+}
+
+/// Completed setup with a saved exclusion whose scene OBS no longer reports: the exclusion
+/// list still shows the stale name as "Not in OBS" (checked, so it can be un-excluded).
+fn scene_source_stale_exclusion(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.source_excluded_scenes = vec!["Scene 3".into(), "Deleted Scene".into()];
+    snap.obs.source_presence = ObsSourcePresence {
+        source_found: true,
+        present_scenes: vec![
+            "Scene 1".into(),
+            "Scene 2".into(),
+            "Scene 3".into(),
+            "Scene 4".into(),
+        ],
+        disabled_scenes: Vec::new(),
+    };
+    set_frozen_snapshot(s, snap);
+    scroll_demo_to(s, "obs-auto-source-card");
+}
+
+/// Completed setup with OBS connected but reporting no scenes: the card says "No scenes
+/// reported by OBS." (not the offline connect hint).
+fn scene_source_no_scenes(s: &mut AppState) {
+    scene_demo_setup_message(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.source_excluded_scenes.clear();
+    snap.obs.scenes.clear();
+    snap.obs.current_scene = None;
+    snap.obs.source_presence = ObsSourcePresence::default();
     set_frozen_snapshot(s, snap);
     scroll_demo_to(s, "obs-auto-source-card");
 }
@@ -1024,18 +1121,24 @@ fn scroll_demo_to(s: &AppState, key: &'static str) {
     });
 }
 
-/// Settings → OBS manage screen with automatic source management turned off, no
-/// scenes known (empty OBS scene list) and only Track 6 selected: the exclusion list
-/// shows the muted connect hint.
+/// Settings → OBS on a truly offline first-run style screen with automatic source
+/// management off, no scenes known and only Track 6 selected: the wizard shows the offline
+/// Connect step and the Automatic source management card (scrolled into view) shows the
+/// offline connect hint and the audio tracks card has no "Mixed into" summary.
 fn scene_demo_settings_source_management_offline(s: &mut AppState) {
     scene_demo_setup_message(s);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.auto_manage_obs_source = false;
     snap.settings.source_excluded_scenes.clear();
     snap.settings.obs_source_audio_tracks = vec![6];
+    snap.obs.connected = false;
+    snap.obs.version.clear();
     snap.obs.scenes.clear();
     snap.obs.current_scene = None;
-    snap.obs.source_presence = crate::api::ObsSourcePresence::default();
+    snap.obs.setup_message = None;
+    snap.obs.error = None;
+    snap.obs.source_presence = ObsSourcePresence::default();
+    snap.plugin_link = PluginLinkView::default();
     set_frozen_snapshot(s, snap);
     scroll_demo_to(s, "obs-auto-source-card");
 }
@@ -1217,16 +1320,26 @@ pub(super) const SCENES: &[SceneEntry] = &[
         "demo-settings-source-management-offline",
         scene_demo_settings_source_management_offline,
     ),
+    ("demo-source-no-scenes", scene_source_no_scenes),
+    ("demo-source-stale-exclusion", scene_source_stale_exclusion),
+    ("demo-source-paused", scene_source_paused),
+    ("demo-auto-source-error", scene_auto_source_error),
+    ("demo-audio-tracks-empty", scene_audio_tracks_empty),
     // Guided OBS setup states (numbered checklist + step-by-step wizard + Done action tiles).
     // Aliases name the flow steps explicitly; the setup card derives its expanded step from
     // the snapshot (Connect offline, Route once connected on the default route, Plugin once
-    // confirmed, Source when the plugin is ready, Done when the source setup succeeded) unless
-    // a fixture pins one.
+    // confirmed, Source when the plugin is ready, Done when the source setup succeeded or the
+    // live source presence already covers every song-bearing scene) unless a fixture pins one.
     ("demo-wizard-connect", scene_demo_settings_first_run),
     ("demo-wizard-route", scene_demo_settings_obs),
     ("demo-wizard-install", scene_wizard_install),
     ("demo-wizard-source", scene_demo_plugin_connected),
     ("demo-wizard-done", scene_demo_setup_message),
+    ("demo-wizard-live-done", scene_wizard_live_done),
+    (
+        "demo-wizard-auto-source-error",
+        scene_wizard_auto_source_error,
+    ),
     ("demo-wizard-cable-source", scene_demo_settings_cable),
     ("demo-wizard-cable-done", scene_wizard_cable_done),
     ("demo-wizard-edit", scene_wizard_edit),

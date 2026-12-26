@@ -145,7 +145,6 @@ pub(super) fn top_bar(
                 .on_press(|s: &mut AppState| {
                     s.screen = Screen::Main;
                     close_overlays(s);
-                    s.theme_editor = None;
                     s.recording_shortcut = None;
                     s.shortcut_error = None;
                 })
@@ -356,11 +355,16 @@ pub(super) fn confirm_dialog(
         ),
         Confirm::RemoveObsSource { route, base } => {
             let name = obs_source_name(base, *route);
+            let auto_note = if snap.settings.auto_manage_obs_source {
+                " Automatic source management is on: after this removal, automatic placement stays paused until you click Set up OBS source, switch the audio route, or toggle automatic management."
+            } else {
+                ""
+            };
             (
                 "confirm-remove-obs-source",
                 "Remove OBS source?".to_string(),
                 format!(
-                    "Remove the OBS source \"{name}\" from every scene? This removes its top-level scene items only (items inside OBS groups are left in place). Other sources and inputs are left alone, and nothing is deleted from disk."
+                    "Remove the OBS source \"{name}\" from every scene? This removes its top-level scene items only (items inside OBS groups are left in place). Other sources and inputs are left alone, and nothing is deleted from disk.{auto_note}"
                 ),
                 "Remove from all scenes",
                 "confirm-remove-obs-source-ok",

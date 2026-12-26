@@ -13,7 +13,7 @@ use super::super::widgets::{self, *};
 use super::super::AppState;
 use super::common::{card, divider, section_title, setting_row};
 use crate::api::{
-    audio_tracks_label, set_scene_excluded, toggle_audio_track, ObsSourcePresence, Snapshot,
+    set_scene_excluded, toggle_audio_track, ObsSourcePresence, Playlist, Snapshot,
     OBS_AUDIO_TRACK_COUNT,
 };
 
@@ -28,6 +28,12 @@ pub(super) enum SceneSourceStatus {
     DisabledInObs,
     /// No top-level scene item of the source exists in the scene.
     Missing,
+    /// The scene has no bound playlist or an empty playlist, so automatic
+    /// management skips it.
+    NoSongs,
+    /// A saved exclusion names a scene OBS no longer reports (still shown so it
+    /// can be un-excluded).
+    NotInObs,
 }
 
 impl SceneSourceStatus {
@@ -37,6 +43,8 @@ impl SceneSourceStatus {
             SceneSourceStatus::Present => "Present",
             SceneSourceStatus::DisabledInObs => "Disabled in OBS",
             SceneSourceStatus::Missing => "Not present",
+            SceneSourceStatus::NoSongs => "No songs \u{2014} skipped",
+            SceneSourceStatus::NotInObs => "Not in OBS",
         }
     }
 
@@ -46,19 +54,51 @@ impl SceneSourceStatus {
             SceneSourceStatus::Present => p.accent_text(),
             SceneSourceStatus::DisabledInObs => p.amber_text(),
             SceneSourceStatus::Missing => p.faint,
+            SceneSourceStatus::NoSongs => p.muted,
+            SceneSourceStatus::NotInObs => p.faint,
         }
     }
 }
 
-/// Per-scene source status shown beside each scene's exclusion toggle: excluded
-/// wins over the live OBS presence; a disabled scene item never claims "Present".
+/// True when `scene` has a bound playlist with at least one track (a "song-bearing"
+/// scene that automatic source management targets).
+pub(super) fn scene_has_songs(playlists: &[Playlist], scene: &str) -> bool {
+    playlists
+        .iter()
+        .any(|pl| pl.scene.as_deref() == Some(scene) && !pl.items.is_empty())
+}
+
+/// Scenes shown in the exclusion list: every OBS scene in order, followed by saved
+/// exclusions whose scene OBS no longer reports (so stale names can be un-excluded).
+pub(super) fn exclusion_scenes(scenes: &[String], excluded: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = scenes.to_vec();
+    for name in excluded {
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Per-scene source status shown beside each scene's exclusion toggle. A stale saved
+/// exclusion wins (so it can be un-excluded), then an excluded scene, then scenes
+/// without songs (skipped), then the live OBS presence (disabled never claims
+/// "Present").
 pub(super) fn scene_source_status(
     scene: &str,
+    in_obs: bool,
     excluded: bool,
+    has_songs: bool,
     presence: &ObsSourcePresence,
 ) -> SceneSourceStatus {
+    if !in_obs {
+        return SceneSourceStatus::NotInObs;
+    }
     if excluded {
         return SceneSourceStatus::Excluded;
+    }
+    if !has_songs {
+        return SceneSourceStatus::NoSongs;
     }
     if presence.disabled_in(scene) {
         return SceneSourceStatus::DisabledInObs;
@@ -148,7 +188,15 @@ fn scene_exclusion_row(
         .source_excluded_scenes
         .iter()
         .any(|existing| existing == scene);
-    let status = scene_source_status(scene, excluded, &snap.obs.source_presence);
+    let in_obs = snap.obs.scenes.iter().any(|existing| existing == scene);
+    let has_songs = scene_has_songs(&snap.playlists, scene);
+    let status = scene_source_status(
+        scene,
+        in_obs,
+        excluded,
+        has_songs,
+        &snap.obs.source_presence,
+    );
     let name = scene.to_string();
     let toggle = move |s: &mut AppState| {
         let scene = name.clone();
@@ -185,7 +233,13 @@ fn scene_exclusion_row(
             "Exclude",
             format!("Exclude {scene}"),
             if excluded {
-                format!("Include \u{201c}{scene}\u{201d} in automatic source management again")
+                if in_obs {
+                    format!("Include \u{201c}{scene}\u{201d} in automatic source management again")
+                } else {
+                    format!(
+                        "\u{201c}{scene}\u{201d} is not in OBS \u{2014} untick to forget this saved exclusion"
+                    )
+                }
             } else {
                 format!("Never auto-manage or auto-start \u{201c}{scene}\u{201d}")
             },
@@ -194,10 +248,66 @@ fn scene_exclusion_row(
         ))
 }
 
+/// Compact error callout for a failed automatic source change (`obs.auto_source_error`).
+pub(super) fn auto_source_error_row(k: &Kit, p: &Pal, key: &'static str, message: &str) -> El {
+    row()
+        .key(format!("{key}-row"))
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::SM)
+        .items_start()
+        .padding(Space::SM)
+        .radius(Radius::MD)
+        .fill(p.red.alpha(0.08))
+        .border(1.0, p.red.alpha(0.5))
+        .child(
+            el().mt(Space::XXS)
+                .child(icon(&widgets::ERROR, 14.0).color(p.red)),
+        )
+        .child(
+            text(message.to_string())
+                .key(key)
+                .font(k.ty.small)
+                .color(p.red_text())
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+/// Compact paused hint shown after a manual removal while automatic source
+/// management is on (`obs.auto_source_suppressed`).
+fn auto_source_paused_row(k: &Kit, p: &Pal) -> El {
+    row()
+        .key("obs-auto-source-paused-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::SM)
+        .items_start()
+        .padding(Space::SM)
+        .radius(Radius::MD)
+        .fill(p.amber.alpha(0.08))
+        .border(1.0, p.amber.alpha(0.45))
+        .child(
+            el().mt(Space::XXS)
+                .child(icon(&widgets::WARNING, 14.0).color(p.amber)),
+        )
+        .child(
+            text("Automatic placement paused after manual removal \u{2014} Set up OBS source, switch route, or toggle automatic management to resume.")
+                .key("obs-auto-source-paused")
+                .font(k.ty.small)
+                .color(p.amber_text())
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 /// Automatic source management card: the master switch plus the scene exclusion
 /// list with live per-scene source status.
 pub(super) fn auto_source_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) -> El {
-    let on = s.settings().auto_manage_obs_source;
+    let st = s.settings();
+    let on = st.auto_manage_obs_source;
     let manage_switch = Switch::new(on)
         .label("Automatic source management")
         .hide_label()
@@ -216,14 +326,31 @@ pub(super) fn auto_source_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) 
             p,
             "Automatic source management",
             Some(
-                "Keeps the active source in scenes with songs; switches sources when the audio route changes. Excluded scenes are never changed automatically.",
+                "Keeps the active route\u{2019}s source in scenes with songs and switches sources when the audio route changes. Only placement and cleanup follow this switch; OBS audio tracks are always applied.",
             ),
             manage_switch,
         ));
-    let scenes = &snap.obs.scenes;
-    if scenes.is_empty() {
+    if let Some(err) = snap
+        .obs
+        .auto_source_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        body = body.child(auto_source_error_row(k, p, "obs-auto-source-error", err));
+    }
+    if snap.obs.auto_source_suppressed {
+        body = body.child(auto_source_paused_row(k, p));
+    }
+    let listed = exclusion_scenes(&snap.obs.scenes, &st.source_excluded_scenes);
+    if listed.is_empty() {
+        let empty = if snap.obs.connected {
+            "No scenes reported by OBS."
+        } else {
+            "Connect to OBS to list scenes."
+        };
         body = body.child(divider(p)).child(
-            text("Connect to OBS to list scenes.")
+            text(empty)
                 .key("obs-source-exclusion-empty")
                 .font(k.ty.small)
                 .color(p.muted)
@@ -231,17 +358,17 @@ pub(super) fn auto_source_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) 
         );
     } else {
         body = body.child(divider(p)).child(
-            text("Excluded scenes aren't auto-managed or auto-started.")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
+            text("Scene exclusions")
+                .key("obs-source-exclusions-label")
+                .font(k.ty.small_medium)
+                .color(p.muted),
         );
         let mut list = col()
             .key("obs-source-exclusions")
             .w_full()
             .min_w(0.0)
             .gap(Space::XS);
-        for (index, scene) in scenes.iter().enumerate() {
+        for (index, scene) in listed.iter().enumerate() {
             list = list.child(scene_exclusion_row(s, k, p, snap, index, scene));
         }
         body = body.child(list);
@@ -278,8 +405,7 @@ pub(super) fn audio_tracks_card(s: &AppState, k: &Kit, p: &Pal) -> El {
             toggle,
         ));
     }
-    let summary = audio_tracks_label(&selected);
-    card(p)
+    let mut card_el = card(p)
         .key("obs-audio-tracks-card")
         .child(section_title(
             k,
@@ -287,19 +413,37 @@ pub(super) fn audio_tracks_card(s: &AppState, k: &Kit, p: &Pal) -> El {
             "OBS audio tracks",
             Some("Which OBS audio tracks the app's source is mixed into for recording/streaming."),
         ))
-        .child(tracks_row)
-        .child(
-            text(format!("Mixed into: {summary}"))
-                .key("obs-audio-tracks-summary")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        )
+        .child(tracks_row);
+    if selected.is_empty() {
+        card_el = card_el.child(
+            row()
+                .key("obs-audio-tracks-empty-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::SM)
+                .items_start()
+                .child(
+                    el().mt(Space::XXS)
+                        .child(icon(&widgets::WARNING, 14.0).color(p.amber)),
+                )
+                .child(
+                    text("No tracks selected \u{2014} OBS won't record or stream this source.")
+                        .key("obs-audio-tracks-empty")
+                        .font(k.ty.small)
+                        .color(p.amber_text())
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    card_el
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::audio_tracks_label;
 
     fn presence(present: &[&str], disabled: &[&str]) -> ObsSourcePresence {
         ObsSourcePresence {
@@ -309,40 +453,123 @@ mod tests {
         }
     }
 
+    fn playlist(scene: Option<&str>, items: Vec<u64>) -> Playlist {
+        Playlist {
+            id: 1,
+            name: scene.unwrap_or("none").to_string(),
+            scene: scene.map(str::to_string),
+            mode: crate::api::PlaybackMode::Shuffle,
+            on_enter: crate::api::OnEnter::Fresh,
+            items,
+            paused: false,
+        }
+    }
+
     #[test]
-    fn scene_status_covers_present_disabled_missing_and_excluded() {
+    fn scene_status_covers_present_disabled_missing_excluded_no_songs_and_stale() {
         let p = presence(&["Scene 1", "Scene 2"], &["Scene 2"]);
         assert_eq!(
-            scene_source_status("Scene 1", false, &p),
+            scene_source_status("Scene 1", true, false, true, &p),
             SceneSourceStatus::Present
         );
         assert_eq!(
-            scene_source_status("Scene 2", false, &p),
+            scene_source_status("Scene 2", true, false, true, &p),
             SceneSourceStatus::DisabledInObs
         );
         assert_eq!(
-            scene_source_status("Scene 3", false, &p),
+            scene_source_status("Scene 3", true, false, true, &p),
             SceneSourceStatus::Missing
         );
         // Excluded wins over the live OBS state.
         assert_eq!(
-            scene_source_status("Scene 1", true, &p),
+            scene_source_status("Scene 1", true, true, true, &p),
             SceneSourceStatus::Excluded
         );
         assert_eq!(
-            scene_source_status("Scene 2", true, &p),
+            scene_source_status("Scene 2", true, true, true, &p),
             SceneSourceStatus::Excluded
         );
-        // No source at all: every non-excluded scene is missing.
+        // Scenes without songs are skipped, not "Not present".
+        assert_eq!(
+            scene_source_status("Scene 3", true, false, false, &p),
+            SceneSourceStatus::NoSongs
+        );
+        assert_eq!(
+            scene_source_status("Scene 1", true, false, false, &p),
+            SceneSourceStatus::NoSongs
+        );
+        // Excluded still shows as Excluded for a songless scene that is in OBS.
+        assert_eq!(
+            scene_source_status("Scene 3", true, true, false, &p),
+            SceneSourceStatus::Excluded
+        );
+        // A saved exclusion whose scene OBS no longer reports is shown as stale.
+        assert_eq!(
+            scene_source_status("Old Scene", false, true, false, &p),
+            SceneSourceStatus::NotInObs
+        );
+        assert_eq!(
+            scene_source_status("Old Scene", false, false, true, &p),
+            SceneSourceStatus::NotInObs
+        );
+        // No source at all: every non-excluded scene with songs is missing.
         let none = ObsSourcePresence::default();
         assert_eq!(
-            scene_source_status("Scene 1", false, &none),
+            scene_source_status("Scene 1", true, false, true, &none),
             SceneSourceStatus::Missing
         );
         assert_eq!(SceneSourceStatus::Present.label(), "Present");
         assert_eq!(SceneSourceStatus::DisabledInObs.label(), "Disabled in OBS");
         assert_eq!(SceneSourceStatus::Missing.label(), "Not present");
         assert_eq!(SceneSourceStatus::Excluded.label(), "Excluded");
+        assert_eq!(
+            SceneSourceStatus::NoSongs.label(),
+            "No songs \u{2014} skipped"
+        );
+        assert_eq!(SceneSourceStatus::NotInObs.label(), "Not in OBS");
+    }
+
+    #[test]
+    fn exclusion_scenes_keep_obs_order_and_append_stale_saved_names() {
+        let scenes = vec!["Scene 1".to_string(), "Scene 2".to_string()];
+        assert_eq!(exclusion_scenes(&scenes, &[]), scenes);
+        let listed = exclusion_scenes(
+            &scenes,
+            &[
+                "Scene 2".to_string(),
+                "Old Scene".to_string(),
+                "Old Scene".to_string(),
+                "Scene 1".to_string(),
+            ],
+        );
+        assert_eq!(
+            listed,
+            vec![
+                "Scene 1".to_string(),
+                "Scene 2".to_string(),
+                "Old Scene".to_string()
+            ]
+        );
+        // Offline with saved exclusions: stale names still appear so they can be cleared.
+        assert_eq!(
+            exclusion_scenes(&[], &["Old Scene".to_string()]),
+            vec!["Old Scene".to_string()]
+        );
+        assert!(exclusion_scenes(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn scene_has_songs_requires_bound_playlist_with_items() {
+        let playlists = vec![
+            playlist(Some("Scene 1"), vec![1, 2]),
+            playlist(Some("Scene 2"), vec![]),
+            playlist(None, vec![3]),
+        ];
+        assert!(scene_has_songs(&playlists, "Scene 1"));
+        assert!(!scene_has_songs(&playlists, "Scene 2"));
+        assert!(!scene_has_songs(&playlists, "Scene 3"));
+        assert!(!scene_has_songs(&playlists, ""));
+        assert!(!scene_has_songs(&[], "Scene 1"));
     }
 
     #[test]

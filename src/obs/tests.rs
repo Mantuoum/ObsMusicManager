@@ -25,8 +25,8 @@ use super::protocol::{
     parse_scene_names, Incoming,
 };
 use super::{
-    is_plugin_input_kind, spawn, unversioned_input_kind, ObsCommand, ObsConfig, ObsEvent,
-    INPUT_KIND_OBS_PLUGIN,
+    is_plugin_input_kind, spawn, unversioned_input_kind, CleanupSource, ObsCommand, ObsConfig,
+    ObsEvent, INPUT_KIND_OBS_PLUGIN,
 };
 
 // ---------------------------------------------------------------------------
@@ -414,6 +414,12 @@ struct MockState {
     set_audio_tracks_error: Option<(i64, String)>,
     /// When set, `GetInputAudioTracks` fails with this code/comment.
     get_audio_tracks_error: Option<(i64, String)>,
+    /// When true, `GetInputAudioTracks` succeeds with a response missing the
+    /// `inputAudioTracks` map (malformed).
+    malformed_audio_tracks: bool,
+    /// Injected `GetInputList` failure on the Nth call (1-based, counting all calls
+    /// in this mock instance): `(call, code, comment)`.
+    input_list_error_on_call: Option<(usize, i64, String)>,
     /// When set, `SetSceneItemEnabled` fails with this code/comment instead of
     /// updating the item state.
     set_scene_item_enabled_error: Option<(i64, String)>,
@@ -441,6 +447,10 @@ struct MockState {
     record_status_error: Option<(i64, String)>,
     /// When true, `GetRecordStatus` is accepted but never answered (timeout test).
     silent_record_status: bool,
+    /// One-shot server-side response delay: the next request with this type sleeps
+    /// for the given milliseconds before the reply is sent (keeps a request in flight
+    /// while the worker queues following commands as deferred).
+    slow_request_once: Option<(String, u64)>,
 }
 
 impl MockState {
@@ -836,6 +846,21 @@ fn serve_session(
                     continue;
                 }
 
+                let delay = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st
+                        .slow_request_once
+                        .as_ref()
+                        .is_some_and(|(kind, _)| kind == &request_type)
+                    {
+                        st.slow_request_once.take().map(|(_, ms)| ms)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ms) = delay {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
                 let reply = handle_mock_request(&request_type, &request_data, state);
                 let mut d = serde_json::Map::new();
                 d.insert("requestType".into(), Value::String(request_type));
@@ -1013,6 +1038,16 @@ fn handle_mock_request(
             })))
         }
         "GetInputList" => {
+            let call = st
+                .requests
+                .iter()
+                .filter(|(kind, _)| kind == "GetInputList")
+                .count();
+            if let Some((at, code, comment)) = st.input_list_error_on_call.clone() {
+                if call == at {
+                    return MockReply::err(code, &comment);
+                }
+            }
             let inputs: Vec<Value> = st
                 .inputs
                 .iter()
@@ -1113,6 +1148,9 @@ fn handle_mock_request(
         "GetInputAudioTracks" => {
             if let Some((code, comment)) = st.get_audio_tracks_error.clone() {
                 return MockReply::err(code, &comment);
+            }
+            if st.malformed_audio_tracks {
+                return MockReply::ok(Some(json!({ "unexpected": true })));
             }
             let name = data["inputName"].as_str().unwrap_or("").to_owned();
             if !st.inputs.iter().any(|input| input.name == name) {
@@ -1371,11 +1409,13 @@ impl Events {
     ) {
         match self.next_non_activity(Duration::from_secs(5)) {
             ObsEvent::AutoSourcesSynced {
+                generation: _,
                 route: _,
                 ok: got_ok,
                 changed: got_changed,
                 added_scenes,
                 removed_scenes,
+                cleanup_failed: _,
                 message,
             } => {
                 assert_eq!(got_ok, ok, "AutoSourcesSynced message: {message}");
@@ -1400,11 +1440,37 @@ impl Events {
         tracks: &[u8],
         message_contains: &str,
     ) {
+        self.expect_tracks_applied_reporting_found(ok, route, tracks, message_contains);
+    }
+
+    /// Like `expect_tracks_applied`, also asserting/returning `source_found`.
+    fn expect_tracks_applied_with_source_found(
+        &self,
+        ok: bool,
+        route: AudioRoute,
+        tracks: &[u8],
+        source_found: bool,
+        message_contains: &str,
+    ) {
+        assert_eq!(
+            self.expect_tracks_applied_reporting_found(ok, route, tracks, message_contains),
+            source_found
+        );
+    }
+
+    fn expect_tracks_applied_reporting_found(
+        &self,
+        ok: bool,
+        route: AudioRoute,
+        tracks: &[u8],
+        message_contains: &str,
+    ) -> bool {
         match self.next_non_activity(Duration::from_secs(5)) {
             ObsEvent::SourceTracksApplied {
                 ok: got_ok,
                 route: got_route,
                 audio_tracks,
+                source_found,
                 message,
             } => {
                 assert_eq!(got_ok, ok, "SourceTracksApplied message: {message}");
@@ -1414,6 +1480,7 @@ impl Events {
                     message.contains(message_contains),
                     "message '{message}' should contain '{message_contains}'"
                 );
+                source_found
             }
             other => panic!("expected SourceTracksApplied, got {other:?}"),
         }
@@ -3811,7 +3878,8 @@ fn sync_auto_sources_creates_source_in_a_target_scene_and_adds_missing_scenes() 
     // target scene (Scene 2) and never touches Scene 1.
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::Cable,
-        previous_route: None,
+        generation: 1,
+        cleanup_sources: Vec::new(),
         target_scenes: scene_names(&["Scene 2", "Scene 3"]),
         cleanup_scenes: scene_names(&["Scene 1", "Scene 2", "Scene 3"]),
         audio_tracks: vec![1, 3],
@@ -3852,7 +3920,8 @@ fn sync_auto_sources_creates_source_in_a_target_scene_and_adds_missing_scenes() 
     // Idempotent: the same sync again changes nothing.
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::Cable,
-        previous_route: None,
+        generation: 1,
+        cleanup_sources: Vec::new(),
         target_scenes: scene_names(&["Scene 2", "Scene 3"]),
         cleanup_scenes: scene_names(&["Scene 1", "Scene 2", "Scene 3"]),
         audio_tracks: vec![1, 3],
@@ -3892,7 +3961,8 @@ fn sync_auto_sources_leaves_disabled_items_and_duplicates_alone() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::Cable,
-        previous_route: None,
+        generation: 1,
+        cleanup_sources: Vec::new(),
         target_scenes: scene_names(&["Scene 1", "Scene 2"]),
         cleanup_scenes: scene_names(&["Scene 1", "Scene 2"]),
         audio_tracks: vec![2],
@@ -3945,7 +4015,11 @@ fn sync_auto_sources_plugin_missing_fails_and_removes_nothing() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::ObsPlugin,
-        previous_route: Some(AudioRoute::Cable),
+        generation: 1,
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
         target_scenes: scene_names(&["Scene 1"]),
         cleanup_scenes: scene_names(&["Scene 1"]),
         audio_tracks: vec![1],
@@ -3985,7 +4059,8 @@ fn sync_auto_sources_wrong_kind_collision_fails_without_changes() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::Cable,
-        previous_route: None,
+        generation: 1,
+        cleanup_sources: Vec::new(),
         target_scenes: scene_names(&["Scene 1"]),
         cleanup_scenes: scene_names(&["Scene 1"]),
         audio_tracks: vec![1],
@@ -4039,7 +4114,11 @@ fn sync_auto_sources_route_swap_cleans_previous_source_outside_excluded_scenes()
     // Switched Cable -> OBS plugin: Scene 3 is excluded (not in cleanup_scenes).
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::ObsPlugin,
-        previous_route: Some(AudioRoute::Cable),
+        generation: 1,
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
         target_scenes: scene_names(&["Scene 1"]),
         cleanup_scenes: scene_names(&["Scene 1", "Scene 2"]),
         audio_tracks: vec![2],
@@ -4089,7 +4168,11 @@ fn sync_auto_sources_route_swap_failure_leaves_previous_source_alone() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::ObsPlugin,
-        previous_route: Some(AudioRoute::Cable),
+        generation: 1,
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
         target_scenes: scene_names(&["Scene 1"]),
         cleanup_scenes: scene_names(&["Scene 1"]),
         audio_tracks: vec![1],
@@ -4134,7 +4217,11 @@ fn sync_auto_sources_cleanup_ignores_a_foreign_input_with_the_previous_name() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::ObsPlugin,
-        previous_route: Some(AudioRoute::Cable),
+        generation: 1,
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
         target_scenes: scene_names(&["Scene 1"]),
         cleanup_scenes: scene_names(&["Scene 1"]),
         audio_tracks: vec![1],
@@ -4169,7 +4256,8 @@ fn sync_auto_sources_without_target_scenes_does_not_create_an_input() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::Cable,
-        previous_route: None,
+        generation: 1,
+        cleanup_sources: Vec::new(),
         target_scenes: Vec::new(),
         cleanup_scenes: scene_names(&["Scene 1"]),
         audio_tracks: vec![1],
@@ -4208,7 +4296,8 @@ fn sync_auto_sources_track_failure_fails_before_adding_scene_items() {
 
     obs.send(ObsCommand::SyncAutoSources {
         route: AudioRoute::Cable,
-        previous_route: None,
+        generation: 1,
+        cleanup_sources: Vec::new(),
         target_scenes: scene_names(&["Scene 2"]),
         cleanup_scenes: scene_names(&["Scene 1", "Scene 2"]),
         audio_tracks: vec![2],
@@ -4265,7 +4354,13 @@ fn apply_source_audio_tracks_sets_tracks_and_reports_noop_or_failure() {
         route: AudioRoute::Cable,
         audio_tracks: vec![2, 4],
     });
-    events.expect_tracks_applied(true, AudioRoute::Cable, &[2, 4], "Track 2, Track 4");
+    events.expect_tracks_applied_with_source_found(
+        true,
+        AudioRoute::Cable,
+        &[2, 4],
+        true,
+        "Track 2, Track 4",
+    );
     {
         let state = mock.state();
         let (_, set) = state
@@ -4286,10 +4381,11 @@ fn apply_source_audio_tracks_sets_tracks_and_reports_noop_or_failure() {
         route: AudioRoute::ObsPlugin,
         audio_tracks: vec![1],
     });
-    events.expect_tracks_applied(
+    events.expect_tracks_applied_with_source_found(
         true,
         AudioRoute::ObsPlugin,
         &[1],
+        false,
         "No source named 'Scene Music (Direct)' exists in OBS yet",
     );
     obs.send(ObsCommand::Shutdown);
@@ -4312,7 +4408,13 @@ fn apply_source_audio_tracks_sets_tracks_and_reports_noop_or_failure() {
         route: AudioRoute::Cable,
         audio_tracks: vec![1],
     });
-    events.expect_tracks_applied(false, AudioRoute::Cable, &[1], "not an Audio Input Capture");
+    events.expect_tracks_applied_with_source_found(
+        false,
+        AudioRoute::Cable,
+        &[1],
+        true,
+        "not an Audio Input Capture",
+    );
     obs.send(ObsCommand::Shutdown);
     drop(obs);
 
@@ -4334,7 +4436,13 @@ fn apply_source_audio_tracks_sets_tracks_and_reports_noop_or_failure() {
         route: AudioRoute::Cable,
         audio_tracks: vec![1],
     });
-    events.expect_tracks_applied(false, AudioRoute::Cable, &[1], "Tracks are locked");
+    events.expect_tracks_applied_with_source_found(
+        false,
+        AudioRoute::Cable,
+        &[1],
+        true,
+        "Tracks are locked",
+    );
     obs.send(ObsCommand::Shutdown);
 }
 
@@ -4346,10 +4454,11 @@ fn sync_and_track_commands_while_disconnected_report_not_connected() {
         route: AudioRoute::Cable,
     });
     obs.send(ObsCommand::SyncAutoSources {
+        generation: 1,
         route: AudioRoute::Cable,
-        previous_route: None,
         target_scenes: scene_names(&["Scene 1"]),
         cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: Vec::new(),
         audio_tracks: vec![1],
     });
     events.expect_auto_sync(false, false, &[], &[], "Not connected to OBS");
@@ -4423,6 +4532,11 @@ fn source_watch_emits_presence_and_tracks_only_when_they_change() {
         st.set_source_enabled("Scene 2", "Scene Music", true);
         st.set_audio_tracks("Scene Music", &[2]);
     }
+    // Re-issuing WatchSource forces the presence rescan immediately (the periodic
+    // presence scan runs less often than the 1.5 s tracks poll).
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
     let (route, found, present, disabled, tracks) = events.expect_source_observed();
     assert_eq!(route, AudioRoute::Cable);
     assert!(found);
@@ -4433,6 +4547,9 @@ fn source_watch_emits_presence_and_tracks_only_when_they_change() {
 
     // The source disappears from OBS: one event with source_found = false.
     mock.state().inputs.clear();
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
     let (route, found, present, disabled, tracks) = events.expect_source_observed();
     assert_eq!(route, AudioRoute::Cable);
     assert!(!found);
@@ -4471,6 +4588,9 @@ fn source_watch_clamps_failed_track_reads_to_the_last_observed_selection() {
         st.get_audio_tracks_error = Some((600, "temporarily unavailable".into()));
         st.insert_scene_items("Scene 1", &[]);
     }
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
     let (_, _, present, _, tracks) = events.expect_source_observed();
     assert!(present.is_empty());
     assert_eq!(
@@ -4478,5 +4598,591 @@ fn source_watch_clamps_failed_track_reads_to_the_last_observed_selection() {
         Some(vec![1]),
         "a failed track read keeps the last observed selection"
     );
+    obs.send(ObsCommand::Shutdown);
+}
+
+// ---------------------------------------------------------------------------
+// Source watch cadence / scan budget / two-way track state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn presence_scan_cadence_pure_rule() {
+    let due = super::worker::presence_scan_due;
+    assert!(due(true, false, 0), "forced scan is always due");
+    assert!(due(false, false, 0), "first scan without cache is due");
+    assert!(!due(false, true, 0), "cached poll 1 skips the scan");
+    assert!(!due(false, true, 3));
+    assert!(due(false, true, 4), "4th poll rescans presence");
+
+    // Overall budget: per-request timeout is clamped to the remaining poll budget
+    // and the poll is skipped once the budget is exhausted.
+    let timeout_for = super::worker::poll_timeout;
+    assert!(timeout_for(Instant::now()).is_none(), "expired budget");
+    let squeezed = timeout_for(Instant::now() + Duration::from_millis(25)).unwrap();
+    assert!(squeezed <= Duration::from_millis(25));
+    let full = timeout_for(Instant::now() + Duration::from_millis(5000)).unwrap();
+    assert!(full <= Duration::from_millis(750));
+}
+
+#[test]
+fn source_watch_scan_aborts_remaining_scenes_and_retries_next_poll() {
+    let mut state = mock_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    state.insert_scene_items("Scene 2", &["Scene Music"]);
+    state
+        .scene_item_list_errors
+        .insert("Scene 1".into(), (600, "Scene 1 busy".into()));
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(kind, _)| kind == "GetSceneItemList")
+        .count();
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
+    wait_for_requests(&mock, "GetSceneItemList", before + 1);
+    std::thread::sleep(Duration::from_millis(200));
+    {
+        let st = mock.state();
+        let scene_reads: Vec<_> = st
+            .requests
+            .iter()
+            .filter(|(kind, _)| kind == "GetSceneItemList")
+            .collect();
+        assert_eq!(
+            scene_reads.len(),
+            before + 1,
+            "a failed scene read aborts the remaining scene scan: {:?}",
+            st.requests
+        );
+        assert_eq!(
+            scene_reads.last().unwrap().1["sceneName"],
+            "Scene 1",
+            "Scene 1 was the failed read that aborted the scan"
+        );
+    }
+    events.assert_no_source_observed(Duration::from_millis(100));
+
+    // Clearing the error lets the next scheduled poll rescan and emit presence.
+    mock.state().scene_item_list_errors.clear();
+    let (route, found, present, _, tracks) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::Cable);
+    assert!(found);
+    assert_eq!(present, scene_names(&["Scene 1", "Scene 2"]));
+    assert_eq!(tracks, Some(vec![1]));
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn source_watch_malformed_tracks_logs_once_per_watch_route() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    state.malformed_audio_tracks = true;
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
+    // Let at least two source polls run; malformed tracks are logged only once.
+    std::thread::sleep(Duration::from_millis(3300));
+    let mut malformed_logs = 0;
+    let mut observed = 0;
+    while let Ok(event) = obs.events.try_recv() {
+        match event {
+            ObsEvent::Log { message } if message.contains("no audio tracks for") => {
+                malformed_logs += 1;
+            }
+            ObsEvent::SourceObserved {
+                route,
+                source_found,
+                audio_tracks,
+                ..
+            } => {
+                assert_eq!(route, AudioRoute::Cable);
+                assert!(source_found);
+                assert_eq!(audio_tracks, None);
+                observed += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        malformed_logs, 1,
+        "malformed inputAudioTracks must log once per watch route, not every poll"
+    );
+    assert_eq!(
+        observed, 1,
+        "identical malformed polls emit one observation"
+    );
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn source_watch_route_change_does_not_reuse_previous_route_tracks() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.set_audio_tracks("Scene Music", &[2]);
+    state.insert_scene_items("Scene 1", &["Scene Music", "Scene Music (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
+    let (route, found, present, _, tracks) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::Cable);
+    assert!(found);
+    assert_eq!(present, scene_names(&["Scene 1"]));
+    assert_eq!(tracks, Some(vec![2]));
+
+    // Route changes while the new route's track read fails: never carry Cable's
+    // previously observed tracks into the ObsPlugin observation.
+    mock.state().get_audio_tracks_error = Some((600, "busy".into()));
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    let (route, found, present, _, tracks) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::ObsPlugin);
+    assert!(found);
+    assert_eq!(present, scene_names(&["Scene 1"]));
+    assert_eq!(
+        tracks, None,
+        "a failed track read on the new route must not reuse old route tracks"
+    );
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn deferred_watch_source_survives_disconnect_and_reconnect() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    let config = mock.config("", "Scene Music", None);
+    obs.send(ObsCommand::Connect(config.clone()));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    // Keep a GetSceneList in flight, queue WatchSource behind it, then disconnect
+    // before the deferred command runs.
+    mock.state().silent_requests.push("GetSceneList".into());
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(kind, _)| kind == "GetSceneList")
+        .count();
+    obs.send(ObsCommand::RefreshScenes);
+    wait_for_requests(&mock, "GetSceneList", before + 1);
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    obs.send(ObsCommand::Disconnect);
+    events.expect_disconnected_containing("Disconnected from OBS");
+
+    // The deferred watch survived: after reconnecting the poll observes ObsPlugin.
+    mock.state().silent_requests.clear();
+    obs.send(ObsCommand::Connect(config));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    let (route, found, present, _, _) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::ObsPlugin);
+    assert!(found);
+    assert_eq!(present, scene_names(&["Scene 1"]));
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn new_scene_list_refresh_updates_watched_source_presence() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::Cable,
+    });
+    let (route, found, present, _, _) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::Cable);
+    assert!(found);
+    assert_eq!(present, scene_names(&["Scene 1"]));
+
+    // A new OBS scene with the source item: SceneListChanged refetches the list and
+    // the next source poll rescans presence including the new scene.
+    {
+        let mut st = mock.state();
+        st.scenes.push("Scene 2".into());
+        st.insert_scene_items("Scene 2", &["Scene Music"]);
+    }
+    mock.push(Action::ScenesReplaced(vec![
+        "Scene 1".into(),
+        "Scene 2".into(),
+    ]));
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+    let (route, found, present, _, _) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::Cable);
+    assert!(found);
+    assert_eq!(present, scene_names(&["Scene 1", "Scene 2"]));
+    obs.send(ObsCommand::Shutdown);
+}
+
+// ---------------------------------------------------------------------------
+// Auto-sync cleanup / generation behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sync_empty_targets_still_cleans_previous_source_without_creating() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 7,
+        route: AudioRoute::ObsPlugin,
+        target_scenes: Vec::new(),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
+        audio_tracks: vec![1],
+    });
+    events.expect_auto_sync(
+        true,
+        true,
+        &[],
+        &["Scene 1"],
+        "Removed 'Scene Music' from 1 scene (Scene 1)",
+    );
+    {
+        let st = mock.state();
+        assert_eq!(
+            st.count_source("Scene 1", "Scene Music"),
+            0,
+            "previous source items are removed even with no target scenes"
+        );
+        assert_eq!(
+            st.inputs.len(),
+            1,
+            "old input is kept, no active input created"
+        );
+        assert!(
+            st.requests
+                .iter()
+                .all(|(kind, _)| kind != "CreateInput" && kind != "CreateSceneItem"),
+            "no active source is created without targets: {:?}",
+            st.requests
+        );
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn sync_cleanup_never_touches_the_active_source() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 1,
+        route: AudioRoute::ObsPlugin,
+        target_scenes: Vec::new(),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::ObsPlugin,
+            name: "Scene Music (Direct)".into(),
+        }],
+        audio_tracks: vec![1],
+    });
+    events.expect_auto_sync(
+        true,
+        false,
+        &[],
+        &[],
+        "'Scene Music (Direct)' is already in place",
+    );
+    {
+        let st = mock.state();
+        assert_eq!(
+            st.count_source("Scene 1", "Scene Music (Direct)"),
+            1,
+            "cleanup must skip the active route+name"
+        );
+        assert!(st
+            .requests
+            .iter()
+            .all(|(kind, _)| kind != "RemoveSceneItem"));
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn sync_cleanup_input_list_failure_is_reported_for_retry() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music", "Scene Music (Direct)"]);
+    // 1st GetInputList = active source lookup; 2nd = cleanup lookup (fails).
+    state.input_list_error_on_call = Some((2, 600, "Input list busy".into()));
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 1,
+        route: AudioRoute::ObsPlugin,
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
+        audio_tracks: vec![1],
+    });
+    match events.next_non_activity(Duration::from_secs(5)) {
+        ObsEvent::AutoSourcesSynced {
+            generation,
+            ok,
+            changed,
+            cleanup_failed,
+            message,
+            ..
+        } => {
+            assert_eq!(generation, 1);
+            assert!(!ok, "cleanup input-list failure fails the sync: {message}");
+            assert!(!changed);
+            assert!(cleanup_failed, "failure must be flagged for pending retry");
+            assert!(message.contains("Input list busy"), "{message}");
+            assert!(message.contains("cleanup"), "{message}");
+        }
+        other => panic!("expected AutoSourcesSynced, got {other:?}"),
+    }
+    {
+        let st = mock.state();
+        assert_eq!(
+            st.count_source("Scene 1", "Scene Music"),
+            1,
+            "unconfirmed cleanup leaves the previous source items in place"
+        );
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn sync_cleans_multiple_pending_sources_and_renamed_old_name() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music", "Scene Music (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    // Config base renamed to "Chill": active plugin source "Chill (Direct)" is
+    // newly created; both old exact sources are cleaned in the same sync.
+    obs.send(ObsCommand::Connect(mock.config("", "Chill", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 3,
+        route: AudioRoute::ObsPlugin,
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: vec![
+            CleanupSource {
+                route: AudioRoute::Cable,
+                name: "Scene Music".into(),
+            },
+            CleanupSource {
+                route: AudioRoute::ObsPlugin,
+                name: "Scene Music (Direct)".into(),
+            },
+        ],
+        audio_tracks: vec![2],
+    });
+    match events.next_non_activity(Duration::from_secs(5)) {
+        ObsEvent::AutoSourcesSynced {
+            ok,
+            changed,
+            removed_scenes,
+            cleanup_failed,
+            message,
+            ..
+        } => {
+            assert!(ok, "rename cleanup should succeed: {message}");
+            assert!(changed);
+            assert_eq!(removed_scenes, scene_names(&["Scene 1"]));
+            assert!(!cleanup_failed);
+            assert!(message.contains("removed 'Scene Music'"), "{message}");
+            assert!(
+                message.contains("removed 'Scene Music (Direct)'"),
+                "{message}"
+            );
+            assert!(message.contains("Created 'Chill (Direct)'"), "{message}");
+        }
+        other => panic!("expected AutoSourcesSynced, got {other:?}"),
+    }
+    {
+        let st = mock.state();
+        assert_eq!(st.count_source("Scene 1", "Scene Music"), 0);
+        assert_eq!(st.count_source("Scene 1", "Scene Music (Direct)"), 0);
+        assert_eq!(st.count_source("Scene 1", "Chill (Direct)"), 1);
+        assert_eq!(st.audio_tracks_of("Chill (Direct)"), vec![2]);
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn superseded_queued_sync_is_skipped_on_the_worker() {
+    let mock = MockObs::start(None, mock_state(&["Scene 1"], "Scene 1"));
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    // Hold a RefreshScenes request in flight while queueing two auto-syncs behind it.
+    mock.state().slow_request_once = Some(("GetSceneList".into(), 400));
+    obs.send(ObsCommand::RefreshScenes);
+    std::thread::sleep(Duration::from_millis(80));
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 1,
+        route: AudioRoute::Cable,
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: Vec::new(),
+        audio_tracks: vec![1],
+    });
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 2,
+        route: AudioRoute::Cable,
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: Vec::new(),
+        audio_tracks: vec![2],
+    });
+
+    // Collect both AutoSourcesSynced results plus the refreshed Scenes event.
+    let mut synced = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while synced.len() < 2 && Instant::now() < deadline {
+        match obs.events.recv_timeout(Duration::from_millis(200)) {
+            Ok(ObsEvent::AutoSourcesSynced {
+                generation,
+                ok,
+                changed,
+                added_scenes,
+                message,
+                ..
+            }) => synced.push((generation, ok, changed, added_scenes, message)),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert_eq!(synced.len(), 2, "one result per sync command");
+    assert_eq!(synced[0].0, 1);
+    assert!(synced[0].4.contains("Skipped stale"), "{}", synced[0].4);
+    assert_eq!(synced[1].0, 2);
+    assert!(synced[1].1, "newest sync succeeds: {}", synced[1].4);
+    assert!(synced[1].2, "newest sync created the source/scene item");
+    assert_eq!(synced[1].3, scene_names(&["Scene 1"]));
+    {
+        let st = mock.state();
+        let creates = st
+            .requests
+            .iter()
+            .filter(|(kind, _)| kind == "CreateInput")
+            .count();
+        assert_eq!(creates, 1, "stale sync never creates an input");
+        assert_eq!(st.audio_tracks_of("Scene Music"), vec![2]);
+    }
     obs.send(ObsCommand::Shutdown);
 }

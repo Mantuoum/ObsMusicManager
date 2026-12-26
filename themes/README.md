@@ -27,15 +27,15 @@ Open **`preview.html`** in any browser. It is a single self-contained file (no n
 
 1. Copy `themes/<id>.json` into the `themes` folder inside Obs Music Manager's config directory: `config/themes/` beside `obs-music-manager.exe` (or `$OMM_CONFIG_DIR/themes/` if you set `OMM_CONFIG_DIR`).
 2. Open **Settings → Appearance** and click **Reload**.
-3. Click the new theme card to apply it immediately.
+3. Click **Use** on the new theme's row in the **Custom themes** list below the built-in cards to apply it immediately.
 
 **Option B — import in the app:**
 
 1. Open **Settings → Appearance → Import theme…**.
 2. Pick a `themes/<id>.json` file. The app validates it, trims the display name, and stores it as `config/themes/<id>.json` (the id comes from the file name, lower-cased).
-3. Click the theme card to apply it.
+3. Click **Use** on the theme's row in the **Custom themes** list below the built-in cards to apply it.
 
-**Prefer to make your own?** **Settings → Appearance** also includes an in-app theme maker for creating and editing custom themes, with a template to start from.
+**Prefer to make your own?** **Settings → Appearance** also includes an in-app theme maker for creating and editing custom themes, with **Create JSON template** to generate a starting file.
 
 Remove a theme later with the trash button in the **Custom themes** list (the app asks for confirmation and only deletes its file from `config/themes/`; your other settings stay untouched).
 

@@ -1,7 +1,9 @@
 //! Settings → OBS: the guided OBS setup card (progress header, numbered checklist with the
 //! active step expanded as the step-by-step wizard panel, large audio-route tiles), the Done
-//! summary with its three action tiles (Connect to OBS, OBS plugin, OBS source) and the quiet
-//! Manage & details cards (connection fields, audio route, plugin details/installer, source).
+//! summary with its three action tiles (Connect to OBS, OBS plugin, OBS source) and the Manage
+//! & details cards (connection fields, audio route, plugin details/installer, OBS audio tracks,
+//! automatic source management). Manage & details stays reachable below the wizard while setup
+//! is incomplete, skipping only the card whose step is already expanded inline.
 
 use rune::{
     col, el, icon, row, text, Color, Cursor, El, FileDialogOptions, Key, KeyEvent, TextStyle, Tx,
@@ -17,7 +19,7 @@ use super::common::{
 use super::source_management;
 use crate::api::{
     obs_source_name, AudioRoute, Command, ObsKind, ObsState, PendingPluginAction,
-    PluginInstallState, PluginInstallView, PluginLinkState, PluginLinkView,
+    PluginInstallState, PluginInstallView, PluginLinkState, PluginLinkView, Snapshot,
 };
 use crate::plugin::{compare_spoken_version, Compatibility, PROTOCOL_VERSION};
 
@@ -697,11 +699,52 @@ struct SetupProgress {
 }
 
 impl SetupProgress {
+    /// Snapshot-driven progress: the source step also counts live presence (the active
+    /// route's source exists and is enabled in every non-excluded scene whose bound
+    /// playlist has songs), so returning/reconnected users with a working source see the
+    /// completed summary without having to press "Set up OBS source" again.
+    fn for_snapshot(snap: &Snapshot, route: AudioRoute, excluded: &[String]) -> Self {
+        let obs = &snap.obs;
+        let source_done = wizard_source_ready(
+            obs,
+            obs.setup_message.as_deref(),
+            obs.setup_ok,
+            excluded,
+            |scene| source_management::scene_has_songs(&snap.playlists, scene),
+        );
+        Self::with_source(
+            obs,
+            route,
+            &snap.plugin_install,
+            &snap.plugin_link,
+            source_done,
+        )
+    }
+
+    /// Progress from a transient "Set up OBS source" result only (used by tests and
+    /// callers without playlists/scene presence).
+    #[cfg(test)]
     fn new(
         obs: &ObsState,
         route: AudioRoute,
         install: &PluginInstallView,
         link: &PluginLinkView,
+    ) -> Self {
+        Self::with_source(
+            obs,
+            route,
+            install,
+            link,
+            setup_source_succeeded(obs.setup_message.as_deref(), obs.setup_ok),
+        )
+    }
+
+    fn with_source(
+        obs: &ObsState,
+        route: AudioRoute,
+        install: &PluginInstallView,
+        link: &PluginLinkView,
+        source_done: bool,
     ) -> Self {
         // The plugin step is complete once OBS is talking to a current (or newer compatible)
         // plugin. VB-Cable needs no plugin at all.
@@ -715,7 +758,7 @@ impl SetupProgress {
             route,
             connected: obs.connected,
             plugin_done,
-            source_done: setup_source_succeeded(obs.setup_message.as_deref(), obs.setup_ok),
+            source_done,
         }
     }
 
@@ -809,6 +852,67 @@ fn setup_source_succeeded(message: Option<&str>, ok: bool) -> bool {
         || message.starts_with("Updated ")
         || message.starts_with("Plugin source '")
         || (message.starts_with('\'') && message.contains(" already exists"))
+}
+
+/// Live source readiness from `ObsState.source_presence`: the active route's source
+/// exists with the route's kind, and every non-excluded OBS scene whose bound playlist
+/// has at least one item has the source present and enabled (a disabled item is not
+/// usable audio, and auto-management never re-enables it). With zero such scenes an
+/// existing source is enough.
+fn live_source_ready(
+    obs: &ObsState,
+    excluded: &[String],
+    has_songs: impl Fn(&str) -> bool,
+) -> bool {
+    if !obs.source_presence.source_found {
+        return false;
+    }
+    obs.scenes
+        .iter()
+        .filter(|scene| !excluded.iter().any(|name| name == *scene))
+        .filter(|scene| has_songs(scene))
+        .all(|scene| obs.source_presence.enabled_in(scene))
+}
+
+/// True when the source step is complete: a successful "Set up OBS source" result in
+/// this session, or the live presence check (so reconnect/returning users with a
+/// working source complete setup too).
+fn wizard_source_ready(
+    obs: &ObsState,
+    setup_message: Option<&str>,
+    setup_ok: bool,
+    excluded: &[String],
+    has_songs: impl Fn(&str) -> bool,
+) -> bool {
+    setup_source_succeeded(setup_message, setup_ok) || live_source_ready(obs, excluded, has_songs)
+}
+
+/// Non-empty automatic source sync error reported by the engine (`obs.auto_source_error`).
+fn auto_source_error(obs: &ObsState) -> Option<&str> {
+    obs.auto_source_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+}
+
+/// True when the optional VB-Cable route card should warn that the OBS plugin tile
+/// needs the bundled plugin: only while the plugin is not installed/current (a current
+/// or newer compatible plugin contradicts the hint).
+fn route_plugin_hint_visible(route: AudioRoute, install: &PluginInstallView) -> bool {
+    route == AudioRoute::Cable
+        && matches!(
+            install.state,
+            PluginInstallState::Working
+                | PluginInstallState::Missing
+                | PluginInstallState::NoHandshake
+                | PluginInstallState::Outdated
+                | PluginInstallState::Incompatible
+                | PluginInstallState::RestartRequired
+                | PluginInstallState::UpdateDeferred
+                | PluginInstallState::NeedsElevation
+                | PluginInstallState::UnsupportedObs
+                | PluginInstallState::Error
+        )
 }
 
 /// Opens `step` from a checklist row or the Done pill: `Done` returns to the summary (only
@@ -1422,8 +1526,9 @@ fn obs_fields_body(
 }
 
 /// Connection header row when OBS is connected:
-/// `Connection 127.0.0.1:4455  [Save OBS settings]  Edit/Done`. Save stays in the header so it
-/// is visible without scrolling while the fields are expanded.
+/// `Connection 127.0.0.1:4455  [Save OBS settings]  Edit/Done`. Save only shows while the
+/// fields are expanded (`open`) — a collapsed row has nothing to save, and the wizard
+/// Connect step saves its own fields with "Save & Connect".
 fn connection_toggle_row(s: &AppState, k: &Kit, p: &Pal, open: bool) -> El {
     let host = s.obs_host.text.trim();
     let host = if host.is_empty() { "127.0.0.1" } else { host };
@@ -1464,14 +1569,15 @@ fn connection_toggle_row(s: &AppState, k: &Kit, p: &Pal, open: bool) -> El {
     let toggle = widgets::key_activate(toggle, |s: &mut AppState, _tx: &mut Tx| {
         s.obs_connection_open = !s.obs_connection_open;
     });
-    row()
+    let mut header = row()
         .key("obs-connection-header")
         .w_full()
         .min_w(0.0)
         .gap(Space::SM)
         .center_y()
-        .child(toggle)
-        .child(
+        .child(toggle);
+    if open {
+        header = header.child(
             Button::new("Save OBS settings")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
@@ -1480,7 +1586,9 @@ fn connection_toggle_row(s: &AppState, k: &Kit, p: &Pal, open: bool) -> El {
                 .on_press(apply_obs)
                 .build(k)
                 .key("obs-save"),
-        )
+        );
+    }
+    header
 }
 
 /// Outcome of a compact checklist row for its number/check indicator.
@@ -1752,6 +1860,16 @@ fn plugin_row_status(link: &PluginLinkView, install: &PluginInstallView) -> Step
     }
 }
 
+/// Status-line label of the Audio route checklist row: a settled route just names
+/// itself; an upcoming/undecided plugin route adds the short "· default" hint so the
+/// compact row is never blank-looking next to the other steps' statuses.
+fn route_status_label(route: AudioRoute, done: bool) -> String {
+    match route {
+        AudioRoute::ObsPlugin if !done => format!("{} \u{00b7} default", ROUTE_PLUGIN_LABEL),
+        _ => route_title(route).to_string(),
+    }
+}
+
 /// Row status for one checklist step (the compact row and the Done action tiles share it).
 fn checklist_status(
     step: WizardStep,
@@ -1785,7 +1903,7 @@ fn checklist_status(
         WizardStep::Route => {
             let done = progress.route_done(route_confirmed);
             StepRowStatus {
-                label: route_title(progress.route).to_string(),
+                label: route_status_label(progress.route, done),
                 tone: if done {
                     StatusTone::Ok
                 } else {
@@ -1805,6 +1923,12 @@ fn checklist_status(
             } else if setup_failed(obs) {
                 StepRowStatus {
                     label: "Setup failed".to_string(),
+                    tone: StatusTone::Error,
+                    done: false,
+                }
+            } else if auto_source_error(obs).is_some() {
+                StepRowStatus {
+                    label: "Automatic source sync failed".to_string(),
                     tone: StatusTone::Error,
                     done: false,
                 }
@@ -2901,6 +3025,13 @@ fn source_readiness(
             StatusTone::Error,
         );
     }
+    if auto_source_error(obs).is_some() {
+        return (
+            "The last automatic source change failed \u{2014} check the error below, then try again."
+                .to_string(),
+            StatusTone::Error,
+        );
+    }
     if progress.source_done {
         ("Source set up in every scene.".to_string(), StatusTone::Ok)
     } else {
@@ -2941,6 +3072,14 @@ fn source_step(
                 .grow(1.0)
                 .min_w(0.0),
         )];
+    if let Some(err) = auto_source_error(obs) {
+        content.push(source_management::auto_source_error_row(
+            k,
+            p,
+            "obs-wizard-auto-source-error",
+            err,
+        ));
+    }
     if let Some(msg) = &obs.setup_message {
         content.push(message_card(k, p, msg, obs.setup_ok).key("obs-setup-message"));
     }
@@ -3920,15 +4059,15 @@ fn manage_title(k: &Kit, p: &Pal, title: &str, key: &'static str) -> El {
         .child(el().grow(1.0).h(Heights::DIVIDER).fill(p.border_soft))
 }
 
-/// Management card: the collapsible connection row (Save stays in the header; fields expand
-/// on Edit). The live connection status and Reconnect/Refresh actions live on the Connect
-/// action tile above.
+/// Management card: the collapsible connection row (Save only shows while the fields are
+/// expanded) with the editable fields below. The live connection status and
+/// Reconnect/Refresh actions live on the Connect action tile above.
 fn connection_manage_card(s: &AppState, k: &Kit, p: &Pal) -> El {
     compact_card(p).child(connection_block(s, k, p))
 }
 
 /// Management card: switch the audio route between the two audio-route tiles.
-fn route_manage_card(k: &Kit, p: &Pal, route: AudioRoute) -> El {
+fn route_manage_card(k: &Kit, p: &Pal, route: AudioRoute, install: &PluginInstallView) -> El {
     let mut card = compact_card(p)
         .key("obs-audio-route-card")
         .child(text("Audio route").font(k.ty.ui_medium).color(p.text))
@@ -3952,7 +4091,7 @@ fn route_manage_card(k: &Kit, p: &Pal, route: AudioRoute) -> El {
                     route == AudioRoute::Cable,
                 )),
         );
-    if route == AudioRoute::Cable {
+    if route_plugin_hint_visible(route, install) {
         card = card.child(
             text(ROUTE_PLUGIN_HINT)
                 .key("obs-route-plugin-hint")
@@ -4096,8 +4235,9 @@ fn plugin_manage_card(
 
 /// Settings → OBS: the guided setup card (progress header + numbered checklist with the
 /// active step expanded as the wizard panel) while setup is in progress or being edited, and
-/// the calm "You're set up" summary with the three action tiles and the quiet Manage &
-/// details cards once setup is complete.
+/// the calm "You're set up" summary with the three action tiles once setup is complete. The
+/// quiet Manage & details cards follow either way (without a card that the active wizard step
+/// already expands inline, so no controls or keys appear twice on one screen).
 pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let snap = s.snap();
     let st = s.settings();
@@ -4105,7 +4245,7 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
     let route = st.audio_route;
     let link = &snap.plugin_link;
     let install = &snap.plugin_install;
-    let progress = SetupProgress::new(obs, route, install, link);
+    let progress = SetupProgress::for_snapshot(snap, route, &st.source_excluded_scenes);
     let current = progress.resolve(s.obs_wizard_step, s.obs_route_confirmed);
     let cable_source = obs_source_name(&s.obs_source.text, AudioRoute::Cable);
     let plugin_source = obs_source_name(&s.obs_source.text, AudioRoute::ObsPlugin);
@@ -4119,12 +4259,12 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
     } else {
         format!("OBS is offline \u{2014} reconnect first. {remove_help_body}")
     };
-    if current != WizardStep::Done {
-        return col()
-            .key("settings-obs")
-            .w_full()
-            .gap(Space::LG)
-            .child(setup_card(
+    let mut page = col().key("settings-obs").w_full().gap(Space::LG);
+    if current == WizardStep::Done {
+        let source_name = source_name_for(route, &plugin_source, &cable_source);
+        page = page
+            .child(done_summary_card(k, p, obs, route))
+            .child(action_tiles_row(
                 s,
                 k,
                 p,
@@ -4132,20 +4272,12 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
                 link,
                 install,
                 &progress,
-                current,
-                &plugin_source,
-                &cable_source,
+                source_name,
                 &setup_help,
                 &remove_help,
             ));
-    }
-    let source_name = source_name_for(route, &plugin_source, &cable_source);
-    col()
-        .key("settings-obs")
-        .w_full()
-        .gap(Space::LG)
-        .child(done_summary_card(k, p, obs, route))
-        .child(action_tiles_row(
+    } else {
+        page = page.child(setup_card(
             s,
             k,
             p,
@@ -4153,15 +4285,24 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
             link,
             install,
             &progress,
-            source_name,
+            current,
+            &plugin_source,
+            &cable_source,
             &setup_help,
             &remove_help,
-        ))
-        .child(manage_title(k, p, "Manage & details", "obs-manage-title"))
-        .child(connection_manage_card(s, k, p))
-        .child(route_manage_card(k, p, route))
-        .child(plugin_manage_card(s, k, p, obs, install))
-        .child(source_management::audio_tracks_card(s, k, p))
+        ));
+    }
+    page = page.child(manage_title(k, p, "Manage & details", "obs-manage-title"));
+    if current != WizardStep::Connect {
+        page = page.child(connection_manage_card(s, k, p));
+    }
+    if current != WizardStep::Route {
+        page = page.child(route_manage_card(k, p, route, install));
+    }
+    if current != WizardStep::Plugin {
+        page = page.child(plugin_manage_card(s, k, p, obs, install));
+    }
+    page.child(source_management::audio_tracks_card(s, k, p))
         .child(source_management::auto_source_card(s, k, p, snap))
 }
 
@@ -5553,7 +5694,7 @@ mod tests {
         assert_eq!(connect.tone, StatusTone::Info);
         assert!(!connect.done);
         let route = checklist_status(WizardStep::Route, &offline, &listening, &missing, &p, false);
-        assert_eq!(route.label, "OBS plugin (direct)");
+        assert_eq!(route.label, "OBS plugin (direct) \u{00b7} default");
         assert_eq!(route.tone, StatusTone::Info);
         assert!(!route.done);
         let plugin = checklist_status(
@@ -5975,5 +6116,147 @@ mod tests {
         assert_eq!(kind, PluginActionKind::Restart);
         assert!(!enabled);
         assert!(!plugin_tile_action_primary(&staged, &streaming, kind));
+    }
+
+    #[test]
+    fn live_presence_completes_setup_for_song_bearing_scenes_only() {
+        let excluded = vec!["Scene 3".to_string()];
+        let has_songs = |scene: &str| matches!(scene, "Scene 1" | "Scene 2" | "Scene 3");
+        let mut obs = ObsState {
+            connected: true,
+            scenes: vec![
+                "Scene 1".into(),
+                "Scene 2".into(),
+                "Scene 3".into(),
+                "Scene 4".into(),
+            ],
+            source_presence: crate::api::ObsSourcePresence {
+                source_found: true,
+                present_scenes: vec!["Scene 1".into()],
+                disabled_scenes: Vec::new(),
+            },
+            ..Default::default()
+        };
+        // Scene 2 is song-bearing, non-excluded and missing the source.
+        assert!(!live_source_ready(&obs, &excluded, has_songs));
+        // Scene 4 has no songs and Scene 3 is excluded, so neither blocks readiness.
+        obs.source_presence.present_scenes.push("Scene 2".into());
+        assert!(live_source_ready(&obs, &excluded, has_songs));
+        // Disabled-in-OBS source on a song-bearing scene is not usable audio.
+        obs.source_presence.disabled_scenes.push("Scene 1".into());
+        assert!(!live_source_ready(&obs, &excluded, has_songs));
+        obs.source_presence.disabled_scenes.clear();
+        // Zero song-bearing scenes: an existing source is enough, absence is not.
+        let no_songs = |_: &str| false;
+        assert!(live_source_ready(&obs, &excluded, no_songs));
+        obs.source_presence.source_found = false;
+        assert!(!live_source_ready(&obs, &excluded, no_songs));
+        assert!(!live_source_ready(&obs, &excluded, has_songs));
+    }
+
+    #[test]
+    fn wizard_source_ready_combines_transient_result_and_live_presence() {
+        let excluded: Vec<String> = Vec::new();
+        let no_songs = |_: &str| false;
+
+        // Fresh connected OBS with no setup result and no source: not ready.
+        let mut obs = ObsState {
+            connected: true,
+            scenes: vec!["Scene 1".into()],
+            ..Default::default()
+        };
+        assert!(!wizard_source_ready(&obs, None, true, &excluded, no_songs));
+        // A transient successful "Set up OBS source" message completes it.
+        let message = PLUGIN_SETUP_OK;
+        assert!(wizard_source_ready(
+            &obs,
+            Some(message),
+            true,
+            &excluded,
+            no_songs
+        ));
+        // A failed or removal message never counts as setup success.
+        assert!(!wizard_source_ready(
+            &obs,
+            Some(message),
+            false,
+            &excluded,
+            no_songs
+        ));
+        assert!(!wizard_source_ready(
+            &obs,
+            Some(REMOVED_OK),
+            true,
+            &excluded,
+            no_songs
+        ));
+        // After a reconnect (no setup message) the live presence still completes it.
+        obs.source_presence = crate::api::ObsSourcePresence {
+            source_found: true,
+            present_scenes: vec!["Scene 1".into()],
+            disabled_scenes: Vec::new(),
+        };
+        assert!(wizard_source_ready(&obs, None, true, &excluded, |_| true));
+        // The snapshot-driven progress counts it as Done.
+        obs.setup_message = None;
+        let install = PluginInstallView {
+            state: Current,
+            ..Default::default()
+        };
+        let mut ready_link = link(PluginLinkState::Connected);
+        ready_link.plugin_version = Some("0.1.0".into());
+        ready_link.protocol = Some(1);
+        let p =
+            SetupProgress::with_source(&obs, AudioRoute::ObsPlugin, &install, &ready_link, true);
+        assert!(p.complete());
+        assert_eq!(p.resolve(None, true), WizardStep::Done);
+    }
+
+    #[test]
+    fn route_status_hint_and_plugin_hint_visibility() {
+        assert_eq!(
+            route_status_label(AudioRoute::ObsPlugin, false),
+            "OBS plugin (direct) \u{00b7} default"
+        );
+        assert_eq!(
+            route_status_label(AudioRoute::ObsPlugin, true),
+            "OBS plugin (direct)"
+        );
+        assert_eq!(route_status_label(AudioRoute::Cable, true), "VB-Cable");
+
+        let install = |state: PluginInstallState| PluginInstallView {
+            state,
+            ..Default::default()
+        };
+        // The VB-Cable route hint only shows while the plugin is not current/compatible.
+        for state in [
+            Working,
+            Missing,
+            NoHandshake,
+            Outdated,
+            Incompatible,
+            RestartRequired,
+            UpdateDeferred,
+            NeedsElevation,
+            UnsupportedObs,
+            Error,
+        ] {
+            assert!(
+                route_plugin_hint_visible(AudioRoute::Cable, &install(state)),
+                "{state:?} should show the hint on the cable route"
+            );
+        }
+        for state in [Idle, Current, NewerCompatible] {
+            assert!(
+                !route_plugin_hint_visible(AudioRoute::Cable, &install(state)),
+                "{state:?} should hide the hint"
+            );
+        }
+        for state in [Missing, Current] {
+            assert!(!route_plugin_hint_visible(
+                AudioRoute::ObsPlugin,
+                &install(state)
+            ));
+        }
     }
 }
