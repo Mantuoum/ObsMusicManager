@@ -1,0 +1,20 @@
+{
+  "name": "Mosslight",
+  "light": false,
+  "bg": "#0D160E",
+  "panel": "#141E15",
+  "panel_deep": "#0A110B",
+  "card": "#19271B",
+  "card_hover": "#1D2E20",
+  "field": "#070C08",
+  "border": "#324234",
+  "border_soft": "#243026",
+  "text": "#EBEDDF",
+  "muted": "#A4AD9D",
+  "faint": "#989E90",
+  "accent": "#66A351",
+  "accent_soft": "#0F270D",
+  "purple": "#A684CD",
+  "amber": "#D5A14A",
+  "red": "#DE736C"
+}

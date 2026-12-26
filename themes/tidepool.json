@@ -1,0 +1,20 @@
+{
+  "name": "Tidepool",
+  "light": false,
+  "bg": "#08151A",
+  "panel": "#0D1E23",
+  "panel_deep": "#061115",
+  "card": "#0F262E",
+  "card_hover": "#122D36",
+  "field": "#040C0F",
+  "border": "#29414A",
+  "border_soft": "#1D3036",
+  "text": "#E1EDF4",
+  "muted": "#9BADB4",
+  "faint": "#909EA3",
+  "accent": "#32A49B",
+  "accent_soft": "#002827",
+  "purple": "#8E8ADC",
+  "amber": "#D3A150",
+  "red": "#DC7375"
+}

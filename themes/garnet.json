@@ -1,0 +1,20 @@
+{
+  "name": "Garnet",
+  "light": false,
+  "bg": "#1C0F11",
+  "panel": "#261619",
+  "panel_deep": "#160B0D",
+  "card": "#311C20",
+  "card_hover": "#3A2125",
+  "field": "#110809",
+  "border": "#4E3539",
+  "border_soft": "#39272A",
+  "text": "#F6E7E5",
+  "muted": "#B7A4A4",
+  "faint": "#A79797",
+  "accent": "#F66366",
+  "accent_soft": "#3B1213",
+  "purple": "#C57DBA",
+  "amber": "#E19B55",
+  "red": "#DB73A3"
+}

@@ -1,0 +1,20 @@
+{
+  "name": "Gilt",
+  "light": false,
+  "bg": "#0E141D",
+  "panel": "#141B27",
+  "panel_deep": "#0A0F17",
+  "card": "#1A2332",
+  "card_hover": "#1E293B",
+  "field": "#070B11",
+  "border": "#333E4F",
+  "border_soft": "#252D3A",
+  "text": "#F1EBDE",
+  "muted": "#AFA999",
+  "faint": "#A19B8D",
+  "accent": "#B78C35",
+  "accent_soft": "#2D1F01",
+  "purple": "#9389DC",
+  "amber": "#E19E4E",
+  "red": "#DF7278"
+}

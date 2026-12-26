@@ -1,0 +1,20 @@
+{
+  "name": "Glacier",
+  "light": false,
+  "bg": "#0D141B",
+  "panel": "#131C25",
+  "panel_deep": "#091015",
+  "card": "#18242F",
+  "card_hover": "#1C2B38",
+  "field": "#070B10",
+  "border": "#313F4C",
+  "border_soft": "#232E37",
+  "text": "#E4EFF5",
+  "muted": "#9EABB5",
+  "faint": "#929DA6",
+  "accent": "#28A1B6",
+  "accent_soft": "#00272E",
+  "purple": "#8B8CDE",
+  "amber": "#D29B54",
+  "red": "#D673A1"
+}

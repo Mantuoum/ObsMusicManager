@@ -1,0 +1,20 @@
+{
+  "name": "Citrine",
+  "light": false,
+  "bg": "#12150C",
+  "panel": "#191D11",
+  "panel_deep": "#0E1009",
+  "card": "#202516",
+  "card_hover": "#262C1A",
+  "field": "#0A0C06",
+  "border": "#3A402F",
+  "border_soft": "#2B2E22",
+  "text": "#EFEBDE",
+  "muted": "#AAAB9B",
+  "faint": "#9C9C8E",
+  "accent": "#A69408",
+  "accent_soft": "#232000",
+  "purple": "#A885D0",
+  "amber": "#DE9C4A",
+  "red": "#DF736E"
+}

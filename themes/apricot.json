@@ -1,0 +1,20 @@
+{
+  "name": "Apricot",
+  "light": true,
+  "bg": "#FFEDE5",
+  "panel": "#F8E2D8",
+  "panel_deep": "#F1D9CF",
+  "card": "#EED3C7",
+  "card_hover": "#E9CABD",
+  "field": "#F8E2D8",
+  "border": "#BBA499",
+  "border_soft": "#CEBBB2",
+  "text": "#32221D",
+  "muted": "#53423C",
+  "faint": "#5C4C47",
+  "accent": "#912C15",
+  "accent_soft": "#FAD6CE",
+  "purple": "#80437C",
+  "amber": "#88530C",
+  "red": "#A13B3E"
+}

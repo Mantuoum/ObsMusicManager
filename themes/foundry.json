@@ -1,0 +1,20 @@
+{
+  "name": "Foundry",
+  "light": false,
+  "bg": "#0F1416",
+  "panel": "#151C1E",
+  "panel_deep": "#0B1011",
+  "card": "#1B2526",
+  "card_hover": "#202B2D",
+  "field": "#080C0C",
+  "border": "#353F41",
+  "border_soft": "#262E30",
+  "text": "#E3EDF1",
+  "muted": "#9FACB0",
+  "faint": "#929EA0",
+  "accent": "#DB7A43",
+  "accent_soft": "#361807",
+  "purple": "#9689D0",
+  "amber": "#D7A253",
+  "red": "#E17173"
+}

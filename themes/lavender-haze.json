@@ -1,0 +1,20 @@
+{
+  "name": "Lavender Haze",
+  "light": true,
+  "bg": "#F4EEFC",
+  "panel": "#EAE4F3",
+  "panel_deep": "#E2DBEC",
+  "card": "#DDD5E9",
+  "card_hover": "#D6CDE3",
+  "field": "#EAE4F3",
+  "border": "#ADA6B6",
+  "border_soft": "#C2BCCA",
+  "text": "#282532",
+  "muted": "#484553",
+  "faint": "#524F5B",
+  "accent": "#5F449B",
+  "accent_soft": "#E3DAF6",
+  "purple": "#7D4480",
+  "amber": "#89530D",
+  "red": "#973D6A"
+}

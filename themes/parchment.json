@@ -1,0 +1,20 @@
+{
+  "name": "Parchment",
+  "light": true,
+  "bg": "#F7F0E4",
+  "panel": "#EEE6D9",
+  "panel_deep": "#E6DECF",
+  "card": "#E2D8C7",
+  "card_hover": "#DBD0BD",
+  "field": "#EEE6D9",
+  "border": "#B1A899",
+  "border_soft": "#C5BEB2",
+  "text": "#2F241A",
+  "muted": "#4E443A",
+  "faint": "#584F45",
+  "accent": "#82440F",
+  "accent_soft": "#F3DBC7",
+  "purple": "#7A477D",
+  "amber": "#855601",
+  "red": "#9C3F3C"
+}

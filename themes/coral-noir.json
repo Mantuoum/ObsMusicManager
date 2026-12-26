@@ -1,0 +1,20 @@
+{
+  "name": "Coral Noir",
+  "light": false,
+  "bg": "#1B0F16",
+  "panel": "#25161E",
+  "panel_deep": "#160B11",
+  "card": "#301B27",
+  "card_hover": "#38212E",
+  "field": "#10080C",
+  "border": "#4C3542",
+  "border_soft": "#382630",
+  "text": "#F7E7E6",
+  "muted": "#B7A4A3",
+  "faint": "#A79797",
+  "accent": "#E4724F",
+  "accent_soft": "#3A1509",
+  "purple": "#BF7BC0",
+  "amber": "#E19E4E",
+  "red": "#DA729F"
+}
