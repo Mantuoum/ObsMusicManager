@@ -66,12 +66,16 @@ and idle installer worker are expected to stay within these budgets; **F-01 rele
 budget measurements remain pending Phase 4** (manual/operator). The debug-build E2E probe
 numbers are in `docs/BACKLOG.md` §5.12 Phase 4 (streaming private 32.2 MB / WS 70.4 MB /
 CPU ~2.08%; hidden idle WS 17.2 MB / CPU 0%) and are **not** a release-budget sign-off.
-Release-build measurements after the unified settings, automatic source management and
-theme-maker pass are **pending** (a perf/bugfix pass is in progress); the budgets and
-baseline numbers above are unchanged and the idle CPU target stays ~0%. Disk-write
-discipline: no per-poll disk writes or settings dirtying on no-op observations;
-automatic source polling runs only while OBS is connected; Theme maker drafts send no
-commands and write nothing until Save.
+**Final post-fix release-build measurements** (temp config, OBS disconnected, 200% DPI):
+hidden tray idle = WorkingSet64 **15.69 MB**, CPU delta 0 ms / 12 s ≈ **0.000%** (all
+cores); visible window idle = WorkingSet64 **48.96 MB**, private bytes **19.35 MB**, CPU
+47 ms / 12 s ≈ **0.033%** of all cores (~0.39% of one core); 37–39 threads. Connected-idle
+was not live-measured (OBS was running for the user) and is expected near 0% now that
+stats-only plugin updates no longer republish a snapshot plus the low-cost 1.5 s watch
+poll. The fixed budgets and baseline numbers above are unchanged and the idle CPU target
+stays ~0%. Disk-write discipline: no per-poll disk writes or settings dirtying on no-op
+observations; automatic source polling runs only while OBS is connected; Theme maker
+drafts send no commands and write nothing until Save.
 
 ## 2. Stack
 
@@ -356,10 +360,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 - OBS worker (`src/obs/`): `Connect(config)` starts a retry loop (0.5→8 s backoff) until a
   new `Connect`/`Disconnect`/`Shutdown`; emits `Connected` (carrying the obs-websocket
   version from the WebSocket Hello frame, not the OBS Studio version), `Disconnected`,
-  `Scenes`, `CurrentScene`, `SetupResult`, `SourceRemoved`, `AutoSourcesSynced`,
-  `SourceTracksApplied`, `SourceObserved` and `Activity`; commands include `SetupSource
-  { route, audio_tracks }`, `RemoveSource { route }`, `SyncAutoSources`, `ApplySourceAudioTracks`
-  and `WatchSource { route }` (§7). Never logs the password.
+  `Scenes`, `CurrentScene`, `SetupResult`, `SourceRemoved`, `AutoSourcesSynced` (with
+  `generation`/`cleanup_failed`), `SourceTracksApplied` (with `source_found`),
+  `SourceObserved` and `Activity`; commands include `SetupSource { route, audio_tracks }`,
+  `RemoveSource { route }`, `SyncAutoSources { generation, route, target_scenes,
+  cleanup_scenes, cleanup_sources, audio_tracks }`, `ApplySourceAudioTracks` and
+  `WatchSource { route }` (§7). Never logs the password.
 - **Covers** (`src/covers/`): blocking `load_cover(track, cache_dir, size)` on worker
   threads only (local embedded art via `lofty` or folder/stem files; YouTube thumbnail
   `i.ytimg.com/vi/<id>/mqdefault.jpg`), 96×96 RGBA, disk cache `config/covers/`, bounded
@@ -388,47 +394,81 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `ReloadCustomThemes`, `CreateCustomThemeTemplate`, `DeleteCustomTheme { id }` and
   `SaveCustomTheme { id, palette }`. The Theme maker (Settings → Appearance **Create theme**
   / **Edit** on a custom row) is **draft-only** in the UI: opening, **Start from**, Dark/Light,
-  Reset colors, Cancel/Esc and the live preview/swatches send no commands and write
-  nothing. Only **Save theme** validates the name (required in the editor) and 16 hex
-  colours and sends one `SaveCustomTheme`; the engine calls `storage::save_custom_theme`
-  (trim/lowercase id, 1–64 chars `[a-z0-9_-]+`, built-ins rejected, hex validated, 256 KB
-  guard, atomic write; overwriting a custom id is allowed; empty backend name allowed with
-  display fallback to id), reloads themes, selects/applies the saved theme via
-  `settings.theme` (dirtying settings only when the selected id actually changes — an
-  overwrite of the already-selected theme does not rewrite `settings.json`), and publishes
-  a Success/Error notice (`Saved custom theme "…"` / `Could not save theme: …`). Identical
-  saves are skipped (no rewrite). New-theme ids are slugs from the name made unique
-  against built-ins/custom ids (`-2`, `-3`, …); editing keeps the id. All theme-id paths
-  enforce 1–64 chars. Results and failures appear once as a toast via the generic
-  `Snapshot.notice` (`Notice { seq, level, message }`, levels Success/Info/Warning/Error)
-  and in the log. The UI resolves palettes in memory (`theme::resolve_palette`) and never
-  reads or writes theme files; deleting a custom theme from the UI is confirmed first (§8).
-  The `themes/` folder ships 14 importable user themes (9 dark + 5 light, validated 14/14
-  / 1573 checks) with `themes/README.md` and `themes/preview.html`; six promoted themes
-  (Ember, Mosslight, Foundry, Nordic Frost, Oatgrass, Lavender Haze) are built in and
-  removed from the pack.
+  **Reset colours**, Cancel and the live preview/swatches send no commands and write
+  nothing. `Save theme` and `Cancel` live in the editor header (visible without scrolling,
+  including at 960×600); **Reset colours** sits in the footer; the colour rows show the
+  technical token text only where it differs from the label (`panel_deep`, `card_hover`,
+  `border_soft`, `accent_soft`) and keep `label (token)` in every row tooltip. The draft
+  **survives navigation** (switching tabs/screens and coming back) — it is discarded only
+  by Cancel, a confirmed Save, or Esc while on Settings → Appearance (Esc closes the editor
+  only on that screen; other screens keep the draft). Only **Save theme** validates the
+  name (required in the editor) and 16 hex colours and sends one `SaveCustomTheme`; the
+  editor **stays open with a pending state** until the engine snapshot confirms the saved
+  theme is stored and selected (buttons disabled while pending; repeated presses ignored).
+  The engine calls `storage::save_custom_theme` (trim/lowercase id, 1–64 chars
+  `[a-z0-9_-]+`, built-ins rejected, hex validated, 256 KB guard, atomic write; overwriting
+  a custom id is allowed; empty backend name allowed with display fallback to id), reloads
+  themes, selects/applies the saved theme via `settings.theme` (dirtying settings only when
+  the selected id actually changes — an overwrite of the already-selected theme does not
+  rewrite `settings.json`), and publishes a Success/Error notice (`Saved custom theme "…"`
+  / `Could not save theme: …`). An engine error keeps the draft open with the message
+  inline; if confirmation does not arrive within **8 s** (`SAVE_CONFIRM_TIMEOUT`) the
+  pending state clears and the draft stays open with an inline timeout error (retry keeps
+  the generated id instead of creating a `-2` duplicate). Identical saves are skipped (no
+  rewrite). New-theme ids are slugs from the name made unique against built-ins/custom ids
+  (`-2`, `-3`, …); editing keeps the id. All theme-id paths enforce 1–64 chars. The colour
+  hints are non-blocking **Text contrast** hints (text/muted/faint on the main surfaces;
+  warnings never block saving). Results and failures appear once as a toast via the
+  generic `Snapshot.notice` (`Notice { seq, level, message }`, levels
+  Success/Info/Warning/Error) and in the log. The UI resolves palettes in memory
+  (`theme::resolve_palette`) and never reads or writes theme files; deleting a custom
+  theme from the UI is confirmed first (§8). The `themes/` folder ships 14 importable user
+  themes (9 dark + 5 light, validated 14/14 / 1573 checks) with `themes/README.md` and
+  `themes/preview.html`; six promoted themes (Ember, Mosslight, Foundry, Nordic Frost,
+  Oatgrass, Lavender Haze) are built in and removed from the pack (`themes/README.md`
+  custom-theme steps updated in the bugfix pass).
 - **Automatic OBS source management & two-way sync** (`src/core/auto_source.rs`,
   `src/core/engine.rs`, `src/obs/`): pure planning helpers in `auto_source.rs`
   (`managed_scenes`, `source_target_scenes`, `cleanup_scenes` — no I/O/threads, called only
   from engine event handlers, never the 250 ms tick): managed scenes are current OBS scenes
   minus exact (case-sensitive, trimmed-normalized) exclusions; target scenes are managed
   scenes whose bound playlist exists and has ≥ 1 item; cleanup scenes are all managed
-  scenes. The engine sends `SyncAutoSources { route, previous_route, target_scenes,
-  cleanup_scenes, audio_tracks }` only when its signature (route, previous route, target/
-  cleanup scenes, tracks, plugin readiness, missing target scenes) changed since the last
-  send; otherwise it only sends `ApplySourceAudioTracks` when the active route's tracks
-  differ from the last requested/adopted selection with no apply in flight. The OBS worker
-  executes the sync (see §7), applies track selection to the setup/synced source, and while
-  connected watches the active route's exact source every 1.5 s (`SOURCE_POLL_INTERVAL`,
-  per-request 750 ms timeout; no polling while disconnected because the worker blocks on
-  its command channel; scene list cached; track reads skipped if unsupported; emits
-  `SourceObserved` only on change). Engine updates runtime-only `ObsState.source_presence`
-  (`ObsSourcePresence { source_found, present_scenes, disabled_scenes }`, never persisted)
-  which drives the UI's per-scene status and reconciliation when OBS-side presence changes;
-  it adopts OBS-side track changes from `SourceObserved` into
-  `settings.obs_source_audio_tracks` only when different and no app apply is pending (no
-  echo loop; settings become dirty only on a real change). Events flow is described in
-  §7; UI cards in `src/ui/settings/source_management.rs`.
+  scenes. Engine sends `SyncAutoSources { generation, route, target_scenes, cleanup_scenes,
+  cleanup_sources, audio_tracks }` only when its signature (route, target/cleanup scenes,
+  pending cleanup sources, tracks, plugin readiness, missing target scenes) changed since
+  the last send; every request carries a monotonic `generation` and stale/superseded
+  `AutoSourcesSynced` results are ignored (the worker skips superseded queued syncs).
+  Pending cleanup is kept as exact `CleanupSource { route, name }` entries (bounded,
+  deduped, never the active route+name): route changes and source-name renames accumulate
+  them, cleanup still runs with empty target scenes (without creating inputs), failed
+  cleanup (`cleanup_failed: true`) keeps the entries for the next trigger, and only a
+  confirmed sync removes them. Runtime-only `ObsState.auto_source_error` holds the last
+  auto-sync failure (cleared on success, auto-management off/toggle, route change,
+  disconnect/reconnect, successful manual setup or Setup click) and
+  `ObsState.auto_source_suppressed` pauses automatic placement after a successful manual
+  removal until Setup click, route change, auto-manage toggle/reconnect or disconnect.
+  Track selection has a pending/confirmed lifecycle: desired = `settings.obs_source_audio_tracks`,
+  applied on connect/route change even with automatic management off, retried once on
+  error/timeout (`TRACK_APPLY_MAX_ATTEMPTS = 2`), missing-source apply is ok-but-unconfirmed
+  and applied when the source first appears **before** adopting OBS tracks, a final failure
+  posts one deduped Warning and reverts to the observed OBS selection on the next
+  observation, stale failures never clear a newer pending selection, and a failed track
+  read never reuses the previous route's tracks. The OBS worker executes the sync (see
+  §7), and while connected watches the active route's exact source: input presence + tracks
+  every 1.5 s (`SOURCE_POLL_INTERVAL`), scene-item presence scan on the first poll / route
+  or scene change / every 4th poll (~6 s), next poll scheduled after the current one, 2 s
+  overall poll budget (`SOURCE_POLL_BUDGET`, aborts remaining scene scans on first
+  timeout/failure), no polling while disconnected, cached scene list, malformed track log
+  at most once per watch route; `WatchSource` is re-sent on `Connected` and survives
+  deferred/session loss/reconnect. Engine updates runtime-only
+  `ObsState.source_presence` (`ObsSourcePresence { source_found, present_scenes,
+  disabled_scenes }`, never persisted) which drives the UI's per-scene status and
+  reconciliation when OBS-side presence changes. Engine event handlers return whether
+  snapshot-visible state changed and the loop publishes only then: stats-only
+  `PluginEvent::Link` updates, stale preview/source chatter, unchanged `Activity`, and
+  no-op/wrong-route `SourceObserved` do not allocate/publish a new `Snapshot` or repaint
+  (commands and ticks still publish as before). Events flow is described in §7; UI cards in
+  `src/ui/settings/source_management.rs`.
 - **yt-dlp installer** (`src/source/ytdlp.rs` → `install_ytdlp`): `Command::InstallYtdlp`
   downloads the official Windows `yt-dlp.exe` from
   `https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe` (blocking, worker
@@ -549,7 +589,11 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   (`Vec<String>`, default empty; normalized: trimmed, blanks dropped, deduplicated, order
   kept); `obs_source_audio_tracks` (`Vec<u8>`, default `[1]`; values `1..=6`, unknown
   values dropped, sorted ascending and deduplicated; empty allowed — means no OBS audio
-  tracks checked); there is no `plugin_auto_install` setting; `scene_transition`
+  tracks checked). Its **lenient deserializer** never fails settings.json: a JSON array
+  keeps only numeric entries in `1..=6` (sorted/deduped); an array with entries but no
+  valid track falls back to `[1]`; an explicit `[]` stays empty; any non-array / null /
+  wrong-type value falls back to `[1]`; malformed track values never quarantine the whole
+  settings file; there is no `plugin_auto_install` setting; `scene_transition`
   (`SceneTransition::Crossfade` default, or `Cut`); `scene_transition_ms` (0..=2000,
   default 500; shared by every crossfade); `pause_crossfade` (default true);
   `track_crossfade` (default true); `shortcuts: ShortcutSettings`:
@@ -563,7 +607,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `preview_device` collapsing to `None`; trim `obs_install_path` with blank collapsing to
   `None`; unknown/missing `audio_route` → `obs_plugin`; `source_excluded_scenes` trimmed,
   blanks dropped and deduplicated; `obs_source_audio_tracks` keeps only `1..=6`, sorted
-  ascending and deduplicated (empty allowed); non-empty
+  ascending and deduplicated (empty allowed; lenient deserializer above guarantees a bad
+  value falls back to `[1]` or valid entries rather than failing the file); non-empty
   host/source/theme, ports, trim `ytdlp_path`; shortcut bindings canonicalized through
   `api::canonical_shortcut_binding` — modifier/key aliases resolved, modifiers ordered
   `ctrl+alt+shift+super`, lowercase — with invalid text kept trimmed lowercase; older files
@@ -593,9 +638,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   when absent; Reload re-scans (hand edits picked up without restart); Delete removes one
   custom file. Invalid/corrupt files are skipped with warnings logged. An unknown or
   deleted selected theme falls back to Graphite and resets `settings.theme`; built-in ids
-  always resolve as built-ins. The in-app Theme maker keeps its whole draft locally and
-  only sends one `SaveCustomTheme` on **Save theme**; identical saves are skipped and
-  saving the already-selected theme does not dirty `settings.json`.
+  always resolve as built-ins. The in-app Theme maker keeps its whole draft locally
+  (surviving tab/screen navigation; discarded by Cancel/Esc on Appearance or a confirmed
+  save) and only sends one `SaveCustomTheme` on **Save theme**; the editor stays open in a
+  pending state until the snapshot confirms the save (engine error or 8 s timeout keeps
+  the draft with an inline error), identical saves are skipped, and saving the
+  already-selected theme does not dirty `settings.json`.
 - Storage rules: `{ "version": 8, ... }`; atomic write (`<file>.tmp`, rotate a *valid*
   main to `.bak`, rename; one retry); load tolerates missing file and UTF-8 BOM; corrupt
   main moved to `.corrupt` (numbered) then `.bak` tried, else defaults; normalize on load.
@@ -753,7 +801,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   is non-empty and not paused, playback starts through the normal scene-entry path
   (`start_for_on_enter`, respecting the playlist's `on_enter` rule and notices); playing is
   unaffected and a paused voice stays paused. Auto sync never starts playback for scenes
-  whose source was already present or was only present disabled.
+  whose source was already present or was only present disabled. An explicit user **Stop**
+  sets `manual_stopped`, which skips auto-start (a manual Stop is never overridden by
+  automatic management, including after a route switch); it is cleared only by a real
+  scene change or explicit user play intent, not by auto-start.
 - **Library edits** while playing: removing the playing track stops it and advances/stops
   (advancing with the track fade when enabled); adding/removing/moving other items never
   interrupts the current track.
@@ -820,9 +871,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   treated as success. Result message goes to `obs.setup_message` + log and through the
   engine notice/toast path (Success on ok, Warning on failure). **Set up OBS source** is
   disabled while OBS is offline (`OBS is offline — reconnect first`); Settings → OBS
-  renders `obs.setup_message` in the top status card under the quick actions, and
-  `obs.setup_message` is cleared on route change, OBS disconnect, and fresh connect/session
-  so it only reflects the current state/route (SetupResult notices remain Success/Warning).
+  renders `obs.setup_message` in the source/setup area (Manage & details source actions,
+  Done summary tiles and wizard source step), and `obs.setup_message` is cleared on route
+  change, OBS disconnect, and fresh connect/session so it only reflects the current
+  state/route (SetupResult notices remain Success/Warning); a successful setup clears
+  `auto_source_error`/`auto_source_suppressed` and reconciles, and Done also completes
+  from live presence (§8).
   Source naming is centralized in `api::obs_source_name(base, route)`: trimmed base,
   blank base → `"Scene Music"`; Cable keeps the base, Plugin appends `" (Direct)"`
   (e.g. `Scene Music (Direct)`).
@@ -831,8 +885,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `GetInputKindList` and look for the unversioned kind `obs_music_manager_source`; if
   missing, fail with an actionable message naming the install paths
   (`C:\ProgramData\obs-studio\plugins\obs-music-manager\`, portable
-  `<OBS folder>\plugins\obs-music-manager\`), Settings → OBS **Install / Upgrade plugin for
-  OBS**, and restart, without modifying scenes. If a plugin input already exists, reuse it
+  `<OBS folder>\plugins\obs-music-manager\`), Settings → OBS **Install plugin** (button
+  label follows state: Install plugin / Update plugin / Reinstall plugin), and restart,
+  without modifying scenes. If a plugin input already exists, reuse it
   (prefer the exact derived name, else the first sorted by name); if the derived name exists
   with another kind, report the collision error and change nothing. Otherwise `CreateInput`
   `obs_music_manager_source` with the derived name in the current program scene, enabled, no
@@ -857,71 +912,117 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   failures are collected while remaining scenes/items are still attempted. The engine sets
   `obs.setup_message` + `setup_ok`, logs the result and posts a notice: `ok && changed` →
   Success, `ok && !changed` → Info (a no-op is never a green success toast), `!ok` →
-  Warning. Manual removal does not immediately re-sync (it resets the auto-sync signature
-  so the next natural trigger can reconcile when automatic management is on).
+  Warning. A successful manual removal (`SourceRemoved ok`, even a no-op) sets the
+  runtime-only `ObsState.auto_source_suppressed = true` and pauses automatic placement
+  (no re-add or cleanup from presence polls) until an explicit **Set up OBS source** click
+  / successful setup result, an audio-route change, the auto-management toggle, or an OBS
+  disconnect/reconnect. While automatic management is on, the confirmation dialog notes
+  this pause; the card shows a paused hint. Manual removal does not immediately re-sync.
 - **Automatic OBS source management (settled; `auto_manage_obs_source`, default on):**
   only non-excluded scenes whose bound playlist exists and has at least one item are
   target scenes; scenes without a playlist or with an empty playlist are untouched.
   Excluded scenes (`source_excluded_scenes`, exact case-sensitive names) are never
   auto-managed, never get the source added, are never cleaned up on a route change and
-  are never auto-started (manual Set up / Remove still work on every scene). On every
-  natural trigger (connect, scenes/current scene, settings changes, presence changes,
-  plugin readiness) the engine reconciles via `ObsCommand::SyncAutoSources { route,
-  previous_route, target_scenes, cleanup_scenes, audio_tracks }`:
-  - The worker ensures the active route's source exists by exact derived name (creates
-    it when missing in a target scene only — nothing is created when `target_scenes` is
-    empty; the plugin route requires the plugin kind in `GetInputKindList` and reports
-    `ok: false`, `changed: false`, no modifications and no removal of the previous source
-    when the plugin is missing or the exact name collides with another kind). Reuses an
-    existing exact-name source, sets monitor type NONE best effort, applies
-    `SetInputAudioTracks` (a track failure fails the sync before scene items change).
+  are never auto-started (manual Set up / Remove still work on every scene). A successful
+  manual removal suppresses automatic placement/cleanup (`auto_source_suppressed`, see
+  above) and an auto-sync failure is stored in runtime `ObsState.auto_source_error` with
+  one deduped Warning notice per distinct message (`OBS source auto-sync failed: …`);
+  the error clears on success, auto-management off/toggle, route change,
+  disconnect/reconnect, successful manual setup/explicit Setup click. On every natural
+  trigger (connect, scenes/current scene, settings changes, presence changes, plugin
+  readiness) the engine reconciles via `ObsCommand::SyncAutoSources { generation, route,
+  target_scenes, cleanup_scenes, cleanup_sources, audio_tracks }` with a monotonic
+  `generation` (stale/superseded `AutoSourcesSynced` results are ignored; the worker
+  skips superseded queued syncs instead of executing them). Pending cleanup is kept as
+  exact `CleanupSource { route, name }` entries (bounded 8, deduped, never the active
+  route+name): route changes and `obs_source_name` renames queue old exact names for both
+  routes, rapid A→B→C or renames accumulate, and returning to a route removes it from the
+  pending list:
+  - The worker ensures the active route's source exists by exact derived name: plugin
+    route needs the plugin kind in `GetInputKindList`; missing plugin or a wrong-kind
+    collision on the exact name reports `ok: false`, `changed: false`, no modifications
+    and no cleanup removal. The input is created only when missing in a target scene
+    (nothing is created when `target_scenes` is empty). Reuses an existing exact-name
+    source, sets monitor type NONE best effort, and always applies `SetInputAudioTracks`
+    to the ensured/existing active source (a track failure fails the sync before scene
+    items change).
   - Each target scene with no top-level scene item of that exact source gets an enabled
     `CreateSceneItem`; existing items — even disabled ones — are left alone (a
     user-disabled item is never re-enabled), and duplicates are never added. No other
     scene is touched.
-  - Route swap: only after the new route's source is fully ensured/applied with no
-    scene-item failure and `previous_route != route` are top-level scene items of the
-    previous route's exact kind-verified source removed from `cleanup_scenes` (all
-    non-excluded scenes); inputs are never deleted; a previous-route input with a
-    mismatched kind or missing name is never adopted or modified.
+  - Cleanup of `cleanup_sources` (exact `{ route, name }` targets, never the active
+    route+name) runs once the active source is ensured/applied, **or when no target scene
+    needs the active source** (so cleanup runs even with empty targets, without creating
+    inputs): each cleanup source's top-level scene items are removed from
+    `cleanup_scenes` (all non-excluded scenes) via `GetSceneItemList` +
+    `RemoveSceneItem` after verifying its kind via `GetInputList`. Inputs are never
+    deleted; a missing input is a confirmed no-op; a foreign-kind/foreign-name input is
+    left alone (never adopted/modified). A `GetInputList` failure or scene read/remove
+    failure returns `ok: false` with `cleanup_failed: true` (reporting what was done) and
+    keeps those cleanup entries pending for retry. **Limitation:** once a cleanup entry
+    is confirmed, stale inactive-route/old-name items in scenes that were excluded at
+    cleanup time (or that appear only later) are **not** retroactively cleaned.
   - Idempotent and deduplicated by the engine's signature: an already-satisfied state
     returns `ok: true, changed: false` with empty `added_scenes`/`removed_scenes`
     (`changed` is true iff at least one scene item was added or removed); identical
     signatures are not re-sent; a failed plugin-route sync keeps its signature until an
-    input changes (scenes, tracks, plugin readiness) so it is not spammed.
-  - Emits one `AutoSourcesSynced { route, ok, changed, added_scenes, removed_scenes,
-    message }` (log only, no manual toast). On success for the active route the engine
-    clears the pending cleanup route, records `added_scenes` optimistically in
-    `source_presence`, refreshes its signature, and may auto-start playback per §5.
+    input changes (scenes, tracks, plugin readiness) so it is not spammed; cleanup
+    failures reset the signature to retry on the next trigger.
+  - Emits one `AutoSourcesSynced { generation, route, ok, changed, added_scenes,
+    removed_scenes, cleanup_failed, message }` (log only, no manual toast). On success
+    for the active route the engine confirms the cleanup entries carried by that request,
+    confirms the tracks, clears `auto_source_error`, records `added_scenes`
+    optimistically in `source_presence`, refreshes its signature, and may auto-start
+    playback per §5.
   - Manual `SetupResult` / `SourceRemoved` do not immediately trigger a resync; changing
-    settings (route, tracks, auto switch, exclusions) or a natural OBS/presence trigger
-    does. Turning `auto_manage_obs_source` off leaves existing sources/items in place and
-    stops automatic reconciliation (track changes still apply via `ApplySourceAudioTracks`).
+    settings (route, source name, tracks, auto switch, exclusions) or a natural
+    OBS/presence trigger does. Turning `auto_manage_obs_source` off leaves existing
+    sources/items in place and stops automatic placement/cleanup (track selection is
+    still applied and kept in sync while the source exists).
   - Top-level scene items only: items inside OBS groups are never seen, added or changed.
 - **OBS audio tracks (1–6) & two-way sync:** `settings.obs_source_audio_tracks` selects
-  which of OBS's six tracks the app's source is mixed into (default `[1]`; empty allowed).
-  `SetupSource` and `SyncAutoSources` apply the selection to the source; when automatic
-  management is off (or no scenes yet) a track change sends
-  `ObsCommand::ApplySourceAudioTracks { route, audio_tracks }` for the active route's
-  existing exact-name source (missing exact-name input is an ok no-op, wrong-kind
-  collision or `SetInputAudioTracks` error is `ok: false`; emits one
-  `SourceTracksApplied { ok, route, audio_tracks, message }`; ok logs, failure posts a
-  Warning `Could not set OBS audio tracks: …`). While connected the worker also runs
-  `ObsCommand::WatchSource { route }` polling every 1.5 s (`SOURCE_POLL_INTERVAL`, each
-  request bounded at 750 ms; no polling while disconnected; cached scene list; skip
-  scene-item queries when the input is absent; track reads skipped when unsupported) and
-  emits `SourceObserved { route, source_found, present_scenes, disabled_scenes,
-  audio_tracks }` only when the observed state changes. The engine updates runtime-only
-  `ObsState.source_presence` (`ObsSourcePresence`, never persisted; present = at least
-  one top-level item, disabled = present but every matching item disabled) which drives
-  the per-scene status UI and re-reconciles when presence changes; it adopts OBS-side
-  track changes into `settings.obs_source_audio_tracks` only when the observed tracks
-  differ, no app apply is pending, and the observation is for the active route (so there
-  is no echo loop and settings become dirty only on a real change). In the other
-  direction, OBS audio tracks changed in the app are applied to the active source as
-  above. UI: Settings → OBS OBS audio tracks card (tracks 1–6 check chips + summary) and
-  automatic source management card (master switch + per-scene exclusion rows with live
-  status Present / Disabled in OBS / Not present / Excluded).
+  which of OBS's six tracks the app's source is mixed into (default `[1]`; empty allowed
+  with an amber "No tracks selected — OBS won't record or stream this source" warning).
+  Track application is independent of the automatic-management switch: the desired
+  selection is applied on connect and route change even with `auto_manage_obs_source`
+  off (via `ApplySourceAudioTracks { route, audio_tracks }` when no sync carries it) and
+  by `SetupSource` / `SyncAutoSources` to the ensured source. Pending/confirmed
+  lifecycle: `SourceTracksApplied { ok, route, audio_tracks, source_found, message }`;
+  success logs only; a missing exact-name input is an ok no-op with `source_found:
+  false` and is **not confirmed** (the saved selection is applied when the source first
+  appears, before adopting OBS tracks); wrong-kind collision or `SetInputAudioTracks`
+  error is `ok: false` with `source_found: true`. A failed or timed-out apply
+  (`TRACKS_APPLY_TIMEOUT = 5 s`) retries once (`TRACK_APPLY_MAX_ATTEMPTS = 2`); after the
+  final failure it posts one deduped Warning (`Could not set OBS audio tracks: …`) and
+  marks the selection failed so the next OBS observation reverts settings to the
+  observed OBS value (one dirty edition). A stale/superseded failure or success never
+  clears a newer pending selection; a failed track read never reuses the previous
+  route's tracks. While connected the worker runs `ObsCommand::WatchSource { route }`:
+  input presence + `GetInputAudioTracks` every 1.5 s (`SOURCE_POLL_INTERVAL`); top-level
+  scene-item presence is scanned on the first poll, after a route/scene-list change, and
+  every 4th poll (`SOURCE_PRESENCE_SCAN_EVERY` ≈ 6 s); the next poll is scheduled after
+  the current one finishes; one bounded 2 s overall poll budget (`SOURCE_POLL_BUDGET`)
+  aborts remaining scene scans on the first timeout/failure; 750 ms per request; no
+  polling while disconnected (worker blocks on its command channel); cached scene list;
+  track reads skipped when unsupported; a malformed/missing `inputAudioTracks` map logs
+  at most once per watch route. `WatchSource` survives deferred/session loss and
+  reconnect (engine re-sends it on `Connected`); a scene-list refresh triggers an
+  immediate presence poll. Emits `SourceObserved { route, source_found, present_scenes,
+  disabled_scenes, audio_tracks }` only when the observed state changes. The engine
+  updates runtime-only `ObsState.source_presence` (`ObsSourcePresence`, never persisted;
+  present = at least one top-level item, disabled = present but every matching item
+  disabled) which drives the per-scene status UI and re-reconciles when presence
+  changes; OBS-side track changes are adopted into `settings.obs_source_audio_tracks`
+  only when the selection is confirmed, no app apply is pending, the observation is for
+  the active route, and observed tracks differ (no echo loop; settings become dirty only
+  on a real change; unchanged/observation no-ops don't republish or write). UI: Settings
+  → OBS OBS audio tracks card (tracks 1–6 check chips + summary; amber empty warning) and
+  automatic source management card (master switch; note that only placement/cleanup
+  follow the switch while tracks are always applied; error row from `auto_source_error`;
+  paused hint from `auto_source_suppressed`; per-scene exclusion rows with live status
+  **Present / Disabled in OBS / No songs — skipped / Not present / Excluded**, and stale
+  saved exclusions shown as **Not in OBS** checked rows so they can be unticked; offline
+  copy "Connect to OBS to list scenes." vs connected-empty "No scenes reported by OBS.").
 - `Connected { version }` carries the **obs-websocket** version from the WebSocket Hello
   frame (not the OBS Studio version): the status bar shows `OBS connected · WebSocket
   {version}`, Settings → OBS shows `Connected to OBS (WebSocket {version})`, and the Log
@@ -935,7 +1036,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
 
 - **Manual trigger only — no auto-install/auto-upgrade.** Discovery, install, upgrade,
   cleanup and uninstall start only from explicit Settings → OBS actions:
-  `Command::InstallOrUpdatePlugin` (**Install / Upgrade plugin for OBS**),
+  `Command::InstallOrUpdatePlugin` (button label follows state: **Install plugin** /
+  **Update plugin** / **Reinstall plugin**),
   `Command::UninstallPlugin` (after **Uninstall plugin?** confirmation, button
   **Uninstall plugin**), and `Command::RestartObsForPlugin` (**Restart OBS now** to finish
   a staged update). `SetObsInstallPath` (validated **Choose OBS folder…**) only stores the
@@ -944,8 +1046,8 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `<config>/plugin-pending.json` (§ Staging below); automatic completion at app startup or
   after OBS exits only honors that marker and only when no elevation is needed — it never
   triggers a UAC prompt automatically; if access is denied the action stays pending with
-  its marker/staging and `NeedsElevation` until the user clicks **Install / Upgrade plugin
-  for OBS** or **Restart OBS now**. Duplicate queued explicit action commands
+  its marker/staging and `NeedsElevation` until the user clicks **Install plugin** /
+  **Update plugin** (state label) or **Restart OBS now**. Duplicate queued explicit action commands
   (Install/Upgrade/Restart/Uninstall) are coalesced after an explicit action (no double OBS
   close/relaunch or spurious toast). `NeedsElevation` guidance is action-aware: pending
   Uninstall → click **Uninstall plugin** (or **Restart OBS now** if enabled); pending
@@ -1283,9 +1385,10 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   | `Delete` (fixed) | Remove selected Library tracks (after confirmation) or the selected Scene Playlist item |
   | `Esc` (fixed) | Close overlay/dialog/log, leave screen, or clear selection |
 
-  `Esc` hierarchy: close an open menu/dropdown/confirm/log dialog → leave Settings/Help/
-  Shortcuts back to Main → on Main clear the Scene Playlist item selection and the Library
-  selection. `Delete` acts only on Main with no overlay/dialog/Log open, no text editing and
+  `Esc` hierarchy: close an open menu/dropdown/confirm/log dialog (and the Theme maker when
+  it is open on Settings → Appearance) → leave Settings/Help/Shortcuts back to Main → on
+  Main clear the Scene Playlist item selection and the Library selection. Leaving
+  Appearance with the Theme maker open keeps the draft (only Cancel/Save discard it). `Delete` acts only on Main with no overlay/dialog/Log open, no text editing and
   no shortcut recording; configurable shortcuts keep precedence; the selected pane decides
   when both selections exist.
 - **Status bar** (`Heights::STATUS`): OBS status, current scene, audio device + health,
@@ -1314,18 +1417,38 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `obs-wizard-step-<slug>`), large audio-route tiles, and a Done summary **"You're set
   up"** with three C-style action tiles (Connect to OBS, OBS plugin, OBS source) plus
   quiet **Manage & details** cards. The wizard is Connect → Route → Plugin (plugin route
-  only) → Source → Done. Route tiles: **OBS plugin (direct)** (default, recommended,
-  VB-Cable optional copy) and **VB-Cable (optional)**; selecting applies immediately via
-  `SetAudioRoute` (optimistic overlay). Manage & details cards: Connection (collapsed when
-  connected; header shows `127.0.0.1:4455` + Save; Edit/Done toggle expands host/port/
-  masked password/source fields and Reconnect/Refresh scenes), Audio route, Plugin details
-  (handshake state and install/upgrade/uninstall/restart; below), OBS audio tracks (1–6
-  check chips + summary, `obs-audio-tracks-card`), Automatic source management (master
-  switch `obs-auto-source-manage` + per-scene exclusion rows with live status Present /
-  Disabled in OBS / Not present / Excluded, `obs-auto-source-card`), and source actions
-  (**Set up OBS source** disabled offline, **Remove source from all scenes** with
-  confirmation dialog `Confirm::RemoveObsSource` for the current route, result message
-  `obs.setup_message` + `setup_ok`; offline note `OBS is offline — reconnect first`).
+  only) → Source → Done. **Done derives from live presence too:** the source step is
+  complete when `source_presence.source_found` and every non-excluded song-bearing scene
+  has the active source present and enabled (with zero song-bearing scenes `source_found`
+  alone is enough), OR a successful manual **Set up OBS source** message exists; this is
+  snapshot-driven so it persists across restart/reconnect (fixture `demo-wizard-live-done`).
+  Manage & details is rendered **below the wizard in every state**, skipping only the
+  single card matching the currently expanded wizard step (Connect→Connection,
+  Route→Audio route, Plugin→Plugin details), so OBS audio tracks and scene exclusions are
+  reachable before Done. Route tiles: **OBS plugin (direct)** (default, recommended,
+  VB-Cable optional copy; compact Audio route checklist status `OBS plugin (direct) ·
+  default`) and **VB-Cable (optional)**; the VB-Cable tile's "needs the plugin" hint is
+  conditional (hidden for installed/current/idle plugin states, shown for non-ready plugin
+  states); selecting applies immediately via `SetAudioRoute` (optimistic overlay).
+  Manage & details cards: Connection (collapsed when connected; header shows
+  `127.0.0.1:4455` + Save, Save hidden until the fields are expanded with Edit/Done;
+  fields host/port/masked password/source name + Reconnect/Refresh scenes), Audio route,
+  Plugin details (handshake state and install/upgrade/uninstall/restart; below), OBS audio
+  tracks (1–6 check chips + summary, `obs-audio-tracks-card`; amber "No tracks selected —
+  OBS won't record or stream this source" warning), Automatic source management (master
+  switch `obs-auto-source-manage` + note that only placement/cleanup follow the switch
+  while OBS audio tracks are always applied + error row from `obs.auto_source_error` +
+  paused hint from `obs.auto_source_suppressed` + per-scene exclusion rows with live
+  status **Present / Disabled in OBS / No songs — skipped / Not present / Excluded** and
+  stale saved exclusions shown as **Not in OBS** checked rows; offline copy "Connect to
+  OBS to list scenes." vs connected-empty "No scenes reported by OBS.",
+  `obs-auto-source-card`), and source actions (**Set up OBS source** disabled offline,
+  **Remove source from all scenes** with confirmation dialog `Confirm::RemoveObsSource`
+  for the current route that also notes automatic placement pauses after removal while
+  automatic management is on; result message `obs.setup_message` + `setup_ok`; offline
+  note `OBS is offline — reconnect first`). The wizard source step also shows the
+  auto-source error inline ("The last automatic source change failed — check the error
+  below, then try again.") and the checklist shows **Automatic source sync failed**.
   Plugin details keeps all F-01 behaviour: bundled version (0.1.0, GPL-2.0-or-later,
   protocol 1), discovered OBS rows (path, version, Regular/Portable, Running pill),
   selected OBS folder (invalid/rejected: `(not valid)` next to the raw path plus **Use
@@ -1333,8 +1456,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   **Choose OBS folder…** (native folder picker, `obs-install`, validated with inline
   error, saved as `obs_install_path`), install status/detail callout (missing, no
   handshake, current, outdated, newer compatible, incompatible, restart required, update
-  deferred, needs administrator permission, OBS 33+ required, error), **Install / Upgrade
-  plugin for OBS** (`obs-plugin-install`, explicit trigger only), **Uninstall plugin**
+  deferred, needs administrator permission, OBS 33+ required, error), **Install plugin /
+  Update plugin / Reinstall plugin** (label follows install state,
+  `obs-plugin-install`, explicit trigger only), **Uninstall plugin**
   (`obs-plugin-uninstall`, opens confirmation `Uninstall plugin?` / **Uninstall plugin**;
   enabled for a present target even with an empty OBS list), **Restart OBS now**
   (`obs-plugin-restart-obs`, hidden while `Working` including `Working`+pending; enabled
@@ -1356,9 +1480,12 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `demo-settings`, `demo-settings-obs`, `demo-settings-obs-expanded`, `demo-settings-cable`,
   `demo-wizard-connect`, `demo-wizard-route`, `demo-wizard-route-cable`,
   `demo-wizard-install`, `demo-wizard-source`, `demo-wizard-cable-source`,
-  `demo-wizard-done`, `demo-wizard-cable-done`, `demo-wizard-edit`,
-  `demo-wizard-done-details`, `demo-wizard-connect-error`, `demo-wizard-source-offline`,
-  `demo-settings-source-management`, `demo-settings-source-management-offline`,
+  `demo-wizard-done`, `demo-wizard-cable-done`, `demo-wizard-live-done`,
+  `demo-wizard-edit`, `demo-wizard-done-details`, `demo-wizard-connect-error`,
+  `demo-wizard-source-offline`, `demo-settings-source-management`,
+  `demo-settings-source-management-offline`, `demo-source-no-scenes`,
+  `demo-source-stale-exclusion`, `demo-source-paused`, `demo-auto-source-error`,
+  `demo-wizard-auto-source-error`, `demo-audio-tracks-empty`,
   `demo-confirm-remove-obs-source`, `demo-confirm-remove-obs-source-cable`, plus the
   plugin/OBS scenes `demo-settings-audio-plugin`, `demo-setup-message`, `demo-setup-failed`,
   `demo-plugin-route-offline`, `demo-plugin-route-missing`, `demo-plugin-connected`,
@@ -1368,9 +1495,9 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   `demo-plugin-unsupported`, `demo-plugin-selected-folder`,
   `demo-confirm-uninstall-plugin`. Theme-maker/theme demos: `demo-settings-appearance`,
   `demo-custom-theme`, `demo-theme-maker`, `demo-theme-maker-edit`,
-  `demo-theme-maker-error`; plus built-in theme card demos. UI smoke is currently **62
-  scenes / 124 runs** (1280×800 and 960×600; list in `scripts/ui-smoke.ps1`, latest
-  verified run in `plan.md`).
+  `demo-theme-maker-error`; plus built-in theme card demos. UI smoke is currently **69
+  scenes / 138 runs** (1280×800 and 960×600; all pass; list in `scripts/ui-smoke.ps1`,
+  latest verified run in `plan.md`).
 - **Settings tabs:** six compact tabs in the left nav (OBS, Audio, Playback, YouTube,
   Appearance, About) with no per-tab page headings:
   OBS (the unified guided tab above: checklist + wizard + route tiles, Done summary tiles,
@@ -1399,23 +1526,34 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   title — no id subtitle — and cards are equal height with a fixed `Heights::BUTTON_SM`
   title row; selected theme check; **Create theme** primary button `theme-create` opens the
   Theme maker, and custom themes appear as compact **Custom themes** rows below the grid
-  (they are not duplicated as cards) with an **Edit** button (`theme-edit-<id>`) and a
-  separate delete control outside any card row — clicking delete opens a confirmation
-  dialog (`Delete theme?` / **Delete theme**) whose confirm sends `DeleteCustomTheme` for
-  `config/themes/{id}.json`; also **Import theme…** JSON file dialog, **New theme template**
-  (creates `config/themes/custom-theme.json` if absent), **Reload** (picks up hand edits).
+  (they are not duplicated as cards) with **Use** when not active (the active custom row
+  shows only an **Active** pill), an **Edit** button (`theme-edit-<id>`) and a separate
+  delete control outside any card row — clicking delete opens a confirmation dialog
+  (`Delete theme?` / **Delete theme**) whose confirm sends `DeleteCustomTheme` for
+  `config/themes/{id}.json`; also **Import theme…** JSON file dialog, **Create JSON
+  template** (creates `config/themes/custom-theme.json` if absent), **Reload** (picks up
+  hand edits).
   **Theme maker** (`src/ui/theme_editor.rs`, inline `theme-editor` card titled "Theme
-  maker" for new / "Edit theme" while editing): Theme name (required on save), **Start
-  from** any built-in or custom palette, Dark/Light segmented control, 16 `#RRGGBB` colour
-  inputs grouped with live swatches plus a live preview mockup and non-blocking WCAG
-  contrast hints (`theme-editor-contrast`; invalid tokens fall back in the preview; hints
-  never block saving), **Reset colors** (restores the last Start-from base), **Cancel**
-  (and Esc closes the editor first), **Save theme**. Validation happens only on Save:
-  non-empty name + 16 valid hex; new theme id = slug from the name, unique against
-  built-ins/custom ids (`-2`, `-3`, …); editing keeps the id. The editor is **draft-only**:
-  no command or disk write happens per keystroke; only Save sends one `SaveCustomTheme`
-  (which writes once, reloads and selects the theme; identical saves are skipped; saving
-  the already-selected theme does not rewrite `settings.json`). Saved theme toasts:
+  maker" for new / "Edit theme" while editing): **Save theme** and **Cancel** live in the
+  editor header (visible without scrolling at 960×600); **Reset colours** sits in the
+  footer; Theme name (required on save), **Start from** any built-in or custom palette,
+  Dark/Light segmented control, 16 `#RRGGBB` colour inputs grouped with live swatches
+  plus a live preview mockup and non-blocking **Text contrast** hints
+  (`theme-editor-contrast`; invalid tokens fall back in the preview; hints never block
+  saving). Colour rows show the technical token text only where it differs from the
+  friendly label (`panel_deep`, `card_hover`, `border_soft`, `accent_soft`) and keep
+  `label (token)` in every row tooltip. The draft **survives navigation** (switching tabs
+  or screens and coming back); **Esc closes the editor only on Settings → Appearance**
+  (a second Esc goes back; other screens keep the draft); Cancel discards it. Validation
+  happens only on Save: non-empty name + 16 valid hex; new theme id = slug from the name,
+  unique against built-ins/custom ids (`-2`, `-3`, …); editing keeps the id. The editor is
+  **draft-only**: no command or disk write happens per keystroke; only Save sends one
+  `SaveCustomTheme`, and the editor **stays open with a pending state** (buttons disabled,
+  repeated presses ignored) until the snapshot confirms the saved theme is stored and
+  selected; an engine error keeps the draft open with the message inline; an 8 s timeout
+  clears pending and keeps the draft with an inline error (retry keeps the generated id).
+  Saves write once, reload and select the theme; identical saves are skipped; saving the
+  already-selected theme does not rewrite `settings.json`. Saved theme toasts:
   `Saved custom theme "…"` Success / `Could not save theme: …` Error. Library view
   List/Box, Playlist view List/Box; a single **Item scale** segmented control
   (`settings-item-scale`, label "Item scale", choices **Small / Mid / Large**, default Mid;
@@ -1462,34 +1600,43 @@ UI thread (Rune)  ── Command ──►  core engine thread (owns all state) 
   the credits card.)
 - **Help/Guide**: OBS WebSocket setup with **truthful intro wording** — the app changes
   OBS automatically only for source management when **Automatic source management** is on
-  (keeping the active route's source in scenes with songs, swapping sources on an
-  audio-route change, applying your OBS audio track selection), and also changes OBS when
-  the user clicks **Set up OBS source**, **Remove source from all scenes** (after
-  confirmation), **Install / Upgrade plugin for OBS**, confirms **Uninstall plugin**, or
+  (keeping the active route's source in scenes that have songs and swapping sources on an
+  audio-route change); the OBS audio track selection is always applied and kept in sync
+  when the source exists (even with the switch off). It also changes OBS when the user
+  clicks **Set up OBS source**, **Remove source from all scenes** (after confirmation),
+  the plugin **Install / Update / Reinstall** button, confirms **Uninstall plugin**, or
   clicks **Restart OBS now**; automatic management never installs the plugin. Sections
   cover audio routing: OBS plugin (direct), the default, and VB-Cable; automatic source
-  management (on by default, target scenes need songs, excluded scenes never
-  auto-managed/cleaned/auto-started, live status Present / Disabled in OBS / Not present /
-  Excluded, manual actions still work), OBS audio tracks 1–6 (Track 1 default), two-way
-  sync (1.5 s checks while connected: tracks changed in OBS update the app selection and
-  presence changes update status; a disabled item is never re-enabled; top-level scene
-  items only — items inside OBS groups are not seen or changed), **Remove source from all
-  scenes** (exact source per route, top-level items only, inputs/other route untouched),
-  **OBS plugin (direct audio)** (manual-only install/update/reinstall, UAC prompt,
-  running-OBS restart/defer behavior, install locations, portable **Choose OBS folder…**,
-  invalid-folder `(not valid)` / **Use automatic discovery**, version handshake, manual
-  copy fallback, Uninstall, route/source setup, when to use VB-Cable), adding
+  management (on by default, placement/cleanup only, target scenes need songs, excluded
+  scenes never auto-managed/cleaned/auto-started, live status **Present / Disabled in OBS
+  / Not present / No songs — skipped / Excluded** plus **Not in OBS** for stale saved
+  exclusions that can still be unticked, manual actions still work, a manual removal
+  pauses automatic placement until **Set up OBS source** / route switch / toggling
+  automatic management, auto-sync failures show in the card and wizard source step),
+  OBS audio tracks 1–6 (Track 1 default, "no tracks selected" amber warning that OBS
+  records/streams no audio), two-way sync (1.5 s checks while connected: tracks changed in
+  OBS update the app selection and presence changes update status; a disabled item is
+  never re-enabled; top-level scene items only), **Remove source from all scenes** (exact
+  source per route, top-level items only, inputs/other route untouched, pauses automatic
+  placement while auto management is on), **OBS plugin (direct audio)** (manual-only
+  install/update/reinstall, UAC prompt, running-OBS restart/defer behavior, install
+  locations, portable **Choose OBS folder…**, invalid-folder `(not valid)` / **Use
+  automatic discovery**, version handshake, manual copy fallback, Uninstall,
+  route/source setup, when to use VB-Cable), adding
   music (files + folders + drag/drop + YouTube/yt-dlp, auto-install, durations/seek),
   one playlist per scene & scene/pause/track crossfades, groups/multi-select, selection
   clearing, Library preview (device/volume behavior and stopping), unavailable-file
   warnings, views/covers/item scaling, 11 built-in + custom themes, the Theme maker
-  (draft-only, Create theme / Edit, Save theme), docks & pane fullscreen, configurable
-  keyboard shortcuts, keyboard controls (including `Delete` for the selected Library
-  tracks after confirmation or the selected Scene Playlist item), toasts and the Log.
-  Help copy matches the UI: cover placeholder then deterministic showcase gradient when no
-  real art exists (not disk-cached), Shuffle/Ordered and Play/Pause in the transport bar
-  with the Play/Pause icon showing paused state and no separate paused toggle/badge, and
-  the **Install yt-dlp** / **Reinstall yt-dlp** button labels.
+  (draft-only, Create theme / Edit, Save theme/Cancel in header, Reset colours, draft
+  survives tab/screen switches, Esc closes it only on Appearance, pending save inline
+  error, Text contrast hints), docks & pane fullscreen, configurable keyboard shortcuts,
+  keyboard controls (including `Delete` for the selected Library tracks after
+  confirmation or the selected Scene Playlist item; Esc closes the Theme maker first only
+  in Settings → Appearance), toasts and the Log. Help copy matches the UI: cover
+  placeholder then deterministic showcase gradient when no real art exists (not
+  disk-cached), Shuffle/Ordered and Play/Pause in the transport bar with the Play/Pause
+  icon showing paused state and no separate paused toggle/badge, and the **Install
+  yt-dlp** / **Reinstall yt-dlp** button labels.
 - **Tray**: colored app icon (32 px; the window/taskbar uses the same artwork), menu Show/Hide,
   Play/Pause, Exit; close-to-tray when `minimize_to_tray`.
 - **Covers**: lazy cover art for tracks in the Library and Scene Playlist panels in both
@@ -1626,25 +1773,37 @@ Cable path; `Snapshot::demo()` pinned to Cable), storage schema bumped to **v8**
 `Command::RemoveObsSource` / `ObsCommand::RemoveSource` / `ObsEvent::SourceRemoved { ok,
 changed, message }` (exact-name top-level scene-item removal per route; success Success,
 no-op Info, failure Warning), automatic source management (`SyncAutoSources` /
-`AutoSourcesSynced`, start-playing rule when auto-added to the live scene while stopped,
-route-swap cleanup, excluded scenes untouched) and two-way sync (`WatchSource` /
-`SourceObserved` every 1.5 s while connected, `ApplySourceAudioTracks` /
-`SourceTracksApplied`, runtime `ObsSourcePresence`, top-level-only limitation; `SetupSource
+`AutoSourcesSynced` with generation guards, pending exact cleanup sources incl. route
+swaps and source renames, start-playing rule when auto-added to the live scene while
+stopped and not after a manual Stop, excluded scenes untouched, runtime
+`auto_source_error` with deduped Warning + `auto_source_suppressed` pause after manual
+removal) and two-way sync (`WatchSource` / `SourceObserved` 1.5 s input/track poll, scene
+presence scan first/changed/every 4th poll, 2 s poll budget, pending/confirmed track
+lifecycle with one retry and revert-to-observed, `ApplySourceAudioTracks` /
+`SourceTracksApplied { ok, route, audio_tracks, source_found, message }`, runtime
+`ObsSourcePresence`, lenient tracks deserializer, top-level-only limitation; `SetupSource
 { route, audio_tracks }` applies tracks), compact six-tab Settings rework with the
-blended OBS checklist/wizard/route tiles/Done summary/Manage & details cards and the
-button ladder (`settings_kit`; settings 38, small 34, icon 38, rows 36, nav/wizard 40,
-primary CTAs 44, dialog 28; main `BUTTON_SM` 26), **11 built-in palettes** (adding Ember,
-Mosslight, Foundry dark + Nordic Frost, Oatgrass, Lavender Haze light; 4-column card grid
-`THEME_CARD` 160), the in-app draft-only **Theme maker** (`Create theme` / `Edit`;
-`Command::SaveCustomTheme { id, palette }` → `storage::save_custom_theme`; identical saves
-skipped, saving the selected theme does not rewrite settings), and the 14-theme importable
-`themes/` pack (9 dark + 5 light, 14/14 validated, 1573 checks, `themes/README.md` +
-`themes/preview.html`). Test/smoke state at merge: `cargo test --lib` **761 passed, 5
-ignored**; `tests/mvp_flow.rs` **1 passed, 1 ignored**; UI smoke **62 scenes / 124 runs**;
-`cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean. A perf/bugfix
-pass is in progress; release-build budget measurements after this pass remain pending
-(§1.1). No per-poll disk writes/settings dirtying on no-op observations; auto polling only
-while connected; Theme maker drafts write nothing.
+blended OBS checklist/wizard/route tiles/Done summary (live-presence Done)/Manage &
+details cards (reachable below the wizard before Done, skipping only the matching
+expanded-step card) and the button ladder (`settings_kit`; settings 38, small 34, icon
+38, rows 36, nav/wizard 40, primary CTAs 44, dialog 28; main `BUTTON_SM` 26), **11
+built-in palettes** (adding Ember, Mosslight, Foundry dark + Nordic Frost, Oatgrass,
+Lavender Haze light; 4-column card grid `THEME_CARD` 160), the in-app draft-only **Theme
+maker** (`Create theme` / `Edit`; header Save/Cancel, footer Reset colours, distinct
+token text only where different, draft survives navigation, Esc only on Appearance,
+pending save confirmation with engine error / 8 s timeout inline, `Command::SaveCustomTheme
+{ id, palette }` → `storage::save_custom_theme`; identical saves skipped, saving the
+selected theme does not rewrite settings), and the 14-theme importable `themes/` pack
+(9 dark + 5 light, 14/14 validated, 1573 checks, `themes/README.md` +
+`themes/preview.html`; `themes/README.md` custom-theme steps fixed).
+**Bugfix + speedup pass (33a5f60):** final test/smoke state: `cargo test --lib` **791
+passed, 5 ignored**; `tests/mvp_flow.rs` **1 passed, 1 ignored**; doc tests 0; UI smoke
+**69 scenes / 138 runs** (1280×800 + 960×600, all pass); `cargo fmt --check` and `cargo
+clippy --all-targets -- -D warnings` clean. Final post-fix release-build measurements are
+recorded in §1.1; the idle-repaint fix skips snapshot allocate/publish for stats-only
+plugin-link updates, stale preview/source chatter, unchanged Activity and no-op/
+wrong-route observations. No per-poll disk writes/settings dirtying on no-op
+observations; auto polling only while connected; Theme maker drafts write nothing.
 
 Feature work follows the playbook in that file.
 
@@ -1653,13 +1812,13 @@ Feature work follows the playbook in that file.
 | Decision | Detail |
 | --- | --- |
 | Audio transport | Two explicit routes (`settings.audio_route`, schema v8; switched 2026-12-26): **OBS plugin (direct) default** (`obs_plugin`, fresh installs: `PluginSink` → named pipe `\\.\pipe\obs-music-manager-audio-v1` → separate GPL-2.0-or-later OBS source plugin in `plugin/`, source id `obs_music_manager_source`, display `Obs Music Manager (Direct)`, version 0.1.0, protocol 1, 48 kHz stereo f32 PCM, `AUDIO` payload 3860 B) and **VB-Cable optional** (`cable`: WASAPI `CABLE Input` → OBS Audio Input Capture `Scene Music` on `CABLE Output`). Fresh installs default to `ObsPlugin`; pre-v7 settings files without `audio_route` migrate to `Cable` (those users were on VB-Cable); explicit v7+ values stay (unknown/missing falls back to `ObsPlugin`). The main mixer starts on the saved route via `audio::spawn_with_link(link, initial_route)`; preview/tone (`audio::spawn()`) stay on the Cable mixer path; `Snapshot::demo()` is pinned to Cable. No silent fallback between routes or to speakers. Route switch restarts the active voice at its crossfade-safe position on the new sink, preserving playlist state/paused; pausing during an in-flight crossfade replaces the pending transition with a fresh paused voice at the incoming track's base offset (frames reset) so pause/unpause position is correct even with pause fade off; link loss never stops playback/errors/auto-switches. Plugin server construction/thread-spawn failure degrades to an Error view + safe no-op handle; rejected-handshake states reset to Listening only after a quiet period with no rejected handshake (default 1.5 s `ServerConfig::reject_quiet_period`) so a retrying-every-1s plugin keeps Incompatible/Error visible without flicker/log spam (valid handshake overrides). SetupResult goes through engine notices (Success ok / Warning failure) plus obs.setup_message/log; obs.setup_message is cleared on route change, OBS disconnect and fresh connect/session; Set up OBS source is disabled offline (`OBS is offline — reconnect first`). On plugin route transport/status show a compact chip/state only for non-Connected links (waiting/incompatible/error; no no-audio-flow/idle arm because stats.streaming is app-state echo), chip hit >= 24 px (`Heights::BUTTON_SM` 26 px) with single click instruction + click → Settings → OBS; active-playback drops and switching route onto ObsPlugin with active voice + already-unhealthy link publish one Warning notice (`OBS plugin link lost — OBS is not receiving audio` or variants) then Info `OBS plugin reconnected — OBS is receiving audio` on reconnect (same-route/idle/cable silent). Position uses voice-token truth: mixer current_voice_token (Play sets new token incl. paused load, Transition keeps old token during fade and switches at actual swap, drop/stop/end/device error clears to 0, paused retains token), engine swap_pending_for = mixer token != current voice token, elapsed 0 while differing else frames_ms; wall-clock deadline heuristic removed. Plugin is shipped separately (payload folder `plugin\` beside the app exe + standalone plugin zip), never linked into the MIT exe. Phase 0 proof 2026-12-22 (portable OBS 33.0.3, 26 ms plugin-internal latency, 440 Hz tone recorded); CTest runs 2 tests: `plugin_tests` (1175 checks) and `plugin_pipe_tests` (4 scenarios: valid handshake/credit/PONG exits 0; missing PONG, wrong nonce, plugin ERROR exit non-zero; private `OMM_PIPE_NAME` pipe, no OBS). Handshake is app-first: app/server creates the pipe and sends app `HELLO` first; plugin rejects a non-`HELLO` first frame, validates app `HELLO`, then sends plugin `HELLO`, `CREDIT(8)`, periodic `STATUS` and answers `PING` with `PONG`; `plugin-tone.exe` requires a matching `PONG` (750 ms wait) and fails non-zero on missing/mismatched PONG, plugin ERROR, credit/timeout, write or reader failure; `OMM_PIPE_NAME` overrides the pipe name for tests |
-| OBS plugin install & route (F-01) | **Manual trigger only** for discovery and new installs/upgrades — no auto-install/auto-upgrade on detection, startup, route change or handshake, and no `plugin_auto_install` setting: Settings → OBS **Install / Upgrade plugin for OBS** (`Command::InstallOrUpdatePlugin`), **Choose OBS folder…** (`SetObsInstallPath`, validated OBS 33+ folder; invalid/rejected keeps raw `selected_obs_path` + `Error` + `Invalid OBS folder: <path> — <reason>` across scans, UI shows `(not valid)` + **Use automatic discovery** = `SetObsInstallPath(None)` and disables Install with use-automatic/choose-valid guidance; an explicit `InstallOrUpdate` clears the stale path-error override and falls back to the discovered/previous valid target; valid/cleared resets auto-apply blocking), confirmed **Uninstall plugin** (`UninstallPlugin`) and **Restart OBS now** (`RestartObsForPlugin`, only while a staged action is pending and OBS is connected+idle). Staged/deferred actions write `<config>/plugin-pending.json` (`action` install/upgrade/uninstall + required `version` 0.1.0, atomic); corrupt/version-mismatched/unknown-action markers are ignored, removed once and logged; scheduling pending Uninstall clears staging so a superseded install cannot apply later. Startup/after OBS exits (and `RestartObs`, which can complete a pending Uninstall even when no supported OBS install is found) auto-apply only the marker action, directly and only without elevation (staged install/upgrade or pending uninstall cleanup); never triggers UAC automatically (access denied keeps pending/marker/staging + `NeedsElevation` until explicit click). `NoHandshake` detail is "Plugin files are installed — click Set up OBS source to add it (or restart OBS to load the plugin)." Regular OBS target `C:\ProgramData\obs-studio\plugins\obs-music-manager\` (always present in PluginInstallView.targets when the target DLL exists, even with no supported OBS discovered, so Uninstall cleanup works for leftover files; Uninstall enabled when present even with empty OBS list), portable `<OBS folder>\plugins\obs-music-manager\`; payload `plugin\` beside the exe = exactly `obs-music-manager.dll` + `LICENSE` + `README.txt`; staging `config/plugin-staging/0.1.0/`, backups `config/plugin-backup/`, helper log `config/plugin-helper.log`; atomic apply with rollback, legacy owned-copy cleanup, uninstall leaves OBS scenes/config untouched. Spoken HELLO version is the installed-version truth (0.1.0, protocol 1); no SHA-256/manifest checks; equal = current, older = outdated (AUDIO refused), newer protocol-1 = compatible/kept, other protocol = incompatible. Running OBS is never force-killed; graceful WM_CLOSE (≤15 s) + relaunch only from an explicit click while connected+idle; streaming/recording defers updates; unknown state does not close OBS; `ObsEvent::Activity` initial query runs before `Connected` is emitted (event order `Activity → Connected → Scenes`), polls every 500 ms while connected, timeout/generic failure retains last-known streaming/recording, and 204 disables that request/forces false. UAC helper `obs-music-manager.exe --plugin-helper <install|upgrade|uninstall> <obs-folder> <payload-dir> [config-dir]` dispatched at the very start of `main`; the app always passes its config dir (custom `OMM_CONFIG_DIR` supported), relative `OMM_CONFIG_DIR` and helper default config dir are absolutized/normalized so the elevated helper gets an absolute path, the 3-arg manual form uses the default config dir, and the config dir is validated absolute/no `..`/no reparse; the helper re-validates args/roots/payload itself; elevated uninstall does not require the payload folder (arg ignored, root/target/reparse checks kept); helper validation/IO failures surface as `Error` with the helper log path, only UAC cancel is `NeedsElevation`. `SetupSource { route }` plugin path reuses/creates `"<source name> (Direct)"` (default `Scene Music (Direct)`, kind `obs_music_manager_source`), enabled in every scene, monitoring NONE best effort, cable input untouched. Crossfade-safe engine position helper (`position_of`/`current_position_ms`) feeds UI position, Prev/Stop/Pause, saved resume points and route/device switches. Release workflow builds the plugin DLL and publishes `obs-music-manager-<version>-windows-x64.zip` (with `plugin\` payload) + `obs-music-manager-plugin-<version>.zip` (`obs-music-manager\` folder). NeedsElevation guidance is action-aware (pending Uninstall → Uninstall plugin or Restart OBS now if enabled; pending Install/Upgrade → Install/Upgrade wording; pending None → generic retry the action you clicked; never auto-finishes). Restart OBS now is enabled for a pending action even with OBS offline (worker applies/completes pending change, elevation if needed), blocked while Working or while OBS is connected and streaming/recording, and hidden while Working (including Working+pending). Duplicate queued explicit action commands (Install/Upgrade/Restart/Uninstall) are coalesced after an explicit action (no double close/relaunch or spurious toast). Helper argument quoting doubles trailing backslashes in paths/roots (e.g. config dir `C:\cfg\`). UI uses `crate::plugin::PROTOCOL_VERSION` and `crate::plugin::compare_spoken_version` (no local duplicate); protocol mismatch message is `Plugin protocol {p} is incompatible — update Obs Music Manager.` (or `Plugin protocol unknown is incompatible — update Obs Music Manager.`) while an unrecognised/empty protocol-1 version says `Plugin reports an unrecognised version — reinstall or update the plugin.`; the install card shows `Bundled plugin v0.1.0`, reduces repeated pending/restart detail, keeps the password accessible name on its outer labelled wrapper (`obs-password`) plus descendant `password-input` role, and shows invalid-folder remediation inline in the first viewport; disconnected renders fields immediately after status while connected keeps status → route → link → install → fields; fixtures: demo-settings clean disconnected first-run, demo-setup-message coherent plugin-route result, demo-plugin-working pending Upgrade hiding Restart OBS now; NoHandshake suppresses inline note |
+| OBS plugin install & route (F-01) | **Manual trigger only** for discovery and new installs/upgrades — no auto-install/auto-upgrade on detection, startup, route change or handshake, and no `plugin_auto_install` setting: Settings → OBS **Install plugin / Update plugin / Reinstall plugin** (state-dependent label, `Command::InstallOrUpdatePlugin`), **Choose OBS folder…** (`SetObsInstallPath`, validated OBS 33+ folder; invalid/rejected keeps raw `selected_obs_path` + `Error` + `Invalid OBS folder: <path> — <reason>` across scans, UI shows `(not valid)` + **Use automatic discovery** = `SetObsInstallPath(None)` and disables Install with use-automatic/choose-valid guidance; an explicit `InstallOrUpdate` clears the stale path-error override and falls back to the discovered/previous valid target; valid/cleared resets auto-apply blocking), confirmed **Uninstall plugin** (`UninstallPlugin`) and **Restart OBS now** (`RestartObsForPlugin`, only while a staged action is pending and OBS is connected+idle). Staged/deferred actions write `<config>/plugin-pending.json` (`action` install/upgrade/uninstall + required `version` 0.1.0, atomic); corrupt/version-mismatched/unknown-action markers are ignored, removed once and logged; scheduling pending Uninstall clears staging so a superseded install cannot apply later. Startup/after OBS exits (and `RestartObs`, which can complete a pending Uninstall even when no supported OBS install is found) auto-apply only the marker action, directly and only without elevation (staged install/upgrade or pending uninstall cleanup); never triggers UAC automatically (access denied keeps pending/marker/staging + `NeedsElevation` until explicit click). `NoHandshake` detail is "Plugin files are installed — click Set up OBS source to add it (or restart OBS to load the plugin)." Regular OBS target `C:\ProgramData\obs-studio\plugins\obs-music-manager\` (always present in PluginInstallView.targets when the target DLL exists, even with no supported OBS discovered, so Uninstall cleanup works for leftover files; Uninstall enabled when present even with empty OBS list), portable `<OBS folder>\plugins\obs-music-manager\`; payload `plugin\` beside the exe = exactly `obs-music-manager.dll` + `LICENSE` + `README.txt`; staging `config/plugin-staging/0.1.0/`, backups `config/plugin-backup/`, helper log `config/plugin-helper.log`; atomic apply with rollback, legacy owned-copy cleanup, uninstall leaves OBS scenes/config untouched. Spoken HELLO version is the installed-version truth (0.1.0, protocol 1); no SHA-256/manifest checks; equal = current, older = outdated (AUDIO refused), newer protocol-1 = compatible/kept, other protocol = incompatible. Running OBS is never force-killed; graceful WM_CLOSE (≤15 s) + relaunch only from an explicit click while connected+idle; streaming/recording defers updates; unknown state does not close OBS; `ObsEvent::Activity` initial query runs before `Connected` is emitted (event order `Activity → Connected → Scenes`), polls every 500 ms while connected, timeout/generic failure retains last-known streaming/recording, and 204 disables that request/forces false. UAC helper `obs-music-manager.exe --plugin-helper <install|upgrade|uninstall> <obs-folder> <payload-dir> [config-dir]` dispatched at the very start of `main`; the app always passes its config dir (custom `OMM_CONFIG_DIR` supported), relative `OMM_CONFIG_DIR` and helper default config dir are absolutized/normalized so the elevated helper gets an absolute path, the 3-arg manual form uses the default config dir, and the config dir is validated absolute/no `..`/no reparse; the helper re-validates args/roots/payload itself; elevated uninstall does not require the payload folder (arg ignored, root/target/reparse checks kept); helper validation/IO failures surface as `Error` with the helper log path, only UAC cancel is `NeedsElevation`. `SetupSource { route, audio_tracks }` plugin path reuses/creates `"<source name> (Direct)"` (default `Scene Music (Direct)`, kind `obs_music_manager_source`), enabled in every scene, monitoring NONE best effort, applies OBS audio tracks, cable input untouched; a successful setup clears auto-source suppression/error and reconciles. Crossfade-safe engine position helper (`position_of`/`current_position_ms`) feeds UI position, Prev/Stop/Pause, saved resume points and route/device switches. Release workflow builds the plugin DLL and publishes `obs-music-manager-<version>-windows-x64.zip` (with `plugin\` payload) + `obs-music-manager-plugin-<version>.zip` (`obs-music-manager\` folder). NeedsElevation guidance is action-aware (pending Uninstall → Uninstall plugin or Restart OBS now if enabled; pending Install/Upgrade → Install/Upgrade wording; pending None → generic retry the action you clicked; never auto-finishes). Restart OBS now is enabled for a pending action even with OBS offline (worker applies/completes pending change, elevation if needed), blocked while Working or while OBS is connected and streaming/recording, and hidden while Working (including Working+pending). Duplicate queued explicit action commands (Install/Upgrade/Restart/Uninstall) are coalesced after an explicit action (no double close/relaunch or spurious toast). Helper argument quoting doubles trailing backslashes in paths/roots (e.g. config dir `C:\cfg\`). UI uses `crate::plugin::PROTOCOL_VERSION` and `crate::plugin::compare_spoken_version` (no local duplicate); protocol mismatch message is `Plugin protocol {p} is incompatible — update Obs Music Manager.` (or `Plugin protocol unknown is incompatible — update Obs Music Manager.`) while an unrecognised/empty protocol-1 version says `Plugin reports an unrecognised version — reinstall or update the plugin.`; the install card shows `Bundled plugin v0.1.0`, reduces repeated pending/restart detail, keeps the password accessible name on its outer labelled wrapper (`obs-password`) plus descendant `password-input` role, and shows invalid-folder remediation inline in the first viewport; the blended guided OBS tab renders Manage & details below the wizard in every state (skipping only the card matching the currently expanded step), Done derives from live presence or the successful manual setup message, and fixtures include demo-settings clean disconnected first-run, demo-setup-message coherent plugin-route result, demo-plugin-working pending Upgrade hiding Restart OBS now, demo-wizard-live-done; NoHandshake suppresses inline note |
 | OBS link & setup | `Connected` version is the **obs-websocket** version from the WebSocket Hello frame (not the OBS Studio version): status bar `OBS connected · WebSocket {version}`, Settings → OBS and Log `Connected to OBS (WebSocket {version})`, demo log `Connected to OBS (WebSocket 5.5.0)`; `SetupSource` ensures `Scene Music` is an **enabled** scene item in every scene, re-enabling an existing disabled item with `SetSceneItemEnabled` and reporting added/re-enabled/present counts + failures; `Disconnected` clears `obs.scenes`/`obs.current_scene` (stale scene cards and false LIVE badge disappear) while playback/`live_scene` continue, and reconnect repopulates |
 | Output device selection | Fresh/default settings (`output_device_selected: false`, `output_device: None`) auto-select the CABLE render endpoint when present; changing the output device in Settings → Audio marks `output_device_selected: true` (including choosing Windows default `None`) and persists across restarts; settings echoes/unrelated edits keep the flag; output must never fall back to speakers when a cable exists; schema v6 added `output_device_selected = false` (v1–v5 load with false). Changing the cable-only output device while on the plugin route only remembers the endpoint without restarting/interrupting the active plugin voice; route changes and cable-route device changes restart at the crossfade-safe position. The Settings → Audio output device picker is disabled on the plugin route with a VB-Cable-only note |
-| Automatic OBS source management & two-way sync | `auto_manage_obs_source` default true, `source_excluded_scenes` (exact trimmed names, default empty), `obs_source_audio_tracks` (1–6, default `[1]`, sorted/deduped, empty allowed) — schema v8. Managed scenes = OBS scenes minus exclusions; target scenes = managed scenes with a bound playlist that has ≥ 1 item; cleanup scenes = all managed scenes. Engine reconciles with `ObsCommand::SyncAutoSources { route, previous_route, target_scenes, cleanup_scenes, audio_tracks }` only when its signature changes (idempotent/deduped; failed signature retried only when an input changes) and emits one `AutoSourcesSynced { route, ok, changed, added_scenes, removed_scenes, message }`; active-route success clears the cleanup route, optimistically records added scenes and may auto-start playback (only when source was added to the live scene, playback `Stopped` not `Paused`, scene not excluded, playlist non-empty and not paused; normal on-enter path; playing/paused untouched). Worker ensures the active route's source by **exact** derived name (`api::obs_source_name`; creation only in a target scene, none when target list empty; plugin route requires plugin kind else ok=false changed=false no modifications/no cleanup), sets monitor NONE best effort, always applies audio tracks (track failure fails sync before scene items), adds an enabled top-level item only where missing (existing/disabled items left alone — never re-enables, never duplicates), then after the new source is ensured and no scene-item operation failed removes the previous route's exact kind-verified top-level items from cleanup scenes (inputs never deleted; mismatched/missing previous never adopted/modified). Only transitions from a previous route on route change; excluded scenes never auto-changed/cleaned/auto-started (manual Set up/Remove work on all scenes); no auto plugin install. Manual `Command::RemoveObsSource { route }` → `ObsCommand::RemoveSource { route }` → `ObsEvent::SourceRemoved { ok, changed, message }`: exact-name only for both routes (no adopting other plugin inputs), removes all matching top-level scene items in all scenes (disabled/duplicates included), never inputs, leaves OBS group children; engine sets `obs.setup_message` + `setup_ok` and posts Success on ok+changed, Info on ok+!changed no-op, Warning on failure; `changed` true iff an item was removed; collisions ok=false; per-scene/item failures collected while continuing. Manual SetupResult/SourceRemoved do not immediately resync. `SetupSource { route, audio_tracks }` applies tracks (track error fails setup). Tracks-only path when auto management off or no scenes: `ApplySourceAudioTracks { route, audio_tracks }` → `SourceTracksApplied { ok, route, audio_tracks, message }` (missing exact-name input ok no-op, wrong-kind collision/set error ok=false, Warning notice on failure). `WatchSource { route }` polls while connected every 1.5 s (`SOURCE_POLL_INTERVAL`, per-request 750 ms timeout, cached scene list, no polling disconnected, track reads skipped if unsupported) and emits `SourceObserved { route, source_found, present_scenes, disabled_scenes, audio_tracks }` only on change; engine updates runtime-only `ObsState.source_presence` (`ObsSourcePresence`, never persisted) which drives UI status/reconcile, and adopts OBS-side tracks into settings only when different and no apply pending (no echo loop; dirty only on real change). Top-level scene items only; OBS group children are not seen or changed |
-| Settings UI rework | Six compact tabs (OBS, Audio, Playback, YouTube, Appearance, About) with no per-tab page headings, left nav + **Help & Guide (F1)** button (`settings-open-help`), reduced copy/hints (Help holds detail). Button ladder in `src/ui/theme.rs`: standard Settings 38 (`SETTINGS_BUTTON`), small/quiet 34 (`SETTINGS_BUTTON_SM`), icon 38 (`SETTINGS_ICON_BUTTON`), quiet rows 36 (`SETUP_ROW`), nav/wizard Back-Continue/Large 40 (`SETTINGS_BUTTON_LG`, `SETTINGS_NAV_ROW`), primary CTAs 44 (`WIZARD_CTA`), dialog buttons 28 (`DIALOG_BUTTON`); main app `Heights::BUTTON_SM` stays 26; `settings_kit(k)` applies the ladder to Settings. Settings → OBS blends numbered checklist + step-by-step wizard (Connect → Route → Plugin → Source → Done) + large route tiles + Done **"You're set up"** summary with three action tiles (Connect to OBS, OBS plugin, OBS source) + quiet **Manage & details** cards (Connection collapse/Save; Audio route; Plugin details; OBS audio tracks 1–6; Automatic source management with exclusions and live status; source actions incl. Set up/Remove source with confirm dialogs); default route tile is OBS plugin (direct) with VB-Cable optional copy; Connection collapsed when connected; output picker disabled on plugin route; About credits include bundled GPL plugin; Help intro truthful that the app auto-changes OBS for source management when enabled (manual actions remain explicit; auto never installs the plugin) |
-| UI demos & smoke | `scripts/ui-smoke.ps1` currently runs **62 demo scenes × 2 sizes = 124 runs** (1280×800 and 960×600), covering wizard steps, route tiles, plugin states, source management (online/offline), remove-source confirmations (plugin + cable), theme maker (new/edit/error), built-in theme cards, Help, Log, appearance/about/youtube/playback tabs. Latest verified run recorded in local `plan.md` |
-| Test & tool state (2026-12-26) | `cargo test --lib`: 761 passed, 5 ignored; `tests/mvp_flow.rs`: 1 passed, 1 ignored; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean at merge; plugin CTest still 2 tests (`plugin_tests` 1175 checks, `plugin_pipe_tests` 4 scenarios); a perf/bugfix pass is in progress (perf measurements pending; counts may shift slightly and the orchestrator reconciles). No per-poll disk writes/settings dirtying on no-op observations; auto polling only while connected; Theme maker drafts cause no writes; mock OBS supports Get/SetInputAudioTracks, SyncAutoSources, GetSceneItemList etc. |
+| Automatic OBS source management & two-way sync | `auto_manage_obs_source` default true, `source_excluded_scenes` (exact trimmed names, default empty), `obs_source_audio_tracks` (1–6, default `[1]`, sorted/deduped, empty allowed) — schema v8. Managed scenes = OBS scenes minus exclusions; target scenes = managed scenes with a bound playlist that has ≥ 1 item; cleanup scenes = all managed scenes. Engine reconciles with `ObsCommand::SyncAutoSources { generation, route, target_scenes, cleanup_scenes, cleanup_sources, audio_tracks }` only when its signature changes (idempotent/deduped; monotonic generation; stale/superseded `AutoSourcesSynced` ignored and superseded queued syncs skipped by the worker; failed signature retried only when an input changes) and emits one `AutoSourcesSynced { generation, route, ok, changed, added_scenes, removed_scenes, cleanup_failed, message }`. Pending cleanup is exact `CleanupSource { route, name }` entries (bounded 8, deduped, never active route+name): route changes and `obs_source_name` renames queue old exact names for both routes, rapid switches/renames accumulate, returning to a route cancels its pending cleanup; cleanup runs once the active source is ensured‑or‑not‑needed (runs even with empty targets without creating inputs), failures set `cleanup_failed: true` and keep entries for retry, and confirmed entries are dropped. Limitation: stale inactive-route/old-name items in scenes excluded at cleanup time (or appearing later) are not retroactively cleaned after confirmation. Active-route success confirms cleanup/tracks, clears `auto_source_error`, optimistically records added scenes and may auto-start playback (only when source was added to the live scene, playback `Stopped` not `Paused`, not after a manual Stop via `manual_stopped`, scene not excluded, playlist non-empty and not paused; normal on-enter path; playing/paused untouched). Worker ensures the active route's source by **exact** derived name (`api::obs_source_name`; creation only in a target scene, none when target list empty; plugin route requires plugin kind else ok=false changed=false no modifications/no cleanup), sets monitor NONE best effort, always applies audio tracks (track failure fails sync before scene items), adds an enabled top-level item only where missing (existing/disabled items left alone — never re-enables, never duplicates); cleanup removes each cleanup source's exact kind-verified top-level items from non-excluded scenes (inputs never deleted; missing input confirmed no-op; foreign-kind/foreign-name left alone). Excluded scenes never auto-changed/cleaned/auto-started (manual Set up/Remove work on all scenes); no auto plugin install. Manual `Command::RemoveObsSource { route }` → `ObsCommand::RemoveSource { route }` → `ObsEvent::SourceRemoved { ok, changed, message }`: exact-name only for both routes (no adopting other plugin inputs), removes all matching top-level scene items in all scenes (disabled/duplicates included), never inputs, leaves OBS group children; engine sets `obs.setup_message` + `setup_ok` and posts Success on ok+changed, Info on ok+!changed no-op, Warning on failure; `changed` true iff an item was removed; collisions ok=false; per-scene/item failures collected while continuing. A successful removal sets runtime `auto_source_suppressed = true`: automatic placement/cleanup pauses (no re-add/cleanup from presence polls) until explicit Set up OBS source / successful setup result, route change, auto-manage toggle/reconnect, or disconnect/reconnect; auto-sync failures set runtime `auto_source_error` with one deduped Warning per distinct message and clear on success/auto off/route change/disconnect-connect/successful setup. Manual SetupResult/SourceRemoved do not immediately resync. `SetupSource { route, audio_tracks }` applies tracks (track error fails setup) and a successful setup clears suppression/error then reconciles. Track lifecycle: desired selection is applied on connect and route change even with auto management off (tracks always applied while source exists); `ApplySourceAudioTracks { route, audio_tracks }` → `SourceTracksApplied { ok, route, audio_tracks, source_found, message }` (missing exact-name input ok no-op with `source_found: false` and NOT confirmed — applied when source appears BEFORE adopting OBS tracks; wrong-kind collision/`SetInputAudioTracks` error ok=false `source_found: true`); failed/timed-out apply (5 s) retries once (max 2 attempts), then one deduped Warning and reverts to the observed OBS value on the next observation; stale failures never clear newer pending work; failed track read never reuses previous route's tracks. `WatchSource { route }` polls while connected (`SOURCE_POLL_INTERVAL` 1.5 s for input presence + `GetInputAudioTracks`; scene-item presence scan on first poll / route or scene change / every 4th poll ≈ 6 s; next poll scheduled after completion; 2 s overall `SOURCE_POLL_BUDGET` aborting remaining scans on first failure; 750 ms per request; cached scene list; no polling disconnected; track reads skipped if unsupported; malformed track map logged once per watch route; survives deferred/session loss/reconnect and re-sent on `Connected`) and emits `SourceObserved { route, source_found, present_scenes, disabled_scenes, audio_tracks }` only on change; engine updates runtime-only `ObsState.source_presence` (`ObsSourcePresence`, never persisted) which drives UI status/reconcile, and adopts OBS-side tracks into settings only when confirmed, no apply pending, active route, observed differs (no echo loop; dirty only on real change; no-op polls don't publish). Top-level scene items only; OBS group children are not seen or changed |
+| Settings UI rework | Six compact tabs (OBS, Audio, Playback, YouTube, Appearance, About) with no per-tab page headings, left nav + **Help & Guide (F1)** button (`settings-open-help`), reduced copy/hints (Help holds detail). Button ladder in `src/ui/theme.rs`: standard Settings 38 (`SETTINGS_BUTTON`), small/quiet 34 (`SETTINGS_BUTTON_SM`), icon 38 (`SETTINGS_ICON_BUTTON`), quiet rows 36 (`SETUP_ROW`), nav/wizard Back-Continue/Large 40 (`SETTINGS_BUTTON_LG`, `SETTINGS_NAV_ROW`), primary CTAs 44 (`WIZARD_CTA`), dialog buttons 28 (`DIALOG_BUTTON`); main app `Heights::BUTTON_SM` stays 26; `settings_kit(k)` applies the ladder to Settings. Settings → OBS blends numbered checklist + step-by-step wizard (Connect → Route → Plugin → Source → Done) + large route tiles + Done **"You're set up"** summary with three action tiles (Connect to OBS, OBS plugin, OBS source) + quiet **Manage & details** cards rendered below the wizard in every state (skipping only the card matching the currently expanded wizard step: Connect→Connection, Route→Audio route, Plugin→Plugin details) so audio tracks/exclusions are reachable before Done: Connection collapse/Save (Save hidden until fields expanded; collapsed when connected); Audio route (plugin tile default + conditional VB-Cable plugin hint, compact checklist status `OBS plugin (direct) · default`); Plugin details (install button label follows state: Install plugin / Update plugin / Reinstall plugin); OBS audio tracks 1–6 (+ amber empty-selection warning); Automatic source management (switch governs placement/cleanup only while tracks always apply; error row `auto_source_error`; paused hint `auto_source_suppressed`; exclusions with live status Present / Disabled in OBS / No songs — skipped / Not present / Excluded + stale saved exclusions as Not in OBS checked rows; connected-empty vs offline copy); source actions incl. Set up/Remove source with confirm dialog noting the automatic-placement pause when auto management is on; Done derives from live presence (`source_found` + all non-excluded song-bearing scenes present+enabled, zero song-bearing scenes needs `source_found`) OR successful manual setup, persisting across restart/reconnect; output picker disabled on plugin route; About credits include bundled GPL plugin; Help intro truthful (auto-changes OBS only for source management placement/cleanup when enabled; OBS audio tracks always applied while source exists; manual actions remain explicit; auto never installs the plugin) |
+| UI demos & smoke | `scripts/ui-smoke.ps1` currently runs **69 demo scenes × 2 sizes = 138 runs** (1280×800 and 960×600, all pass), covering wizard steps incl. `demo-wizard-live-done`, route tiles, plugin states, source management (online/offline) incl. `demo-source-no-scenes`, `demo-source-stale-exclusion`, `demo-source-paused`, `demo-auto-source-error`, `demo-wizard-auto-source-error`, `demo-audio-tracks-empty`, remove-source confirmations (plugin + cable), theme maker (new/edit/error), built-in theme cards, Help, Log, appearance/about/youtube/playback tabs. Latest verified run recorded in local `plan.md` |
+| Test & tool state (post-fix 2026-12-26) | `cargo test --lib`: **791 passed, 5 ignored**; `tests/mvp_flow.rs`: 1 passed, 1 ignored; doc tests 0; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; plugin CTest still 2 tests (`plugin_tests` 1175 checks, `plugin_pipe_tests` 4 scenarios); final post-fix release-build measurements in §1.1 (hidden tray idle 15.69 MB WorkingSet64 / ~0% CPU; visible window idle 48.96 MB WorkingSet64 / 19.35 MB private / ~0.033% all-core CPU). No per-poll disk writes/settings dirtying on no-op observations; auto polling only while connected; stats-only plugin link updates and no-op observations skip snapshot publish/repaint; Theme maker drafts cause no writes; mock OBS supports Get/SetInputAudioTracks, SyncAutoSources, GetSceneItemList etc. |
 | One playlist per scene | Every OBS scene always has exactly one auto-created exclusive playlist (name = trimmed scene, never renamed; no rename path or command; Shuffle, default on-enter, empty, not paused); no create/delete/assign/unbind/rename UI; empty = silence; legacy unbound playlists dropped on load; normalization sets name = scene |
 | On scene enter | Per-playlist option with all three choices; default = fresh track |
 | Paused playlist | Stays paused across scene switches until the user unpauses; `Next`/`Prev` and unpause/Play clear `paused`, while `Stop` and `Seek` preserve it; held voice silent (not consumed), pause/resume never emits `TrackEnded` |
@@ -1673,7 +1832,7 @@ Feature work follows the playbook in that file.
 | Covers | Lazy track art in Library and Scene Playlist (List small, Box large), local embedded/folder art or YouTube thumbnail; real covers cached under `config/covers/{hash16}-{size}.rgba` (source-only hash prefix shared by sizes; read from cache first; persists across restarts; corrupt regenerates); when no real cover exists the engine supplies a deterministic showcase gradient (`covers::showcase_cover_for_track`/`showcase_cover`: 8 styles, FNV-1a of normalized source identity + title, stable across restarts/eviction, generated on demand and never written to the disk cache; real art still checked/preferred); demo fixtures use the same shared generator in List and Box; `RemoveTrack` deletes a source's cached files when no remaining track shares the prefix; bounded memory caches (core ~64 oldest-first, UI viewport-driven LRU of 64 requested/pixel entries; per-panel `CoverVisibility { library, playlist }` updated by `.on_visible` / `.on_unmount`, wanted covers = visible selected-playlist items ∩ current playlist first then visible library display order, stale ids pruned; core re-emits cached/loaded covers on `RequestCover`); temporary loading placeholder |
 | List vs Box views | `library_view` and `playlist_view` (`List` default, `Box` cover cards), toggled in Settings → Appearance, persisted; Box cards use centered covers that fill the card content box with equal padding on all four sides (`COVER_GRID` 112 = `COVER_CARD_W` 124 − 2×`Space::SM` 6; Mid card 124×188, Large 155×235), outer card radius `Radius::XL`, inner cover radius `Radius::MD` (both panels), a fixed two-line title area, max 2 title lines, equal row heights and consistently aligned remove buttons; playing/selected items share the `track_widgets::track_surface` highlight (selection wins; no tiny indicator glyph) |
 | Item scaling | Round 4 (F-25): one universal `settings.item_scale: ItemScale` (`Small` / `Mid` / `Large`, serialized `small`/`mid`/`large`, default `Mid`, `#[serde(default)]`; introduced in v4, persisted in current schema v8; factors 0.85 / 1.0 / 1.25), shared by both panels; edited in Settings → Appearance via one segmented control (`settings-item-scale`, label "Item scale", choices Small / Mid / Large), applied immediately and persisted; scales item rows/cards, covers, titles, format tags, metadata/durations, pill heights, padding and gaps in Library and Scene Playlist (List & Box) together via `theme::ItemMetrics`; transport/panel chrome unchanged; demo scenes `demo-scaled` (Large), `demo-box-scaled` (Large), `demo-scaled-small` (Small) |
-| Storage schema | Schema v8 (`{ "version": 8, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1-v7 files load with defaults for fields added since (v4 added `item_scale = "mid"`; v5 added `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`; v6 added `output_device_selected = false`; v7 added `audio_route` + `obs_install_path = null`; v8 added `auto_manage_obs_source = true`, `source_excluded_scenes = []`, `obs_source_audio_tracks = [1]`; no `plugin_auto_install`). `audio_route` defaults to `obs_plugin`; pre-v7 files without the key migrate to `cable`, v7+ explicit values stay; unknown/missing falls back to `obs_plugin`; `source_excluded_scenes` trimmed/deduped; `obs_source_audio_tracks` keeps 1–6 sorted/deduped (empty allowed). A file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
+| Storage schema | Schema v8 (`{ "version": 8, ... }`) for `settings.json`, `library.json`, `playlists.json`; older v1-v7 files load with defaults for fields added since (v4 added `item_scale = "mid"`; v5 added `preview_device = None`, `preview_device_name = ""`, `preview_volume = 0.5`; v6 added `output_device_selected = false`; v7 added `audio_route` + `obs_install_path = null`; v8 added `auto_manage_obs_source = true`, `source_excluded_scenes = []`, `obs_source_audio_tracks = [1]`; no `plugin_auto_install`). `audio_route` defaults to `obs_plugin`; pre-v7 files without the key migrate to `cable`, v7+ explicit values stay; unknown/missing falls back to `obs_plugin`; `source_excluded_scenes` trimmed/deduped; `obs_source_audio_tracks` keeps 1–6 sorted/deduped (empty allowed; lenient deserializer: array entries filtered to numeric 1–6, entries-but-no-valid-track or non-array/null/wrong type → `[1]`, explicit `[]` stays empty, malformed values never quarantine settings). A file with `version > SCHEMA_VERSION` is quarantined to `.corrupt` on load and on save (never overwritten or rotated over a good `.bak`) |
 | Clean exit & cancellation | `Command::Shutdown { ack }` runs `Engine::shutdown()` (flush pending debounced saves, cancel/stop main + preview voices, send audio/OBS `Shutdown`), acknowledges, exits; `CoreHandle::shutdown(timeout)` is serialized and repeatable-safe; UI `flush_and_shutdown` saves layout + calls core shutdown on File → Exit, Ctrl+Q/quit shortcut, window close when not hiding to tray, tray Exit and `on_quit`; minimize-to-tray/close-to-tray only saves layout and keeps core/playback running; dock layout writes are synchronous and atomic (sibling temp + rename) and Reset docks removes the file synchronously; engine voices carry cancellation tokens (`spawn_stream_with_cancel`) set on stop/replace/device change/failure/preview stop/replace — for main-voice fade crossfades the token is cancelled when the fade ends (+50 ms guard) instead of eagerly; cancelled streams end quietly (`End`, no failure notice); yt-dlp pipe reads are cancellable on Windows (`PeekNamedPipe` 5 ms poll, broken pipe → EOF, `Drop` kills/reaps child and joins stderr drain), all yt-dlp network commands pass `--socket-timeout 20`, and bounded channel sends poll cancellation |
 | Async workers & notices | Local import folder scanning on `omm-import` (`LocalScanReady`) and missing local-duration backfill on `omm-durations` (`LocalDurations`); output-device friendly-name lookup on `omm-devices` (`OutputDeviceResolved`); yt-dlp resolve (`omm-yt-resolve`, timeout-bounded) and cover loads (`omm-cover`) on workers; generic `Snapshot.notice` (`Notice { seq, level: NoticeLevel, message }`) plus a bounded `Snapshot.recent_notices` history (latest 8, oldest→newest) surfaces theme actions, import outcomes (Success with counts; Info `Already in library: N duplicates` when only duplicates skipped; Error for unsupported/missing when nothing added; Info when nothing supported found), YouTube add outcomes (Info for duplicate/already-resolving/0-new playlist; Success for added tracks/playlists; Error for resolve failures), unavailable-file/playback-failure (`Playback failed: ...` Warning, `All tracks failed...` Error) and preview warning notices, and pluralized playlist/group notices as toasts once per `seq`, matching toast kind, queued in the UI so bursts are not lost; failures also logged; audio events carry a voice token so device errors cannot stop a newer voice; local durations probed by `local_audio_duration_ms` (`lofty` tags first, then Symphonia `source::probe_file_duration_ms` fallback for containers such as `.mkv`; no audio decoded) so all supported local formats are seekable |
 | Packaging & accessibility | Release exe uses Windows GUI subsystem (`windows_subsystem = "windows"` under `not(debug_assertions)`, no console window); debug/headless keeps console logging. Built-in palettes single-source in `api::BUILTIN_PALETTES` (`muted`/`faint` >= 4.5:1 WCAG AA on bg/panel/panel_deep/card/card_hover for every built-in palette including Latte, hierarchy preserved, light semantic inks `accent_text`/`purple_text`/`amber_text`/`red_text` AA on light surfaces; Latte `text #3A3D52`, `muted #414459`, `faint #484B62`); keyboard activation via `widgets::key_activate` on Settings tabs (Enter/Space + arrow navigation), theme cards, Playback radio rows (Enter/Space + arrows), Library/Playlist rows/cards, scene cards, group toggles, error chip, toast close and caption buttons, plus Alt+↑ / Alt+↓ keyboard reorder of a focused Scene Playlist item in List and Box, and the fixed main-screen `Delete` key (Library selection opens `Confirm::RemoveTracks`; selected Scene Playlist item is removed from that playlist only; selected-pane precedence, ignored off Main/overlays/editing/shortcut recording/empty selection); Transport subtitle `Scene: <name>`/`No active scene playlist`; status ticker `Last log:`; Log naming unified; Refresh scenes disabled offline; Play disabled when the active playlist has no tracks; selection clears on scene change; stale Show group resets to All with fallback empty states; truthful About license wording (notices table, full texts in package repositories) |
@@ -1681,7 +1840,7 @@ Feature work follows the playbook in that file.
 | Pane fullscreen | Click a pane to select it, `~` (default binding = unshifted backquote key labelled `~`, configurable) or Docks → Fullscreen selected pane toggles maximize/restore; no per-pane maximize button; minimum pane width 220 px |
 | Menus | File → Settings, Help, Keyboard shortcuts, Exit; Docks → Reset docks, Fullscreen selected pane only (Guide item removed; Help & Guide opens via File → Help, F1, Settings → About, or the Help button) |
 | Configurable shortcuts | File → Keyboard shortcuts (default F2) edits every non-media binding (Play/Pause, Global Play/Pause + enabled toggle, Prev, Next, Stop, Fullscreen, Settings, Help, Keyboard shortcuts, Quit) with recording, canonical binding parsing via `api::canonical_shortcut_binding` (modifier/key aliases resolved, modifiers ordered, lowercase) used by storage normalization, UI shortcuts and conflict checks, validation via shared `ShortcutSettings::enabled_conflict` comparing canonical forms (Esc reserved; conflicts/invalid/unmodified-global rejected), Global Enabled also rejected with inline error when its binding is empty or conflicts with an enabled local action; Reset to defaults; global shortcut runtime-registered via Rune `register_shortcut`/`unregister_shortcut` (headless skips OS hooks); hardware media keys Play/Pause/Next/Previous fixed; while a text field is focused, command-modifier chords (Ctrl/Alt/Super) and standalone non-text keys (`F1`–`F24`, `Print Screen`) still fire (`ui/shortcuts.rs::binding_allowed_while_editing`, applied to Quit/Settings/Help/Keyboard shortcuts), plain typing keys stay blocked |
-| Custom themes | **11 built-in palettes** — dark: `graphite`, `macchiato`, `mocha`, `frappe`, `ember`, `mosslight`, `foundry`; light: `latte`, `nordic-frost`, `oatgrass`, `lavender-haze` — plus user themes in `config/themes/{id}.json` using the same 16-token template (`name` optional, `light`, hex colours; SoundDeck-compatible); id = file stem 1–64 chars lowercased `[a-z0-9_-]+`, built-in ids reserved, 256 KB guard, atomic writes; built-in palette hex single-source in `api::BUILTIN_PALETTES`/`api::BUILTIN_THEME_IDS` (template uses Graphite); core owns all theme disk I/O (load/import/delete/template/reload/save via `storage::save_custom_theme` and `Command::SaveCustomTheme { id, palette }`); **in-app Theme maker** (Settings → Appearance **Create theme** / **Edit** on a Custom themes row): name required in the editor, Dark/Light, Start from any built-in/custom, 16 hex inputs with live swatches + preview + non-blocking WCAG contrast hints, Reset colors/Cancel/Save theme; new id is a slug from the name made unique (`-2`, `-3`, …), editing keeps the id; the editor is draft-only (no commands or disk writes per keystroke; Start from/Reset/Cancel/preview local; only Save sends one command; identical saves skipped; overwriting an unselected theme does not change settings — save selects it and dirties settings only when the selected id changes); invalid/unsaved drafts show an inline error and stay open; `save_custom_theme` validates id/hex/size atomically, overwrites a custom id, allows an empty display name with `display_name` falling back to the id; custom themes appear as compact rows in the **Custom themes** list below the 4-column built-in card grid (`Widths::THEME_CARD` 160, 4+4+3; all built-in cards equal height with a `Heights::BUTTON_SM` title row, no nested button in a `role=button` card) with Edit and a separate delete control; clicking delete confirms via `Delete theme?` / **Delete theme** before sending `DeleteCustomTheme`; invalid files skipped with warnings; unknown/deleted selection falls back to Graphite and resets the setting; UI resolves palettes in memory only; built-in `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on `bg`/`panel`/`panel_deep`/`card`/`card_hover` (all 11 palettes incl. Latte); the separate `themes/` folder ships 14 importable user themes (9 dark + 5 light) with `themes/README.md` + `themes/preview.html`, validated 14/14 (1573 checks); the six promoted themes are built in and removed from that pack |
+| Custom themes | **11 built-in palettes** — dark: `graphite`, `macchiato`, `mocha`, `frappe`, `ember`, `mosslight`, `foundry`; light: `latte`, `nordic-frost`, `oatgrass`, `lavender-haze` — plus user themes in `config/themes/{id}.json` using the same 16-token template (`name` optional, `light`, hex colours; SoundDeck-compatible); id = file stem 1–64 chars lowercased `[a-z0-9_-]+`, built-in ids reserved, 256 KB guard, atomic writes; built-in palette hex single-source in `api::BUILTIN_PALETTES`/`api::BUILTIN_THEME_IDS` (template uses Graphite); core owns all theme disk I/O (load/import/delete/template/reload/save via `storage::save_custom_theme` and `Command::SaveCustomTheme { id, palette }`); **in-app Theme maker** (Settings → Appearance **Create theme** / **Edit** on a Custom themes row): name required in the editor, Dark/Light, Start from any built-in/custom, 16 hex inputs with live swatches + preview + non-blocking **Text contrast** hints, **Save theme + Cancel in the editor header** (visible at 960×600) and **Reset colours** in the footer; colour rows show technical token text only where it differs from the label (`panel_deep`, `card_hover`, `border_soft`, `accent_soft`) with `label (token)` tooltips; new id is a slug from the name made unique (`-2`, `-3`, …), editing keeps the id; the editor is draft-only (no commands or disk writes per keystroke; Start from/Reset/Cancel/preview local; only Save sends one command; draft survives tab/screen switches; Esc closes it only on Settings → Appearance; editor stays open in a pending state with buttons disabled until snapshot confirmation; engine error keeps draft with inline error; 8 s timeout keeps draft with inline error and retry keeps the id; identical saves skipped; overwriting an unselected theme does not change settings — save selects it and dirties settings only when the selected id changes); invalid/unsaved drafts show an inline error and stay open; `save_custom_theme` validates id/hex/size atomically, overwrites a custom id, allows an empty display name with `display_name` falling back to the id; custom themes appear as compact rows in the **Custom themes** list below the 4-column built-in card grid (`Widths::THEME_CARD` 160, 4+4+3; all built-in cards equal height with a `Heights::BUTTON_SM` title row, no nested button in a `role=button` card) with Use (when not active; active custom row shows only an Active pill), Edit and a separate delete control; clicking delete confirms via `Delete theme?` / **Delete theme** before sending `DeleteCustomTheme`; **Create JSON template** replaces the old template label; invalid files skipped with warnings; unknown/deleted selection falls back to Graphite and resets the setting; UI resolves palettes in memory only; built-in `muted`/`faint` meet >= 4.5:1 WCAG AA contrast on `bg`/`panel`/`panel_deep`/`card`/`card_hover` (all 11 palettes incl. Latte); the separate `themes/` folder ships 14 importable user themes (9 dark + 5 light) with `themes/README.md` + `themes/preview.html`, validated 14/14 (1573 checks); the six promoted themes are built in and removed from that pack |
 | Local imports | Import files, Import folder, and drag/drop files or folders anywhere on the window; directories scanned recursively on `omm-import` (multiple roots, deterministic order, symlink/junction loops skipped, depth cap 32, unreadable skipped); local durations probed by `local_audio_duration_ms` (`lofty` tags + Symphonia container probe fallback for e.g. `.mkv`) on import (`Track.duration_ms` real, seek slider works for all supported formats) and missing durations backfilled at startup by `omm-durations`; only the original path is stored — never copied/moved; supported `mp3`/`wav`/`flac`/`ogg`/`m4a`/`aac`/`aiff`/`aif`/`mp4`/`mkv` (no Opus); duplicates skipped and counts logged; completion/failure surfaced as a generic `Snapshot.notice` toast (Success with pluralized added/skipped counts; Info `Already in library: N duplicates` when only duplicates were skipped; Error with skipped counts and example paths when nothing added for unsupported/missing reasons; Info when nothing supported found) |
 | Feedback & readability | Toasts top-right below the titlebar, responsive up to 560 px, wrap full text without overflow at 960 px, dismiss on click/close; kinds Success 3.2 s (check icon/accent) / Info 4.5 s (music-note icon/purple) / Warning 8 s (triangle/amber) / Error 9.5 s (distinct error glyph, separate from Warning's triangle; red border/fill) with full error text; engine `Snapshot.notice` (`seq`/`level`/`message`) plus bounded `Snapshot.recent_notices` history (latest 8) drives theme, import, YouTube, playback/preview failure and playlist/group outcome toasts once per `seq`, queued in the UI rather than overwriting a visible toast; transport error chip shows "Playback error" with full tooltip/aria label and opens the Log on click or Enter/Space; transport shows `ScrubOverride { track_id, target_ms }` while dragging/after a seek, cleared on stop/failure/track change/target reached (< 1500 ms); log dialog has padded body and wraps full lines; status ticker prefixed `Last log:` rendered by `friendly_log_line` (`info` omitted, `warn`/`error`/`debug`/`trace` shown as `Warning:`/`Error:`/`Debug:`, no raw lowercase keys; Log dialog still uppercase); transport subtitle labelled `Scene: X` or `No active scene playlist`; Shuffle/Ordered mode segment visibly disabled and non-interactive when no scene playlist is active; Help copy matches the UI (cover placeholder/showcase wording, Shuffle/Ordered + Play/Pause in the transport bar with the icon showing paused state and no separate paused toggle/badge, Install yt-dlp/Reinstall yt-dlp labels); Scenes cards show track count only; no duplicate OBS status or repeated scene/playlist labels |
 | Settings drafts & optimistic updates | OBS host/port/password/source and yt-dlp drafts keep a last-synced saved-value baseline (`DraftBaseline`/`sync_draft_texts`): first sync populates all fields; later snapshots only update an unfocused draft when that field's saved value changed; focused drafts are preserved (baseline still advances), so multi-field edits survive playback/retry snapshots. Optimistic overlay: `AppState.pending_settings: Option<PendingSettings { settings, at }>` (1 s timeout) is returned by `AppState::settings()`; `update_settings(f)` composes on the current optimistic settings, normalizes, mirrors `output_device_selected = true` when `output_device` changed, stores the overlay and sends `UpdateSettings`; `set_volume`/`set_preview_volume` update it alongside `SetVolume`/`SetPreviewVolume`; UI reads (Settings tabs, transport volume, shortcuts, Help shortcuts, minimize-to-tray close decision, views/scale) use optimistic settings; clears on matching snapshot or after 1 s; rapid edits within one 200 ms poll window compose instead of overwriting |

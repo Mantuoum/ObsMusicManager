@@ -17,7 +17,7 @@ Standard obs doesent come with playlist sources— hence this exists
     - In the OBS tab click `Install plugin` (the button turns into `Update plugin` / `Reinstall plugin` depending on state; its manual, nothing installs by itself; Windows might ask for admin permission, thats normal)
     - Follow the step-by-step wizard: connect to OBS, install the plugin, then `Set up OBS source`. It creates/reuses `Scene Music (Direct)` in all your scenes with monitoring off
     - Portable OBS? use `Choose OBS folder…` (or `Use automatic discovery` to forget a bad folder). If OBS is open and idle the installer closes/reopens it nicely; if you're streaming/recording it waits until you click `Restart OBS now`
-    - Once you're set up, **Automatic source management** (on by default) keeps the source in your scenes for you: it adds it to every non-excluded scene that has songs, swaps sources if you switch route, and syncs the OBS audio tracks (1–6, default Track 1). You can exclude scenes or turn it off in the same card, and OBS-side track/presence changes sync back
+    - Once you're set up, **Automatic source management** (on by default) keeps the source in your scenes for you: it adds it to every non-excluded scene that has songs, swaps sources if you switch route, and syncs the OBS audio tracks (1–6, default Track 1). You can exclude scenes or turn it off in the same card, and OBS-side track/presence changes sync back. The switch only controls placement/cleanup — tracks are always applied while the source exists; manual `Remove source from all scenes` pauses automatic placement until you hit `Set up OBS source`, switch route, or toggle the switch
 3. **Optional — use VB-Cable instead of the plugin**
     - Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) — Restart PC if needed (but its ok I know you're lazy)
     - In Settings > OBS switch Audio route to `VB-Cable (optional)` and click `Set up OBS source`. This creates an audio input capture with `Cable Output` in scenes with songs
@@ -55,9 +55,11 @@ The release executable uses the Windows GUI subsystem, so launching it opens no 
 debug builds keep the console for logs. The first build compiles Rune from git and takes a while
 (5–15+ minutes); later builds are fast.
 
-Test state (at merge): `cargo test --lib` 761 passed / 5 ignored, `tests/mvp_flow.rs` 1 passed /
-1 ignored (needs VB-Audio Virtual Cable), plugin CTest 2 tests, and UI smoke covers 62 demo
-scenes × 2 sizes = 124 headless runs. A perf/bugfix pass is in progress so counts may nudge.
+Test state (after the bugfix + speedup pass): `cargo test --lib` 791 passed / 5 ignored,
+`tests/mvp_flow.rs` 1 passed / 1 ignored (needs VB-Audio Virtual Cable), plugin CTest 2 tests,
+and UI smoke covers 69 demo scenes × 2 sizes = 138 headless runs (all pass).
+Release build idle on this PC (temp config, OBS not connected): hidden tray ~15.7 MB RAM and
+0% CPU; window open ~19.4 MB private / ~49 MB working set and ~0.03% CPU (all cores).
 
 Release zips also ship a `plugin\` folder beside the exe (`obs-music-manager.dll`, `LICENSE`,
 `README.txt`) — thats the OBS plugin payload, plus there's a standalone plugin zip.
@@ -67,7 +69,7 @@ run `powershell -ExecutionPolicy Bypass -File plugin\build.ps1` (details in `plu
 ## Features
 
 - **OBS plugin (direct) audio route (default)**: Settings → OBS has the Audio route choice between `OBS plugin (direct)` (default on fresh installs) and `VB-Cable (optional)`. The plugin route sends playback straight from the app into a small bundled OBS source (`Obs Music Manager (Direct)`) over a local pipe — no virtual cable or audio input capture source needed. Install/Uninstall is manual from Settings → OBS (it never auto-installs), switching routes mid-song keeps the same track/position (paused stays paused), Settings → OBS shows the plugin version/outdated/error state honestly, and if the plugin link drops or is incompatible the main window/status bar warns you instead of just going quiet. Nothing switches routes automatically. Existing settings from before this change stay on VB-Cable.
-- **Automatic OBS source management + OBS audio tracks (1–6)**: Settings → OBS has a simple switcher — it keeps the active route's source in scenes that have songs (creating it if needed, swapping sources when you change route, never re-enabling a scene item you disabled in OBS), lets you exclude scenes, and starts the scene's playlist when it adds the source to the live scene while playback is stopped. Pick which OBS tracks (1–6, default Track 1) the source is mixed into; while OBS is connected the app checks every 1.5s and two-way syncs track and per-scene presence changes made in OBS. Top-level scene items only (stuff inside OBS groups is left alone). `Remove source from all scenes` is there too (asks first).
+- **Automatic OBS source management + OBS audio tracks (1–6)**: Settings → OBS has a simple switcher — it keeps the active route's source in scenes that have songs (creating it if needed, swapping sources when you change route, never re-enabling a scene item you disabled in OBS), lets you exclude scenes, and starts the scene's playlist when it adds the source to the live scene while playback is stopped (not if you pressed Stop yourself). Pick which OBS tracks (1–6, default Track 1) the source is mixed into — tracks are always applied and kept in sync while the source exists, even with the automatic switch off. While OBS is connected the app polls every 1.5s (scene presence scan about every 6s) and two-way syncs track and per-scene presence changes made in OBS. Top-level scene items only (stuff inside OBS groups is left alone). `Remove source from all scenes` asks first and pauses automatic placement until you `Set up OBS source`, switch route, or toggle the switch; if an automatic change fails, the error shows in the card and wizard instead of spamming toasts. Setup Done also shows up automatically once your scenes have the source, even after a restart.
 - **Themes**: 11 built-in palettes — dark: Graphite, Macchiato, Mocha, Frappe, Ember, Mosslight, Foundry; light: Latte, Nordic Frost, Oatgrass, Lavender Haze. Hit `Create theme` in Settings → Appearance to open the Theme maker (or `Edit` on a custom theme row): name it, pick Dark/Light, start from any built-in/custom palette, tweak the 16 `#RRGGBB` colours with a live preview and non-blocking contrast hints, then `Save theme`. Nothing touches disk while you edit. Custom themes live in `config/themes/{id}.json` (same template as the built-ins; invalid files are skipped with a log warning, and a missing selected theme falls back to Graphite). There's also a pack of 14 ready-to-import themes in `themes/` (9 dark + 5 light) with a preview page and install steps.
 - **Crossfades**: settings → playback has a cut/crossfade choice for OBS scene switches plus one shared duration (default 500 ms, 0–2000 ms).
 - **Playlist editing**: drag rows/cards up and down to reorder
@@ -81,7 +83,7 @@ run `powershell -ExecutionPolicy Bypass -File plugin\build.ps1` (details in `plu
 Every third-party component and external tool is listed with its license in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and in the app under Settings → About
 - OBS plugin in `plugin/` is a separate GPL-2.0-or-later component with its own `plugin/LICENSE` (it is not linked into the MIT app executable)
 
-Let me tell you something - THis LINE IS 84th line AYY LESS GOO EIGHTY FOURRR
+Let me tell you something - THis LINE IS 86th line AYY LESS GOO EIGHTY SIX
 
 ## Docs
 
@@ -95,7 +97,7 @@ Let me tell you something - THis LINE IS 84th line AYY LESS GOO EIGHTY FOURRR
 | [`themes/README.md`](themes/README.md) | The 14-theme importable pack (9 dark + 5 light): install steps, the 6 themes now built into the app, how themes render |
 | [`themes/preview.html`](themes/preview.html) | Self-contained contact sheet showing all 14 pack themes and their tokens — open in a browser, works offline |
 | [`docs/layouts/compare.html`](docs/layouts/compare.html) | Dock layout variant descriptions (screenshots are generated locally, not committed) |
-| [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over 62 demo scenes at 1280x800 and 960x600 (PNG + tree key checks) |
+| [`scripts/ui-smoke.ps1`](scripts/ui-smoke.ps1) | Headless UI smoke test over 69 demo scenes at 1280x800 and 960x600 (PNG + tree key checks) |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Windows CI: Rust job (fmt, clippy, lib/doc tests, compile `mvp_flow`) + plugin job (stub-link full DLL, tone client, host + pipe integration tests via CTest) |
 | [`AGENTS.md`](AGENTS.md) | Agent guide: commands, gotchas, architecture, conventions |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Open-source components and licenses (all `Cargo.lock` Rust packages, build-time tools, separate GPL-2.0-or-later `plugin/` OBS plugin, yt-dlp, VB-Audio, OBS; icon is original artwork) |

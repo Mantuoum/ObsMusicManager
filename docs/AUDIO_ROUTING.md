@@ -15,22 +15,38 @@ turned on?
 > path, and `Snapshot::demo()` is pinned to Cable. Schema is **v8**.
 >
 > Automatic OBS source management (`auto_manage_obs_source`, default on) + OBS audio
-> tracks 1–6 + two-way sync are landed: only non-excluded scenes whose playlist has songs
-> are managed; the app ensures the active route's exact source (creating it if needed;
-> plugin route requires the plugin loaded), applies the selected OBS audio tracks
-> (default Track 1), adds enabled top-level scene items where missing (existing/disabled
-> items left alone; never duplicates), swaps sources on route change (old route's exact
-> items removed from non-excluded scenes after the new source is ready; inputs never
-> deleted), and auto-starts the live scene's playlist when it added the source there
-> while playback was Stopped (not Paused). While OBS is connected the worker polls the
-> active route's source every 1.5 s and syncs OBS-side track changes and per-scene
-> presence back (no echo loop; settings dirty only on real change; no polling while
-> disconnected). Top-level scene items only — items inside OBS groups are not seen or
-> changed. Manual **Set up OBS source** applies the current tracks; **Remove source from
-> all scenes** removes only the current route's exact-name top-level scene items from all
-> scenes (confirm dialog; no-op is Info, failure Warning). Help (`F1`) is truthful that
-> source management auto-changes OBS when enabled; the plugin is still never
-> auto-installed. Older phases below are kept as historical record.
+> tracks 1–6 + two-way sync are landed and hardened by the bugfix/speedup pass (33a5f60):
+> only non-excluded scenes whose playlist has songs are managed; the switch governs
+> placement/cleanup only — the selected OBS audio tracks (default Track 1, 1–6, empty
+> allowed with an amber "no tracks selected" warning) are always applied and kept in sync
+> while the source exists, even with the switch off. The app ensures the active route's
+> exact source (creating it only in a target scene; plugin route requires the plugin
+> loaded), applies tracks (track failure fails the sync before scene items), adds enabled
+> top-level scene items where missing (existing/disabled left alone; never duplicates),
+> and cleans up pending exact cleanup sources from route changes/source renames (run even
+> with empty targets without creating inputs; failures keep entries for retry; inputs
+> never deleted; generation guards ignore stale results; stale old items in scenes
+> excluded at cleanup time or appearing later are not retroactively cleaned once
+> confirmed). Auto-start runs when the source was added to the live scene while playback
+> was Stopped (not Paused), never after a manual Stop. Manual **Remove source from all
+> scenes** removes only the current route's exact-name top-level items from all scenes
+> (confirm dialog; no-op Info, failure Warning) and pauses automatic placement
+> (`auto_source_suppressed`) until **Set up OBS source**/successful setup, a route change,
+> toggling auto management, or reconnect; auto-sync failures show in the card/wizard
+> (`auto_source_error`) with one deduped Warning notice per distinct message. Track
+> applies are pending/confirmed: a missing-source apply is not confirmed and the saved
+> selection is applied when the source appears before adopting OBS tracks; failure or
+> timeout retries once then warns once and reverts to OBS's observed value. While OBS is
+> connected the worker polls input presence + tracks every 1.5 s and scans scene-item
+> presence on the first poll/changed/every 4th poll (~6 s) with a 2 s overall poll budget;
+> the watch survives reconnect and is re-sent on Connected (no polling while
+> disconnected). OBS-side track changes are adopted only when confirmed and no apply is
+> pending (no echo loop; settings dirty only on real change). Top-level scene items only
+> — items inside OBS groups are not seen or changed. Help (`F1`) is truthful that source
+> management auto-changes OBS placement/cleanup when enabled and tracks are always applied;
+> the plugin is still never auto-installed. Stats-only plugin-link updates and no-op
+> observations skip snapshot republish/repaint (final release idle hidden ~0% CPU; see
+> `SPEC.md` §1.1). Older phases below are kept as historical record.
 
 ## What we know about the pieces
 
@@ -124,9 +140,10 @@ monitoring NONE), and a manual installer worker (`omm-plugin-install`) with a UA
 (`--plugin-helper ... [config-dir]`) that installs/upgrades/uninstalls the bundled `plugin\` payload with
 staging/backup/rollback and running-OBS/streaming guards. There is **no auto-install or
 auto-upgrade from detection/startup/route change/handshake** and no `plugin_auto_install`
-setting: discovery and new installs/upgrades start only from the Settings → OBS **Install /
-Upgrade plugin for OBS** button (plus explicit **Choose OBS folder…**, **Uninstall
-plugin**, or a **Restart OBS now** click for a staged update). Staged/deferred actions are
+setting: discovery and new installs/upgrades start only from the Settings → OBS plugin
+button (label follows state: **Install plugin** / **Update plugin** / **Reinstall
+plugin**; plus explicit **Choose OBS folder…**, **Uninstall plugin**, or a **Restart OBS
+now** click for a staged update). Staged/deferred actions are
 recorded in `<config>/plugin-pending.json` (pending Uninstall clears staging); an
 already-staged pending action may complete at startup/after OBS exits only when that
 marker matches and no elevation is needed (never auto-UAC). Version
@@ -160,6 +177,9 @@ named-pipe server, OBS source setup/route UI, manual installer + UAC helper,
 packaging/hardening**) landed 2026-12-23. Since 2026-12-26 the **OBS plugin (direct) route
 is the default** on fresh installs while **VB-Cable stays available as an optional
 route**; pre-v7 settings migrate to VB-Cable and explicit v7+ choices are preserved. The
-plugin route is installed/upgraded only by the manual **Install / Upgrade plugin for OBS**
-button and never silently falls back; automatic source management, OBS audio tracks 1–6
-and two-way sync are summarized in Current state at the top.
+plugin route is installed/upgraded only by the manual plugin button (state-dependent
+label **Install plugin** / **Update plugin** / **Reinstall plugin**) and never silently
+falls back; automatic source management, OBS audio tracks 1–6, two-way sync and the
+bugfix/speedup pass (suppression after manual Remove, deduped errors, pending cleanup,
+confirmed tracks, leaner polling, no stats-only repaints) are summarized in Current state
+at the top.

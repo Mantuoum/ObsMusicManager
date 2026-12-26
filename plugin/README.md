@@ -65,37 +65,71 @@ Cable and `Snapshot::demo()` is pinned to Cable.
   never deletes inputs, leaves items inside OBS groups; missing input is an ok no-op
   (`changed: false`, Info notice), wrong-kind collision fails, success (`changed: true`)
   is a Success notice, failure Warning; `obs.setup_message`/`setup_ok` updated and UI
-  confirms first.
-- **Automatic source management, OBS audio tracks & two-way sync (2026-12-26):**
-  `auto_manage_obs_source` (default on; Settings → OBS Automatic source management card) +
-  `source_excluded_scenes` + `obs_source_audio_tracks` (tracks 1–6, default `[1]`, empty
-  allowed) — all schema v8. Only non-excluded scenes whose playlist has songs are managed;
-  excluded scenes are never auto-changed/cleaned/auto-started (manual actions still work
-  everywhere). On natural triggers the engine sends `ObsCommand::SyncAutoSources { route,
-  previous_route, target_scenes, cleanup_scenes, audio_tracks }` (deduped by signature).
-  With the plugin route the worker requires the plugin kind in `GetInputKindList`
-  (missing plugin or wrong-kind collision on the exact name → `ok: false`, no modifications
-  and no removal of the old source), creates the exact-name source only in a target scene
-  when missing (nothing when `target_scenes` is empty), sets monitor NONE best effort,
-  applies tracks (track failure fails sync before scene items), adds an enabled top-level
-  scene item only where missing (existing/disabled items left alone — never re-enables —
-  never duplicates), and after the new source is ready removes the previous route's exact
-  kind-verified top-level scene items from non-excluded scenes (inputs never deleted).
-  Emits `AutoSourcesSynced { route, ok, changed, added_scenes, removed_scenes, message }`
-  (log only); auto-start only when the source was added to the live scene while playback
-  is `Stopped` (not `Paused`) and the playlist is non-empty/not paused. Track changes with
-  auto management off send `ApplySourceAudioTracks { route, audio_tracks }` →
-  `SourceTracksApplied`; `WatchSource` polls the active route's exact source every 1.5 s
-  while connected only and emits `SourceObserved { route, source_found, present_scenes,
-  disabled_scenes, audio_tracks }` on change; the engine updates runtime-only
-  `ObsState.source_presence` and adopts OBS-side track changes into settings only when
-  different and no apply is pending. Top-level scene items only; OBS group children are
-  not seen or changed.
+  confirms first. A successful removal sets runtime `auto_source_suppressed` (automatic
+  placement/cleanup paused until explicit Set up OBS source / successful setup, route
+  change, auto-management toggle, or disconnect/reconnect; the confirm dialog notes the
+  pause when automatic management is on); auto only starts playback when it added the
+  source to the live scene while Stopped, never after manual Stop. Undo/resume with Set
+  up OBS source.
+- **Automatic source management, OBS audio tracks & two-way sync (final after bugfix
+  33a5f60):** `auto_manage_obs_source` (default on; Settings → OBS Automatic source
+  management card) + `source_excluded_scenes` + `obs_source_audio_tracks` (tracks 1–6,
+  default `[1]`, empty allowed with amber warning; lenient deserializer never quarantines
+  settings) — all schema v8. Only non-excluded scenes whose playlist has songs are
+  managed; excluded scenes are never auto-changed/cleaned/auto-started (manual actions
+  still work everywhere). The switch governs **placement/cleanup only** — tracks are
+  always applied and kept in sync while the source exists, even with the switch off. On
+  natural triggers the engine sends `ObsCommand::SyncAutoSources { generation, route,
+  target_scenes, cleanup_scenes, cleanup_sources, audio_tracks }` (deduped by signature;
+  monotonic generation; stale `AutoSourcesSynced` ignored and superseded queued syncs
+  skipped by the worker). Pending cleanup keeps exact `CleanupSource { route, name }`
+  entries (bounded 8, deduped, never active route+name): route changes and
+  `obs_source_name` renames queue old exact names for both routes, rapid changes
+  accumulate, returning to a route cancels its pending cleanup; cleanup runs once the
+  active source is ensured or no longer needed (runs even with empty targets without
+  creating inputs), verifies kind via `GetInputList`, never deletes inputs, missing input
+  is confirmed no-op, wrong-kind left alone; cleanup failures return `ok: false` with
+  `cleanup_failed: true` and keep entries for retry. Limitation: stale inactive-route/
+  old-name items in scenes excluded at cleanup time (or appearing later) are not
+  retroactively cleaned after confirmation. With the plugin route the worker requires the
+  plugin kind in `GetInputKindList` (missing plugin or wrong-kind collision on the exact
+  name → `ok: false`, no modifications and no cleanup), creates the exact-name source only
+  in a target scene when missing (nothing when `target_scenes` is empty), sets monitor
+  NONE best effort, applies tracks (track failure fails sync before scene items), adds an
+  enabled top-level scene item only where missing (existing/disabled items left alone —
+  never re-enables — never duplicates). Emits `AutoSourcesSynced { generation, route, ok,
+  changed, added_scenes, removed_scenes, cleanup_failed, message }` (log only). Auto-sync
+  failure sets runtime `ObsState.auto_source_error` and posts one deduped Warning per
+  distinct message (cleared on success, auto off/toggle, route change, reconnect,
+  successful setup); auto-start runs only when the source was added to the live scene
+  while playback is `Stopped` (not `Paused`), the playlist is non-empty/not paused, and
+  not after a manual Stop (`manual_stopped`). A successful manual Remove sets
+  `auto_source_suppressed = true` (pauses automatic placement/cleanup until Setup click /
+  successful setup, route change, auto-management toggle, or disconnect/reconnect; card
+  shows paused hint; confirm dialog notes it). Tracks: desired selection is applied on
+  connect and route change even with auto management off; missing-source apply is ok
+  no-op `source_found: false` and NOT confirmed (saved selection applied when source
+  appears before adopting OBS tracks); failure/timeout (5 s) retries once then one
+  deduped Warning and reverts to observed OBS value; stale failures never clear newer
+  pending; failed track read never reuses previous route tracks;
+  `SourceTracksApplied { ok, route, audio_tracks, source_found, message }`. `WatchSource`
+  polls while connected (1.5 s input presence + tracks; scene-item presence scan on first
+  poll / route or scene change / every 4th poll ≈ 6 s; 2 s overall poll budget aborting
+  remaining scans on first failure; 750 ms per request; cached scene list; no polling
+  disconnected; malformed track log once per watch route; survives reconnect and
+  re-sent on `Connected`) and emits `SourceObserved { route, source_found,
+  present_scenes, disabled_scenes, audio_tracks }` on change; engine updates
+  runtime-only `ObsState.source_presence` and adopts OBS-side track changes only when
+  confirmed, no apply pending, active route, observed differs (no echo loop; settings
+  dirty only on real change). Top-level scene items only; OBS group children are not
+  seen or changed.
   `SetupResult` goes through the engine notice/toast path (Success on ok, Warning on
   failure) in addition to `obs.setup_message`/log; Settings → OBS shows `obs.setup_message`
   in the source/setup area and disables **Set up OBS source** while OBS is offline
-  (`OBS is offline — reconnect first`). `obs.setup_message` is cleared on route change,
-  OBS disconnect and fresh connect/session (SetupResult notices remain Success/Warning).
+  (`OBS is offline — reconnect first`), and Done derives from live presence (plus
+  successful manual setup) so it persists across restart/reconnect. `obs.setup_message` is
+  cleared on route change, OBS disconnect and fresh connect/session (SetupResult notices
+  remain Success/Warning).
 - **Version & compatibility:** app and plugin are **version 0.1.0, protocol 1**. The plugin's
   spoken `HELLO` version is the version truth; there are no SHA-256/manifest/hash checks.
   Equal version = current; older spoken version/protocol = outdated (AUDIO refused); newer
@@ -118,7 +152,7 @@ Cable and `Snapshot::demo()` is pinned to Cable.
     <reason>"` across scans/context until changed or cleared; the UI marks it `(not valid)`
     and offers **Use automatic discovery** (`SetObsInstallPath(None)`). A valid/cleared folder
     resets automatic-apply blocking. In the invalid state Install is disabled with
-    use-automatic/choose-valid guidance; an explicit Install / Upgrade after clearing uses the
+    use-automatic/choose-valid guidance; an explicit Install plugin / Update plugin click after clearing uses the
     discovered/previous valid target (clears the stale path-error override and does not keep
     showing `Invalid OBS folder`).
   - **Uninstall plugin** — asks for confirmation; removes only owned plugin files, staging
@@ -394,7 +428,7 @@ UI (invalid-folder `(not valid)` + **Use automatic discovery**) and Help, schema
 release workflow packaging both zips; **2026-12-26 follow-up:** schema v8 default route
 `obs_plugin` (pre-v7 migrates to `cable`), blended Settings → OBS wizard/tab, automatic
 source management + OBS audio tracks 1–6 + two-way sync, Remove source, 11 built-ins +
-Theme maker, UI smoke current 62 scenes / 124 runs. Local stub-OBS plugin build verified with CTest 2/2
+Theme maker. **Bugfix + speedup pass 33a5f60:** suppression after manual Remove, deduped auto-sync error, pending cleanup/generation guards, confirmed track lifecycle, leaner watch polling, no stats-only repaints, Theme maker/UI fixes; final `cargo test --lib` 791 passed / 5 ignored; UI smoke **69 scenes / 138 runs** (all pass); release idle hidden tray 15.69 MB WorkingSet64 / ~0% CPU, visible window 48.96 MB WorkingSet64 / 19.35 MB private / ~0.033% all-core CPU (OBS disconnected; connected-idle expected near 0%). Local stub-OBS plugin build verified with CTest 2/2
 (`plugin_tests`, `plugin_pipe_tests`); UI smoke at F-01 was 35 scenes / 70 runs
 (`scripts/ui-smoke.ps1`; latest verified run in `plan.md`), including the plugin/OBS demo
 scenes. Critic rounds 3–5 fixes: optional helper `[config-dir]` (app passes its config dir;
