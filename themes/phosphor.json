@@ -1,0 +1,20 @@
+{
+  "name": "Phosphor",
+  "light": false,
+  "bg": "#0D1610",
+  "panel": "#141E17",
+  "panel_deep": "#0A110C",
+  "card": "#19271D",
+  "card_hover": "#1E2D23",
+  "field": "#070C09",
+  "border": "#324137",
+  "border_soft": "#243028",
+  "text": "#E7EEE0",
+  "muted": "#A2AD9E",
+  "faint": "#959F92",
+  "accent": "#5BA54B",
+  "accent_soft": "#0C260E",
+  "purple": "#878CDD",
+  "amber": "#DC9E49",
+  "red": "#E36F6F"
+}

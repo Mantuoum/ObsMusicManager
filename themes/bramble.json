@@ -1,0 +1,20 @@
+{
+  "name": "Bramble",
+  "light": false,
+  "bg": "#181019",
+  "panel": "#201722",
+  "panel_deep": "#130C14",
+  "card": "#2A1E2D",
+  "card_hover": "#312334",
+  "field": "#0E090F",
+  "border": "#453848",
+  "border_soft": "#332835",
+  "text": "#F3E7F1",
+  "muted": "#B1A5B0",
+  "faint": "#A298A2",
+  "accent": "#C978B3",
+  "accent_soft": "#32162B",
+  "purple": "#A388D5",
+  "amber": "#D69A57",
+  "red": "#DC7292"
+}

@@ -1,0 +1,20 @@
+{
+  "name": "Dune",
+  "light": true,
+  "bg": "#FCEFDF",
+  "panel": "#F4E5D3",
+  "panel_deep": "#EDDCC8",
+  "card": "#E9D6C0",
+  "card_hover": "#E3CEB5",
+  "field": "#F4E5D3",
+  "border": "#B7A693",
+  "border_soft": "#CBBDAD",
+  "text": "#30241A",
+  "muted": "#514338",
+  "faint": "#5A4E43",
+  "accent": "#035F5D",
+  "accent_soft": "#C6E8E5",
+  "purple": "#764784",
+  "amber": "#984906",
+  "red": "#A33939"
+}

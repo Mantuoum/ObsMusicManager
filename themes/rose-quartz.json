@@ -1,0 +1,20 @@
+{
+  "name": "Rose Quartz",
+  "light": true,
+  "bg": "#FDECF1",
+  "panel": "#F4E2E8",
+  "panel_deep": "#EDD9DF",
+  "card": "#EAD2DA",
+  "card_hover": "#E4CAD2",
+  "field": "#F4E2E8",
+  "border": "#B7A3AA",
+  "border_soft": "#CBBAC0",
+  "text": "#32242A",
+  "muted": "#524349",
+  "faint": "#5B4D52",
+  "accent": "#8F345C",
+  "accent_soft": "#F6D6E0",
+  "purple": "#7B4483",
+  "amber": "#954B1E",
+  "red": "#A03A4D"
+}

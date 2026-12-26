@@ -1,0 +1,20 @@
+{
+  "name": "Seafoam",
+  "light": true,
+  "bg": "#E4F6F1",
+  "panel": "#D9ECE7",
+  "panel_deep": "#CFE5DF",
+  "card": "#C7E0D9",
+  "card_hover": "#BDD9D1",
+  "field": "#D9ECE7",
+  "border": "#99AFA9",
+  "border_soft": "#B2C4BF",
+  "text": "#1B2A26",
+  "muted": "#3A4A46",
+  "faint": "#455450",
+  "accent": "#036048",
+  "accent_soft": "#CAE8DC",
+  "purple": "#664C90",
+  "amber": "#8A5310",
+  "red": "#9D3C4B"
+}

@@ -1,0 +1,20 @@
+{
+  "name": "Vesper",
+  "light": false,
+  "bg": "#11121D",
+  "panel": "#181A28",
+  "panel_deep": "#0D0E17",
+  "card": "#1F2133",
+  "card_hover": "#24273C",
+  "field": "#090A12",
+  "border": "#383B50",
+  "border_soft": "#292B3B",
+  "text": "#EBEAF5",
+  "muted": "#A8A7B7",
+  "faint": "#999AA7",
+  "accent": "#A483DB",
+  "accent_soft": "#251A3A",
+  "purple": "#BE7DC1",
+  "amber": "#D5A051",
+  "red": "#D871A1"
+}

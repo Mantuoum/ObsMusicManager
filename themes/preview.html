@@ -1,0 +1,1352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Obs Music Manager — Custom Theme Gallery</title>
+<style>
+:root {
+  color-scheme: dark;
+  --page-bg: #0c0f14;
+  --page-panel: #121821;
+  --page-panel-2: #171f2b;
+  --page-border: #263244;
+  --page-text: #edf2f9;
+  --page-muted: #aab5c6;
+  --page-faint: #8794a8;
+  --page-accent: #8cc2ff;
+  --page-warm: #f1d3a2;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(1100px 520px at 82% -8%, rgba(58, 93, 138, .42), transparent 62%),
+    radial-gradient(900px 480px at -10% 18%, rgba(91, 62, 112, .24), transparent 64%),
+    var(--page-bg);
+  color: var(--page-text);
+  font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+a { color: inherit; }
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.ic { width: 1em; height: 1em; display: inline-block; flex: none; overflow: visible; }
+
+/* ---------- page chrome ---------- */
+.site-nav {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between; gap: 18px;
+  min-height: 58px; padding: 0 clamp(18px, 4vw, 56px);
+  background: rgba(12, 15, 20, .82);
+  border-bottom: 1px solid rgba(255, 255, 255, .07);
+  backdrop-filter: blur(14px) saturate(130%);
+}
+.site-brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 700; letter-spacing: -.01em; color: var(--page-text); white-space: nowrap; }
+.brand-ball { display: inline-flex; align-items: center; justify-content: center; width: 27px; height: 27px; border-radius: 9px; color: #0c1727; background: linear-gradient(140deg, #cbe4ff, #8cc2ff 55%, #a5a1ff); box-shadow: 0 4px 16px rgba(140, 194, 255, .28); }
+.brand-ball .ic { width: 15px; height: 15px; }
+.site-links { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.site-links a { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 99px; text-decoration: none; color: var(--page-muted); font-size: .84rem; font-weight: 600; transition: color .15s ease, background .15s ease; }
+.site-links a span { font-size: .7rem; font-weight: 700; color: var(--page-faint); font-variant-numeric: tabular-nums; }
+.site-links a:hover { color: var(--page-text); background: rgba(255, 255, 255, .06); }
+.hero { max-width: 1480px; margin: 0 auto; padding: clamp(46px, 7vw, 92px) clamp(18px, 4vw, 56px) clamp(28px, 4vw, 48px); }
+.eyebrow { margin: 0 0 16px; color: var(--page-accent); font-size: .74rem; font-weight: 700; letter-spacing: .17em; text-transform: uppercase; }
+.hero h1 { margin: 0; max-width: 920px; font-size: clamp(2.35rem, 5.1vw, 4.9rem); line-height: .99; letter-spacing: -.045em; font-weight: 700; text-wrap: balance; }
+.hero h1 .grad { display: inline-block; background: linear-gradient(96deg, var(--page-warm) 2%, #a7d1ff 52%, #c9b6ff 98%); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; padding-bottom: .06em; }
+.lede { max-width: 760px; margin: 22px 0 0; color: var(--page-muted); font-size: clamp(1rem, 1.25vw, 1.14rem); line-height: 1.62; }
+.lede strong { color: var(--page-text); font-weight: 650; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; max-width: 1100px; margin-top: 34px; }
+.stat { min-width: 0; padding: 15px 18px 16px; border: 1px solid var(--page-border); border-radius: 14px; background: linear-gradient(160deg, rgba(23, 31, 43, .92), rgba(16, 22, 31, .86)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035); }
+.stat-num { display: block; color: var(--page-text); font-size: clamp(1.42rem, 2.2vw, 1.95rem); line-height: 1.05; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.stat-label { display: block; margin-top: 7px; color: var(--page-muted); font-size: .8rem; line-height: 1.35; }
+.toc { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+.toc a { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 14px; border-radius: 99px; text-decoration: none; color: var(--page-text); font-size: .86rem; font-weight: 600; border: 1px solid var(--page-border); background: rgba(18, 24, 33, .68); transition: border-color .15s ease, background .15s ease, transform .15s ease; }
+.toc a span { color: var(--page-faint); font-size: .74rem; font-weight: 700; letter-spacing: .04em; }
+.toc a:hover { border-color: rgba(140, 194, 255, .55); background: rgba(27, 37, 51, .9); transform: translateY(-1px); }
+
+/* ---------- sections ---------- */
+main { max-width: 1480px; margin: 0 auto; padding: 0 clamp(18px, 4vw, 56px) 80px; }
+.gallery-section { padding-top: clamp(36px, 4vw, 56px); scroll-margin-top: 70px; }
+.gallery-section + .gallery-section { margin-top: clamp(30px, 4vw, 48px); padding-top: clamp(44px, 5vw, 64px); border-top: 1px solid rgba(255, 255, 255, .08); }
+.section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px 40px; flex-wrap: wrap; margin-bottom: 24px; }
+.section-head .eyebrow { margin-bottom: 10px; }
+.section-head h2 { margin: 0; font-size: clamp(1.65rem, 2.6vw, 2.25rem); line-height: 1.1; letter-spacing: -.03em; font-weight: 700; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.count-badge { display: inline-flex; align-items: center; justify-content: center; height: 25px; min-width: 30px; padding: 0 9px; border-radius: 99px; border: 1px solid var(--page-border); background: var(--page-panel); color: var(--page-muted); font-size: .8rem; font-weight: 700; letter-spacing: 0; }
+.section-note { margin: 0; max-width: 520px; color: var(--page-muted); font-size: .92rem; line-height: 1.55; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; align-items: start; }
+
+/* ---------- theme card (palette-driven) ---------- */
+.theme-card {
+  position: relative; min-width: 0; display: flex; flex-direction: column;
+  padding: 19px 18px 16px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border-soft);
+  border-radius: 18px;
+  box-shadow: 0 22px 55px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .035);
+  transition: transform .22s ease, box-shadow .22s ease, border-color .22s ease;
+  scroll-margin-top: 76px;
+}
+.theme-card:hover { transform: translateY(-3px); border-color: var(--border); box-shadow: 0 30px 70px rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255, 255, 255, .045); }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.card-title { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.num { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .7rem; color: var(--faint); letter-spacing: .06em; flex: none; }
+.card-title h3 { margin: 0; color: var(--text); font-size: clamp(1.16rem, 1.55vw, 1.36rem); line-height: 1.15; font-weight: 650; letter-spacing: -.018em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mode-tag { display: inline-flex; align-items: center; gap: 5px; height: 21px; padding: 0 8px; border-radius: 99px; background: var(--card); border: 1px solid var(--border-soft); color: var(--muted); font-size: .6rem; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; white-space: nowrap; flex: none; }
+.mode-tag::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; }
+.file { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--panel-deep); border: 1px solid var(--border-soft); color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .67rem; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vibe { margin: 8px 0 14px; color: var(--muted); font-size: .93rem; line-height: 1.45; }
+
+/* ---------- mini app window ---------- */
+.theme-window { border-radius: 12px; border: 1px solid var(--border-soft); background: var(--bg); overflow: hidden; box-shadow: 0 12px 30px rgba(0, 0, 0, .26); font-size: 10px; line-height: 1.25; min-width: 0; }
+.win-titlebar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; height: 30px; padding: 0 10px; background: var(--panel-deep); border-bottom: 1px solid var(--border-soft); color: var(--muted); }
+.win-menus { display: flex; align-items: center; gap: 11px; color: var(--muted); font-size: 9px; }
+.win-brand { display: flex; align-items: center; gap: 5px; color: var(--text); font-weight: 600; font-size: 9.5px; letter-spacing: .012em; white-space: nowrap; }
+.win-brand .ic { color: var(--accent); font-size: 11px; }
+.win-caption { display: flex; align-items: center; justify-content: flex-end; gap: 9px; color: var(--muted); font-size: 8.5px; }
+
+.workspace { display: grid; grid-template-columns: 124px minmax(0, 1fr) minmax(0, 1.24fr); gap: 2px; background: var(--border-soft); align-items: stretch; }
+.pane { display: flex; flex-direction: column; min-width: 0; background: var(--panel); }
+.pane-head { display: flex; align-items: center; gap: 5px; height: 27px; padding: 0 8px; flex: none; background: var(--panel-deep); border-bottom: 1px solid var(--border-soft); color: var(--muted); font-size: 9.3px; font-weight: 600; letter-spacing: .012em; white-space: nowrap; overflow: hidden; }
+.pane-head .grip { font-size: 10px; color: var(--faint); }
+.pane-head .grow { flex: 1; min-width: 2px; }
+.pane-head .count { display: inline-flex; align-items: center; justify-content: center; height: 15px; min-width: 19px; padding: 0 5px; border-radius: 5px; background: var(--card); color: var(--muted); font-size: 7.2px; font-weight: 600; line-height: 1; flex: none; }
+.pane-body { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 5px; padding: 6px 7px; }
+.scenes-body { gap: 5px; padding: 6px; }
+.playlist-body { gap: 4px; padding: 6px 7px 7px; }
+.library-body { gap: 6px; padding: 7px 8px 7px; }
+
+.scene { padding: 5px 6px 4px; border-radius: 7px; background: var(--card); border: 1px solid var(--border-soft); transition: background .15s ease, border-color .15s ease; }
+.scene:hover { background: var(--card-hover); border-color: var(--border); }
+.scene.live { background: var(--accent-wash); border-color: var(--live-border); }
+.scene-top { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.dot { width: 5px; height: 5px; border-radius: 50%; background: var(--faint); flex: none; display: inline-block; }
+.scene.live .dot { background: var(--accent); }
+.scene-name { flex: 1; min-width: 0; color: var(--text); font-size: 8.75px; font-weight: 600; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scene-sub { padding-left: 9px; margin-top: 1px; color: var(--ink-accent); font-size: 7.4px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scene.empty .scene-sub { color: var(--faint); }
+.live-pill { display: inline-flex; align-items: center; justify-content: center; height: 13px; padding: 0 3.5px; border-radius: 3px; font-size: 6.3px; font-weight: 800; letter-spacing: .055em; line-height: 1; flex: none; white-space: nowrap; }
+.theme-card[data-mode="dark"] .live-pill { background: var(--accent); color: #ffffff; }
+.theme-card[data-mode="light"] .live-pill { background: var(--accent-soft); color: var(--ink-accent); }
+
+.pl-title { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 0 2px; color: var(--text); font-size: 9.6px; font-weight: 600; }
+.pl-title .pl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.onenter { display: flex; align-items: center; gap: 5px; padding: 0 2px 1px; min-width: 0; }
+.onenter-label { color: var(--faint); font-size: 7.5px; white-space: nowrap; }
+.select { display: inline-flex; align-items: center; gap: 3px; height: 16px; min-width: 0; padding: 0 5px; border-radius: 4px; background: var(--field); border: 1px solid var(--border-soft); color: var(--text); font-size: 7.4px; line-height: 1; white-space: nowrap; }
+.select .ic { width: 7px; height: 7px; color: var(--faint); }
+.tracks { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.track { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 23px; padding: 1px 5px; border-radius: 6px; border: 1px solid transparent; transition: background .15s ease; }
+.track:hover { background: var(--hover); }
+.track.selected { background: var(--selected); border-color: var(--ink-accent); }
+.track-cover { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 4px; flex: none; overflow: hidden; color: rgba(255, 255, 255, .92); }
+.track-cover::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 72% 20%, rgba(255, 255, 255, .3), transparent 42%); }
+.track-cover .ic { position: relative; width: 9px; height: 9px; }
+.track-title { flex: 0 1 auto; min-width: 0; color: var(--text); font-size: 8.3px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.duration { flex: none; color: var(--muted); font-size: 7.3px; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.track .duration, .cover-meta .duration { margin-left: auto; }
+.tag { display: inline-flex; align-items: center; justify-content: center; height: 14px; padding: 0 4px; border-radius: 4px; flex: none; font-size: 6.4px; font-weight: 800; letter-spacing: .035em; line-height: 1; white-space: nowrap; }
+.tag.yt { background: var(--chip-red); color: var(--ink-red); }
+.tag.file { background: var(--chip-purple); color: var(--ink-purple); }
+.pane-foot { display: flex; align-items: center; gap: 6px; flex: none; margin-top: auto; padding: 6px 8px 7px; border-top: 1px solid var(--border-soft); }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 8.1px; font-weight: 650; line-height: 1; white-space: nowrap; }
+.btn.primary { background: var(--accent); color: var(--bg); }
+.btn.outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+.btn .ic { width: 9px; height: 9px; }
+.foot-note { margin-left: auto; color: var(--faint); font-size: 7.3px; white-space: nowrap; }
+
+.lib-tools { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.search { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; border-radius: 5px; background: var(--field); border: 1px solid var(--border-soft); color: var(--muted); font-size: 7.4px; line-height: 1; white-space: nowrap; overflow: hidden; }
+.search .ic { width: 8px; height: 8px; color: var(--faint); }
+.mini-pill { display: inline-flex; align-items: center; justify-content: center; height: 19px; padding: 0 6px; border-radius: 5px; background: var(--card); border: 1px solid var(--border-soft); color: var(--muted); font-size: 7.2px; line-height: 1; white-space: nowrap; flex: none; }
+.lib-foot { background: transparent; }
+.accent-chip { background: var(--accent-wash); border-color: var(--live-border); color: var(--ink-accent); font-weight: 600; }
+.covers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; min-width: 0; }
+.cover-card { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 5px; border-radius: 8px; background: var(--card); border: 1px solid transparent; transition: background .16s ease, border-color .16s ease, transform .16s ease; }
+.cover-card:hover { background: var(--card-hover); border-color: var(--border-soft); transform: translateY(-1px); }
+.cover { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 1 / 1; border-radius: 6px; overflow: hidden; color: rgba(255, 255, 255, .93); }
+.cover::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 74% 18%, rgba(255, 255, 255, .32), transparent 38%); }
+.cover .ic { position: relative; width: 18px; height: 18px; opacity: .94; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .26)); }
+.cover-title { min-width: 0; height: 21px; color: var(--text); font-size: 8px; font-weight: 600; line-height: 10.5px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.cover-meta { display: flex; align-items: center; gap: 3px; min-width: 0; margin-top: auto; }
+.cover-meta .duration { font-size: 6.9px; }
+
+.transport { display: flex; flex-direction: column; gap: 5px; padding: 6px 10px 7px; background: var(--panel); border-top: 1px solid var(--border-soft); }
+.seek { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 7.8px; font-variant-numeric: tabular-nums; }
+.seek .tm { flex: none; width: 23px; line-height: 1; }
+.seek .tm.end { text-align: right; }
+.seek-track { position: relative; flex: 1; height: 4px; border-radius: 99px; background: var(--border-soft); }
+.seek-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 38%; border-radius: 99px; background: var(--accent); }
+.seek-knob { position: absolute; right: -4px; top: 50%; width: 8px; height: 8px; border-radius: 50%; background: var(--text); border: 2px solid var(--accent); transform: translateY(-50%); }
+.t-main { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 8px; }
+.now { min-width: 0; }
+.now-title { color: var(--text); font-size: 9.3px; font-weight: 600; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.now-sub { margin-top: 1px; color: var(--muted); font-size: 7.6px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t-controls { display: flex; align-items: center; gap: 5px; }
+.tbtn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; color: var(--text); }
+.tbtn .ic { width: 11px; height: 11px; }
+.tbtn.play { width: 32px; height: 32px; background: var(--text); color: var(--bg); }
+.tbtn.play .ic { width: 12px; height: 12px; }
+.t-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.seg { display: inline-flex; align-items: center; gap: 1px; flex: none; padding: 2px; border-radius: 6px; background: var(--panel-deep); }
+.seg-on { padding: 2px 6px; border-radius: 4px; background: var(--sel-fill); color: var(--sel-ink); font-size: 7.3px; font-weight: 700; line-height: 1.3; white-space: nowrap; }
+.seg-off { padding: 2px 5px; color: var(--muted); font-size: 7.3px; line-height: 1.3; white-space: nowrap; }
+.vol { display: flex; align-items: center; gap: 4px; flex: none; }
+.vol .ic { width: 11px; height: 11px; color: var(--muted); }
+.vol-track { position: relative; display: block; width: 30px; height: 4px; border-radius: 99px; background: var(--border-soft); overflow: hidden; }
+.vol-fill { position: absolute; top: 0; bottom: 0; left: 0; width: 72%; border-radius: 99px; background: var(--accent); }
+.vol-num { width: 20px; flex: none; color: var(--muted); font-size: 7.3px; text-align: right; font-variant-numeric: tabular-nums; }
+.statusbar { display: flex; align-items: center; gap: 9px; height: 23px; padding: 0 10px; overflow: hidden; background: var(--panel-deep); border-top: 1px solid var(--border-soft); color: var(--muted); font-size: 7.2px; line-height: 1; white-space: nowrap; }
+.status-item { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.statusbar .dot { background: var(--accent); }
+.status-spacer { flex: 1; min-width: 4px; }
+.ticker { min-width: 0; max-width: 168px; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
+
+.swatches { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 7px 7px; margin-top: 13px; }
+.swatch { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.swatch-chip { display: block; height: 17px; border-radius: 5px; box-shadow: inset 0 0 0 1px var(--border-soft); }
+.swatch-tok { overflow: hidden; color: var(--muted); font-size: 7.9px; line-height: 1.15; white-space: nowrap; text-overflow: ellipsis; }
+.swatch-hex { overflow: hidden; color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 7.6px; line-height: 1.15; white-space: nowrap; text-overflow: ellipsis; letter-spacing: -.01em; }
+
+/* ---------- built into the app strip ---------- */
+.builtin { padding-top: clamp(34px, 4vw, 52px); scroll-margin-top: 70px; }
+.builtin-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.builtin-item { min-width: 0; display: flex; flex-direction: column; gap: 7px; padding: 14px 16px 15px; border: 1px solid var(--page-border); border-radius: 14px; background: linear-gradient(160deg, rgba(23, 31, 43, .92), rgba(15, 20, 28, .9)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035); }
+.builtin-swatch { display: flex; align-items: center; gap: 6px; }
+.builtin-chip { width: 36px; height: 16px; border-radius: 5px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16); }
+.builtin-dot { width: 9px; height: 9px; border-radius: 50%; box-shadow: 0 0 0 1px rgba(255, 255, 255, .18); }
+.builtin-title { margin: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: var(--page-text); font-size: .98rem; line-height: 1.2; font-weight: 650; letter-spacing: -.01em; }
+.builtin-mode { display: inline-flex; align-items: center; height: 19px; padding: 0 7px; border-radius: 99px; border: 1px solid var(--page-border); background: var(--page-panel); color: var(--page-muted); font-size: .64rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.builtin-item p { margin: 0; color: var(--page-muted); font-size: .84rem; line-height: 1.5; }
+.builtin-where { margin-top: auto; padding-top: 2px; color: var(--page-accent); font-size: .72rem; font-weight: 650; letter-spacing: .02em; }
+
+/* ---------- install / notes ---------- */
+.install { padding-top: clamp(48px, 5vw, 68px); margin-top: clamp(40px, 5vw, 62px); border-top: 1px solid rgba(255, 255, 255, .08); scroll-margin-top: 70px; }
+.install-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+.install-card { position: relative; display: flex; flex-direction: column; min-width: 0; padding: 22px 22px 22px; border: 1px solid var(--page-border); border-radius: 16px; background: linear-gradient(160deg, rgba(23, 31, 43, .92), rgba(15, 20, 28, .9)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035); }
+.step { display: inline-flex; align-items: center; justify-content: center; align-self: flex-start; height: 24px; padding: 0 9px; border-radius: 99px; border: 1px solid rgba(140, 194, 255, .3); background: rgba(140, 194, 255, .1); color: var(--page-accent); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .72rem; font-weight: 700; letter-spacing: .04em; }
+.install-card h3 { margin: 15px 0 8px; font-size: 1.1rem; line-height: 1.25; font-weight: 650; letter-spacing: -.015em; }
+.install-card p { margin: 0; color: var(--page-muted); font-size: .9rem; line-height: 1.62; }
+.install-card p + p { margin-top: 10px; }
+.install-card strong { color: var(--page-text); font-weight: 650; }
+.install-card code { padding: 1px 5px; border-radius: 5px; background: rgba(0, 0, 0, .28); border: 1px solid rgba(255, 255, 255, .07); color: #cfe2ff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .82em; white-space: nowrap; }
+.code-block, .cmd { margin-top: 16px; padding: 12px 14px; border-radius: 10px; background: rgba(6, 9, 13, .72); border: 1px solid rgba(255, 255, 255, .07); color: #c8d7ec; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8rem; line-height: 1.65; overflow-x: auto; white-space: pre; }
+.code-block { margin-top: auto; }
+.cmd { margin-top: 14px; color: #cfe2ff; white-space: nowrap; }
+.install-card .code-block { margin-top: 18px; }
+.check-list { list-style: none; margin: 13px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.check-list li { display: flex; gap: 8px; align-items: flex-start; color: var(--page-muted); font-size: .86rem; line-height: 1.5; }
+.check-list .ic { margin-top: .2em; width: 13px; height: 13px; color: #8fd6b1; }
+.install-foot { margin-top: 16px; padding-top: 14px; border-top: 1px solid rgba(255, 255, 255, .07); color: var(--page-faint); font-size: .8rem; line-height: 1.55; }
+.page-footer { display: flex; justify-content: space-between; align-items: center; gap: 16px 30px; flex-wrap: wrap; max-width: 1480px; margin: 0 auto; padding: 22px clamp(18px, 4vw, 56px) 34px; border-top: 1px solid rgba(255, 255, 255, .07); color: var(--page-faint); font-size: .8rem; }
+.page-footer strong { color: var(--page-muted); font-weight: 600; }
+
+@media (max-width: 1180px) {
+  .grid { grid-template-columns: 1fr; }
+  .theme-card { max-width: 820px; width: 100%; margin: 0 auto; }
+  .install-grid { grid-template-columns: 1fr; }
+  .builtin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .site-links a { padding: 5px 7px; font-size: .77rem; }
+  .site-links a[href="#install"] { display: none; }
+  .hero { padding-top: 38px; }
+  .stats { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat { padding: 12px 13px 13px; }
+  .builtin-grid { grid-template-columns: 1fr; }
+  .theme-card { padding: 14px 12px 12px; border-radius: 15px; }
+  .file { display: none; }
+  .theme-card { overflow-x: auto; }
+  .theme-window, .swatches { min-width: 560px; }
+  .swatches { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  .win-menus span:nth-child(2) { display: none; }
+  .ticker { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; }
+}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true" focusable="false"><symbol id="i-music" viewBox="0 0 16 16"><path d="M6.2 11.6V4l6-1.2v7.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><circle cx="4.6" cy="11.8" r="1.7" fill="currentColor"/><circle cx="10.6" cy="10.4" r="1.7" fill="currentColor"/></symbol><symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3.3v9.4l7.4-4.7z" fill="currentColor"/></symbol><symbol id="i-pause" viewBox="0 0 16 16"><rect x="4.2" y="3.4" width="2.6" height="9.2" rx=".7" fill="currentColor"/><rect x="9.2" y="3.4" width="2.6" height="9.2" rx=".7" fill="currentColor"/></symbol><symbol id="i-prev" viewBox="0 0 16 16"><path d="M4 3.6v8.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M12.6 3.5v9L6.4 8z" fill="currentColor"/></symbol><symbol id="i-next" viewBox="0 0 16 16"><path d="M12 3.6v8.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M3.4 3.5v9L9.6 8z" fill="currentColor"/></symbol><symbol id="i-stop" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.3" fill="currentColor"/></symbol><symbol id="i-volume" viewBox="0 0 16 16"><path d="M2.8 6h2.4L8.8 3.4v9.2L5.2 10H2.8z" fill="currentColor"/><path d="M11 5.4a3.3 3.3 0 010 5.2M12.6 3.8a5.6 5.6 0 010 8.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></symbol><symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="3.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10 10l3.2 3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol><symbol id="i-import" viewBox="0 0 16 16"><path d="M8 2.8v7.4M5 7.4l3 3 3-3M2.8 12.6h10.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></symbol><symbol id="i-folder" viewBox="0 0 16 16"><path d="M2.4 4.2h4l1.3 1.5h5.9v6.4a1 1 0 01-1 1H3.4a1 1 0 01-1-1z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol><symbol id="i-grip" viewBox="0 0 16 16"><circle cx="5.5" cy="4" r="1.15" fill="currentColor"/><circle cx="10.5" cy="4" r="1.15" fill="currentColor"/><circle cx="5.5" cy="8" r="1.15" fill="currentColor"/><circle cx="10.5" cy="8" r="1.15" fill="currentColor"/><circle cx="5.5" cy="12" r="1.15" fill="currentColor"/><circle cx="10.5" cy="12" r="1.15" fill="currentColor"/></symbol><symbol id="i-min" viewBox="0 0 16 16"><path d="M3.5 8.5h9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><rect x="2.8" y="2.8" width="10.4" height="10.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/></symbol><symbol id="i-max" viewBox="0 0 16 16"><rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol><symbol id="i-close" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></symbol><symbol id="i-chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol><symbol id="i-check" viewBox="0 0 16 16"><path d="M3.4 8.4l3 3 6.2-6.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol></svg>
+<header class="site-head">
+  <nav class="site-nav" aria-label="Gallery navigation">
+    <a class="site-brand" href="#top"><span class="brand-ball"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span>OMM Theme Gallery</a>
+    <div class="site-links">
+      <a href="#dark-themes">Dark <span>9</span></a>
+      <a href="#light-themes">Light <span>5</span></a>
+      <a href="#install">Install <span>&amp; checks</span></a>
+    </div>
+  </nav>
+  <div class="hero" id="top">
+    <p class="eyebrow">Custom themes for Obs Music Manager</p>
+    <h1>Fourteen moods.<br><span class="grad">One music manager.</span></h1>
+    <p class="lede">A gallery of <strong>14 ready-to-import custom themes</strong> for Obs Music Manager: <strong>9 after-dark palettes</strong> and <strong>5 daylight palettes</strong>, each with 16 carefully tuned colour tokens. Every mockup below is painted from that theme&rsquo;s JSON tokens, so what you see is what the app renders. Six more moods now ship <a href="#built-in" style="color: inherit">built into the app</a>.</p>
+    <div class="stats" aria-label="Collection at a glance">
+      <div class="stat"><span class="stat-num">14</span><span class="stat-label">ready-to-import themes</span></div>
+      <div class="stat"><span class="stat-num">9 + 5</span><span class="stat-label">dark and light palettes</span></div>
+      <div class="stat"><span class="stat-num">16</span><span class="stat-label">tokens in every JSON file</span></div>
+      <div class="stat"><span class="stat-num">4.5:1</span><span class="stat-label">WCAG AA text bar · validator included</span></div>
+    </div>
+    <div class="toc" aria-label="Sections">
+      <a href="#built-in">Now built in <span>6</span></a>
+      <a href="#dark-themes">Dark themes <span>01–09</span></a>
+      <a href="#light-themes">Light themes <span>10–14</span></a>
+      <a href="#install">Install &amp; validation <span>2 min</span></a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="builtin" id="built-in" aria-labelledby="builtin-heading">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Shipped with the app</p>
+        <h2 id="builtin-heading">Now built in <span class="count-badge">6</span></h2>
+      </div>
+      <p class="section-note">Six favourites graduated from this pack into Obs Music Manager as built-in palettes. Find them by name in <strong>Settings → Appearance</strong> &mdash; no file to copy or import &mdash; and since their ids are reserved by the app, they have been removed from the import pack below.</p>
+    </div>
+    <div class="builtin-grid">
+      <article class="builtin-item">
+        <div class="builtin-swatch" aria-hidden="true"><span class="builtin-chip" style="background: linear-gradient(100deg, #19120D 0 55%, #2C2018 55% 100%)"></span><span class="builtin-dot" style="background: #CE8235"></span></div>
+        <h3 class="builtin-title">Ember <span class="builtin-mode">Dark</span></h3>
+        <p>Espresso-brown surfaces and honey-amber light for late-night listening.</p>
+        <span class="builtin-where">Built into Settings → Appearance</span>
+      </article>
+      <article class="builtin-item">
+        <div class="builtin-swatch" aria-hidden="true"><span class="builtin-chip" style="background: linear-gradient(100deg, #0D160E 0 55%, #19271B 55% 100%)"></span><span class="builtin-dot" style="background: #66A351"></span></div>
+        <h3 class="builtin-title">Mosslight <span class="builtin-mode">Dark</span></h3>
+        <p>Damp forest greens and lichen-soft highlights after rain.</p>
+        <span class="builtin-where">Built into Settings → Appearance</span>
+      </article>
+      <article class="builtin-item">
+        <div class="builtin-swatch" aria-hidden="true"><span class="builtin-chip" style="background: linear-gradient(100deg, #0F1416 0 55%, #1B2526 55% 100%)"></span><span class="builtin-dot" style="background: #DB7A43"></span></div>
+        <h3 class="builtin-title">Foundry <span class="builtin-mode">Dark</span></h3>
+        <p>Cool charcoal steel warmed by an ember of copper.</p>
+        <span class="builtin-where">Built into Settings → Appearance</span>
+      </article>
+      <article class="builtin-item">
+        <div class="builtin-swatch" aria-hidden="true"><span class="builtin-chip" style="background: linear-gradient(100deg, #E7F3FE 0 55%, #CBDCEB 55% 100%)"></span><span class="builtin-dot" style="background: #0C5794"></span></div>
+        <h3 class="builtin-title">Nordic Frost <span class="builtin-mode">Light</span></h3>
+        <p>Pale ice-blue air with a clear Nordic navy accent.</p>
+        <span class="builtin-where">Built into Settings → Appearance</span>
+      </article>
+      <article class="builtin-item">
+        <div class="builtin-swatch" aria-hidden="true"><span class="builtin-chip" style="background: linear-gradient(100deg, #F0F3E6 0 55%, #D8DCCA 55% 100%)"></span><span class="builtin-dot" style="background: #1E602E"></span></div>
+        <h3 class="builtin-title">Oatgrass <span class="builtin-mode">Light</span></h3>
+        <p>Quiet sage and oat with a deep forest-green anchor.</p>
+        <span class="builtin-where">Built into Settings → Appearance</span>
+      </article>
+      <article class="builtin-item">
+        <div class="builtin-swatch" aria-hidden="true"><span class="builtin-chip" style="background: linear-gradient(100deg, #F4EEFC 0 55%, #DDD5E9 55% 100%)"></span><span class="builtin-dot" style="background: #5F449B"></span></div>
+        <h3 class="builtin-title">Lavender Haze <span class="builtin-mode">Light</span></h3>
+        <p>Soft lilac air and velvet violet, unhurried and airy.</p>
+        <span class="builtin-where">Built into Settings → Appearance</span>
+      </article>
+    </div>
+  </section>
+
+  <section class="gallery-section" id="dark-themes" aria-labelledby="dark-heading">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">After dark</p>
+        <h2 id="dark-heading">Dark themes <span class="count-badge">9</span></h2>
+      </div>
+      <p class="section-note">Layered, low-glare surfaces with one foot in the studio. Bright, distinct accents keep controls and status readable without turning the room neon.</p>
+    </div>
+    <div class="grid">
+  <article class="theme-card" id="theme-tidepool" data-mode="dark" style="--bg: #08151A; --panel: #0D1E23; --panel-deep: #061115; --card: #0F262E; --card-hover: #122D36; --field: #040C0F; --border: #29414A; --border-soft: #1D3036; --text: #E1EDF4; --muted: #9BADB4; --faint: #909EA3; --accent: #32A49B; --accent-soft: #002827; --purple: #8E8ADC; --amber: #D3A150; --red: #DC7375; --ink-accent: #32A49B; --ink-purple: #8E8ADC; --ink-amber: #D3A150; --ink-red: #DC7375; --sel-fill: #32A49B; --sel-ink: #08151A; --accent-wash: #123134; --live-border: #20615F; --selected: #14393B; --hover: #1C2C32; --chip-red: #2E2C30; --chip-purple: #222F41; --chip-amber: #2D332A; --chip-accent: #133336; --cover-1: linear-gradient(140deg, #32A49B 0%, #5B98B8 48%, #061115 118%); --cover-2: linear-gradient(140deg, #D3A150 0%, #D78C61 52%, #061115 118%); --cover-3: linear-gradient(140deg, #8E8ADC 0%, #5B98B8 50%, #061115 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">01</span><h3>Tidepool</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">tidepool.json</code>
+    </header>
+    <p class="vibe">Deep navy water with a calm sea-glass teal accent.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Tidepool dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Tidepool colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#08151A"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#08151A</span></div><div class="swatch"><span class="swatch-chip" style="background:#0D1E23"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#0D1E23</span></div><div class="swatch"><span class="swatch-chip" style="background:#061115"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#061115</span></div><div class="swatch"><span class="swatch-chip" style="background:#0F262E"></span><span class="swatch-tok">card</span><span class="swatch-hex">#0F262E</span></div><div class="swatch"><span class="swatch-chip" style="background:#122D36"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#122D36</span></div><div class="swatch"><span class="swatch-chip" style="background:#040C0F"></span><span class="swatch-tok">field</span><span class="swatch-hex">#040C0F</span></div><div class="swatch"><span class="swatch-chip" style="background:#29414A"></span><span class="swatch-tok">border</span><span class="swatch-hex">#29414A</span></div><div class="swatch"><span class="swatch-chip" style="background:#1D3036"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#1D3036</span></div><div class="swatch"><span class="swatch-chip" style="background:#E1EDF4"></span><span class="swatch-tok">text</span><span class="swatch-hex">#E1EDF4</span></div><div class="swatch"><span class="swatch-chip" style="background:#9BADB4"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#9BADB4</span></div><div class="swatch"><span class="swatch-chip" style="background:#909EA3"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#909EA3</span></div><div class="swatch"><span class="swatch-chip" style="background:#32A49B"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#32A49B</span></div><div class="swatch"><span class="swatch-chip" style="background:#002827"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#002827</span></div><div class="swatch"><span class="swatch-chip" style="background:#8E8ADC"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#8E8ADC</span></div><div class="swatch"><span class="swatch-chip" style="background:#D3A150"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#D3A150</span></div><div class="swatch"><span class="swatch-chip" style="background:#DC7375"></span><span class="swatch-tok">red</span><span class="swatch-hex">#DC7375</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-vesper" data-mode="dark" style="--bg: #11121D; --panel: #181A28; --panel-deep: #0D0E17; --card: #1F2133; --card-hover: #24273C; --field: #090A12; --border: #383B50; --border-soft: #292B3B; --text: #EBEAF5; --muted: #A8A7B7; --faint: #999AA7; --accent: #A483DB; --accent-soft: #251A3A; --purple: #BE7DC1; --amber: #D5A051; --red: #D871A1; --ink-accent: #A483DB; --ink-purple: #BE7DC1; --ink-amber: #D5A051; --ink-red: #D871A1; --sel-fill: #A483DB; --sel-ink: #11121D; --accent-wash: #2C2941; --live-border: #5E4E82; --selected: #342F4C; --hover: #272936; --chip-red: #37283B; --chip-purple: #332A40; --chip-amber: #362F2F; --chip-accent: #2E2B45; --cover-1: linear-gradient(140deg, #A483DB 0%, #B080CF 48%, #0D0E17 118%); --cover-2: linear-gradient(140deg, #D5A051 0%, #D68B75 52%, #0D0E17 118%); --cover-3: linear-gradient(140deg, #BE7DC1 0%, #B080CF 50%, #0D0E17 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">02</span><h3>Vesper</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">vesper.json</code>
+    </header>
+    <p class="vibe">Indigo twilight with an orchid glow for quiet evening sessions.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Vesper dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Vesper colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#11121D"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#11121D</span></div><div class="swatch"><span class="swatch-chip" style="background:#181A28"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#181A28</span></div><div class="swatch"><span class="swatch-chip" style="background:#0D0E17"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#0D0E17</span></div><div class="swatch"><span class="swatch-chip" style="background:#1F2133"></span><span class="swatch-tok">card</span><span class="swatch-hex">#1F2133</span></div><div class="swatch"><span class="swatch-chip" style="background:#24273C"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#24273C</span></div><div class="swatch"><span class="swatch-chip" style="background:#090A12"></span><span class="swatch-tok">field</span><span class="swatch-hex">#090A12</span></div><div class="swatch"><span class="swatch-chip" style="background:#383B50"></span><span class="swatch-tok">border</span><span class="swatch-hex">#383B50</span></div><div class="swatch"><span class="swatch-chip" style="background:#292B3B"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#292B3B</span></div><div class="swatch"><span class="swatch-chip" style="background:#EBEAF5"></span><span class="swatch-tok">text</span><span class="swatch-hex">#EBEAF5</span></div><div class="swatch"><span class="swatch-chip" style="background:#A8A7B7"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#A8A7B7</span></div><div class="swatch"><span class="swatch-chip" style="background:#999AA7"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#999AA7</span></div><div class="swatch"><span class="swatch-chip" style="background:#A483DB"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#A483DB</span></div><div class="swatch"><span class="swatch-chip" style="background:#251A3A"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#251A3A</span></div><div class="swatch"><span class="swatch-chip" style="background:#BE7DC1"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#BE7DC1</span></div><div class="swatch"><span class="swatch-chip" style="background:#D5A051"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#D5A051</span></div><div class="swatch"><span class="swatch-chip" style="background:#D871A1"></span><span class="swatch-tok">red</span><span class="swatch-hex">#D871A1</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-coral-noir" data-mode="dark" style="--bg: #1B0F16; --panel: #25161E; --panel-deep: #160B11; --card: #301B27; --card-hover: #38212E; --field: #10080C; --border: #4C3542; --border-soft: #382630; --text: #F7E7E6; --muted: #B7A4A3; --faint: #A79797; --accent: #E4724F; --accent-soft: #3A1509; --purple: #BF7BC0; --amber: #E19E4E; --red: #DA729F; --ink-accent: #E4724F; --ink-purple: #BF7BC0; --ink-amber: #E19E4E; --ink-red: #DA729F; --sel-fill: #E4724F; --sel-ink: #1B0F16; --accent-wash: #402325; --live-border: #844436; --selected: #4B2828; --hover: #34252C; --chip-red: #422533; --chip-purple: #3E2638; --chip-amber: #432C26; --chip-accent: #442526; --cover-1: linear-gradient(140deg, #E4724F 0%, #D37682 48%, #160B11 118%); --cover-2: linear-gradient(140deg, #E19E4E 0%, #DE8A72 52%, #160B11 118%); --cover-3: linear-gradient(140deg, #BF7BC0 0%, #D37682 50%, #160B11 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">03</span><h3>Coral Noir</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">coral-noir.json</code>
+    </header>
+    <p class="vibe">Sunset coral and berry pink over near-black aubergine.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Coral Noir dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Coral Noir colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#1B0F16"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#1B0F16</span></div><div class="swatch"><span class="swatch-chip" style="background:#25161E"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#25161E</span></div><div class="swatch"><span class="swatch-chip" style="background:#160B11"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#160B11</span></div><div class="swatch"><span class="swatch-chip" style="background:#301B27"></span><span class="swatch-tok">card</span><span class="swatch-hex">#301B27</span></div><div class="swatch"><span class="swatch-chip" style="background:#38212E"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#38212E</span></div><div class="swatch"><span class="swatch-chip" style="background:#10080C"></span><span class="swatch-tok">field</span><span class="swatch-hex">#10080C</span></div><div class="swatch"><span class="swatch-chip" style="background:#4C3542"></span><span class="swatch-tok">border</span><span class="swatch-hex">#4C3542</span></div><div class="swatch"><span class="swatch-chip" style="background:#382630"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#382630</span></div><div class="swatch"><span class="swatch-chip" style="background:#F7E7E6"></span><span class="swatch-tok">text</span><span class="swatch-hex">#F7E7E6</span></div><div class="swatch"><span class="swatch-chip" style="background:#B7A4A3"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#B7A4A3</span></div><div class="swatch"><span class="swatch-chip" style="background:#A79797"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#A79797</span></div><div class="swatch"><span class="swatch-chip" style="background:#E4724F"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#E4724F</span></div><div class="swatch"><span class="swatch-chip" style="background:#3A1509"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#3A1509</span></div><div class="swatch"><span class="swatch-chip" style="background:#BF7BC0"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#BF7BC0</span></div><div class="swatch"><span class="swatch-chip" style="background:#E19E4E"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#E19E4E</span></div><div class="swatch"><span class="swatch-chip" style="background:#DA729F"></span><span class="swatch-tok">red</span><span class="swatch-hex">#DA729F</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-phosphor" data-mode="dark" style="--bg: #0D1610; --panel: #141E17; --panel-deep: #0A110C; --card: #19271D; --card-hover: #1E2D23; --field: #070C09; --border: #324137; --border-soft: #243028; --text: #E7EEE0; --muted: #A2AD9E; --faint: #959F92; --accent: #5BA54B; --accent-soft: #0C260E; --purple: #878CDD; --amber: #DC9E49; --red: #E36F6F; --ink-accent: #5BA54B; --ink-purple: #878CDD; --ink-amber: #DC9E49; --ink-red: #E36F6F; --sel-fill: #5BA54B; --sel-ink: #0D1610; --accent-wash: #1E311E; --live-border: #386231; --selected: #223921; --hover: #232D25; --chip-red: #352B25; --chip-purple: #263037; --chip-amber: #34321F; --chip-accent: #1F341F; --cover-1: linear-gradient(140deg, #5BA54B 0%, #6F9A8D 48%, #0A110C 118%); --cover-2: linear-gradient(140deg, #DC9E49 0%, #DF895A 52%, #0A110C 118%); --cover-3: linear-gradient(140deg, #878CDD 0%, #6F9A8D 50%, #0A110C 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">04</span><h3>Phosphor</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">phosphor.json</code>
+    </header>
+    <p class="vibe">Old-terminal green on ink-black: a softer retro CRT.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Phosphor dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Phosphor colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#0D1610"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#0D1610</span></div><div class="swatch"><span class="swatch-chip" style="background:#141E17"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#141E17</span></div><div class="swatch"><span class="swatch-chip" style="background:#0A110C"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#0A110C</span></div><div class="swatch"><span class="swatch-chip" style="background:#19271D"></span><span class="swatch-tok">card</span><span class="swatch-hex">#19271D</span></div><div class="swatch"><span class="swatch-chip" style="background:#1E2D23"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#1E2D23</span></div><div class="swatch"><span class="swatch-chip" style="background:#070C09"></span><span class="swatch-tok">field</span><span class="swatch-hex">#070C09</span></div><div class="swatch"><span class="swatch-chip" style="background:#324137"></span><span class="swatch-tok">border</span><span class="swatch-hex">#324137</span></div><div class="swatch"><span class="swatch-chip" style="background:#243028"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#243028</span></div><div class="swatch"><span class="swatch-chip" style="background:#E7EEE0"></span><span class="swatch-tok">text</span><span class="swatch-hex">#E7EEE0</span></div><div class="swatch"><span class="swatch-chip" style="background:#A2AD9E"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#A2AD9E</span></div><div class="swatch"><span class="swatch-chip" style="background:#959F92"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#959F92</span></div><div class="swatch"><span class="swatch-chip" style="background:#5BA54B"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#5BA54B</span></div><div class="swatch"><span class="swatch-chip" style="background:#0C260E"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#0C260E</span></div><div class="swatch"><span class="swatch-chip" style="background:#878CDD"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#878CDD</span></div><div class="swatch"><span class="swatch-chip" style="background:#DC9E49"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#DC9E49</span></div><div class="swatch"><span class="swatch-chip" style="background:#E36F6F"></span><span class="swatch-tok">red</span><span class="swatch-hex">#E36F6F</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-bramble" data-mode="dark" style="--bg: #181019; --panel: #201722; --panel-deep: #130C14; --card: #2A1E2D; --card-hover: #312334; --field: #0E090F; --border: #453848; --border-soft: #332835; --text: #F3E7F1; --muted: #B1A5B0; --faint: #A298A2; --accent: #C978B3; --accent-soft: #32162B; --purple: #A388D5; --amber: #D69A57; --red: #DC7292; --ink-accent: #C978B3; --ink-purple: #A388D5; --ink-amber: #D69A57; --ink-red: #DC7292; --sel-fill: #C978B3; --sel-ink: #181019; --accent-wash: #382536; --live-border: #74486A; --selected: #422A3F; --hover: #2F2630; --chip-red: #3E2634; --chip-purple: #35293F; --chip-amber: #3D2C2A; --chip-accent: #3B2739; --cover-1: linear-gradient(140deg, #C978B3 0%, #B87FC2 48%, #130C14 118%); --cover-2: linear-gradient(140deg, #D69A57 0%, #D98872 52%, #130C14 118%); --cover-3: linear-gradient(140deg, #A388D5 0%, #B87FC2 50%, #130C14 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">05</span><h3>Bramble</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">bramble.json</code>
+    </header>
+    <p class="vibe">Dense blackberry plum with dusty mauve and rose hips.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Bramble dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Bramble colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#181019"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#181019</span></div><div class="swatch"><span class="swatch-chip" style="background:#201722"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#201722</span></div><div class="swatch"><span class="swatch-chip" style="background:#130C14"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#130C14</span></div><div class="swatch"><span class="swatch-chip" style="background:#2A1E2D"></span><span class="swatch-tok">card</span><span class="swatch-hex">#2A1E2D</span></div><div class="swatch"><span class="swatch-chip" style="background:#312334"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#312334</span></div><div class="swatch"><span class="swatch-chip" style="background:#0E090F"></span><span class="swatch-tok">field</span><span class="swatch-hex">#0E090F</span></div><div class="swatch"><span class="swatch-chip" style="background:#453848"></span><span class="swatch-tok">border</span><span class="swatch-hex">#453848</span></div><div class="swatch"><span class="swatch-chip" style="background:#332835"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#332835</span></div><div class="swatch"><span class="swatch-chip" style="background:#F3E7F1"></span><span class="swatch-tok">text</span><span class="swatch-hex">#F3E7F1</span></div><div class="swatch"><span class="swatch-chip" style="background:#B1A5B0"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#B1A5B0</span></div><div class="swatch"><span class="swatch-chip" style="background:#A298A2"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#A298A2</span></div><div class="swatch"><span class="swatch-chip" style="background:#C978B3"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#C978B3</span></div><div class="swatch"><span class="swatch-chip" style="background:#32162B"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#32162B</span></div><div class="swatch"><span class="swatch-chip" style="background:#A388D5"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#A388D5</span></div><div class="swatch"><span class="swatch-chip" style="background:#D69A57"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#D69A57</span></div><div class="swatch"><span class="swatch-chip" style="background:#DC7292"></span><span class="swatch-tok">red</span><span class="swatch-hex">#DC7292</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-gilt" data-mode="dark" style="--bg: #0E141D; --panel: #141B27; --panel-deep: #0A0F17; --card: #1A2332; --card-hover: #1E293B; --field: #070B11; --border: #333E4F; --border-soft: #252D3A; --text: #F1EBDE; --muted: #AFA999; --faint: #A19B8D; --accent: #B78C35; --accent-soft: #2D1F01; --purple: #9389DC; --amber: #E19E4E; --red: #DF7278; --ink-accent: #B78C35; --ink-purple: #9389DC; --ink-amber: #E19E4E; --ink-red: #DF7278; --sel-fill: #B78C35; --sel-ink: #0E141D; --accent-wash: #2B2B29; --live-border: #66542E; --selected: #35322A; --hover: #232A34; --chip-red: #342934; --chip-purple: #282D44; --chip-amber: #35302D; --chip-accent: #2E2D29; --cover-1: linear-gradient(140deg, #B78C35 0%, #A78B80 48%, #0A0F17 118%); --cover-2: linear-gradient(140deg, #E19E4E 0%, #E08A61 52%, #0A0F17 118%); --cover-3: linear-gradient(140deg, #9389DC 0%, #A78B80 50%, #0A0F17 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">06</span><h3>Gilt</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">gilt.json</code>
+    </header>
+    <p class="vibe">Midnight navy, champagne gold and a little old-world polish.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Gilt dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Gilt colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#0E141D"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#0E141D</span></div><div class="swatch"><span class="swatch-chip" style="background:#141B27"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#141B27</span></div><div class="swatch"><span class="swatch-chip" style="background:#0A0F17"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#0A0F17</span></div><div class="swatch"><span class="swatch-chip" style="background:#1A2332"></span><span class="swatch-tok">card</span><span class="swatch-hex">#1A2332</span></div><div class="swatch"><span class="swatch-chip" style="background:#1E293B"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#1E293B</span></div><div class="swatch"><span class="swatch-chip" style="background:#070B11"></span><span class="swatch-tok">field</span><span class="swatch-hex">#070B11</span></div><div class="swatch"><span class="swatch-chip" style="background:#333E4F"></span><span class="swatch-tok">border</span><span class="swatch-hex">#333E4F</span></div><div class="swatch"><span class="swatch-chip" style="background:#252D3A"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#252D3A</span></div><div class="swatch"><span class="swatch-chip" style="background:#F1EBDE"></span><span class="swatch-tok">text</span><span class="swatch-hex">#F1EBDE</span></div><div class="swatch"><span class="swatch-chip" style="background:#AFA999"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#AFA999</span></div><div class="swatch"><span class="swatch-chip" style="background:#A19B8D"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#A19B8D</span></div><div class="swatch"><span class="swatch-chip" style="background:#B78C35"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#B78C35</span></div><div class="swatch"><span class="swatch-chip" style="background:#2D1F01"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#2D1F01</span></div><div class="swatch"><span class="swatch-chip" style="background:#9389DC"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#9389DC</span></div><div class="swatch"><span class="swatch-chip" style="background:#E19E4E"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#E19E4E</span></div><div class="swatch"><span class="swatch-chip" style="background:#DF7278"></span><span class="swatch-tok">red</span><span class="swatch-hex">#DF7278</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-glacier" data-mode="dark" style="--bg: #0D141B; --panel: #131C25; --panel-deep: #091015; --card: #18242F; --card-hover: #1C2B38; --field: #070B10; --border: #313F4C; --border-soft: #232E37; --text: #E4EFF5; --muted: #9EABB5; --faint: #929DA6; --accent: #28A1B6; --accent-soft: #00272E; --purple: #8B8CDE; --amber: #D29B54; --red: #D673A1; --ink-accent: #28A1B6; --ink-purple: #8B8CDE; --ink-amber: #D29B54; --ink-red: #D673A1; --sel-fill: #28A1B6; --sel-ink: #0D141B; --accent-wash: #162F39; --live-border: #1E5E6E; --selected: #173742; --hover: #222B34; --chip-red: #322A39; --chip-purple: #262E43; --chip-amber: #32302D; --chip-accent: #16313C; --cover-1: linear-gradient(140deg, #28A1B6 0%, #5598C8 48%, #091015 118%); --cover-2: linear-gradient(140deg, #D29B54 0%, #D48977 52%, #091015 118%); --cover-3: linear-gradient(140deg, #8B8CDE 0%, #5598C8 50%, #091015 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">07</span><h3>Glacier</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">glacier.json</code>
+    </header>
+    <p class="vibe">Frozen slate and icy sky blue, crisp as early morning glass.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Glacier dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Glacier colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#0D141B"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#0D141B</span></div><div class="swatch"><span class="swatch-chip" style="background:#131C25"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#131C25</span></div><div class="swatch"><span class="swatch-chip" style="background:#091015"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#091015</span></div><div class="swatch"><span class="swatch-chip" style="background:#18242F"></span><span class="swatch-tok">card</span><span class="swatch-hex">#18242F</span></div><div class="swatch"><span class="swatch-chip" style="background:#1C2B38"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#1C2B38</span></div><div class="swatch"><span class="swatch-chip" style="background:#070B10"></span><span class="swatch-tok">field</span><span class="swatch-hex">#070B10</span></div><div class="swatch"><span class="swatch-chip" style="background:#313F4C"></span><span class="swatch-tok">border</span><span class="swatch-hex">#313F4C</span></div><div class="swatch"><span class="swatch-chip" style="background:#232E37"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#232E37</span></div><div class="swatch"><span class="swatch-chip" style="background:#E4EFF5"></span><span class="swatch-tok">text</span><span class="swatch-hex">#E4EFF5</span></div><div class="swatch"><span class="swatch-chip" style="background:#9EABB5"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#9EABB5</span></div><div class="swatch"><span class="swatch-chip" style="background:#929DA6"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#929DA6</span></div><div class="swatch"><span class="swatch-chip" style="background:#28A1B6"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#28A1B6</span></div><div class="swatch"><span class="swatch-chip" style="background:#00272E"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#00272E</span></div><div class="swatch"><span class="swatch-chip" style="background:#8B8CDE"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#8B8CDE</span></div><div class="swatch"><span class="swatch-chip" style="background:#D29B54"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#D29B54</span></div><div class="swatch"><span class="swatch-chip" style="background:#D673A1"></span><span class="swatch-tok">red</span><span class="swatch-hex">#D673A1</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-citrine" data-mode="dark" style="--bg: #12150C; --panel: #191D11; --panel-deep: #0E1009; --card: #202516; --card-hover: #262C1A; --field: #0A0C06; --border: #3A402F; --border-soft: #2B2E22; --text: #EFEBDE; --muted: #AAAB9B; --faint: #9C9C8E; --accent: #A69408; --accent-soft: #232000; --purple: #A885D0; --amber: #DE9C4A; --red: #DF736E; --ink-accent: #A69408; --ink-purple: #A885D0; --ink-amber: #DE9C4A; --ink-red: #DF736E; --sel-fill: #A69408; --sel-ink: #12150C; --accent-wash: #2D2E10; --live-border: #60580C; --selected: #35350F; --hover: #282B1F; --chip-red: #392B20; --chip-purple: #302E30; --chip-amber: #39311A; --chip-accent: #303010; --cover-1: linear-gradient(140deg, #A69408 0%, #A78D62 48%, #0E1009 118%); --cover-2: linear-gradient(140deg, #DE9C4A 0%, #DE8A5A 52%, #0E1009 118%); --cover-3: linear-gradient(140deg, #A885D0 0%, #A78D62 50%, #0E1009 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">08</span><h3>Citrine</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">citrine.json</code>
+    </header>
+    <p class="vibe">Dark olive grove lit by sharp citron-yellow highlights.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Citrine dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Citrine colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#12150C"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#12150C</span></div><div class="swatch"><span class="swatch-chip" style="background:#191D11"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#191D11</span></div><div class="swatch"><span class="swatch-chip" style="background:#0E1009"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#0E1009</span></div><div class="swatch"><span class="swatch-chip" style="background:#202516"></span><span class="swatch-tok">card</span><span class="swatch-hex">#202516</span></div><div class="swatch"><span class="swatch-chip" style="background:#262C1A"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#262C1A</span></div><div class="swatch"><span class="swatch-chip" style="background:#0A0C06"></span><span class="swatch-tok">field</span><span class="swatch-hex">#0A0C06</span></div><div class="swatch"><span class="swatch-chip" style="background:#3A402F"></span><span class="swatch-tok">border</span><span class="swatch-hex">#3A402F</span></div><div class="swatch"><span class="swatch-chip" style="background:#2B2E22"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#2B2E22</span></div><div class="swatch"><span class="swatch-chip" style="background:#EFEBDE"></span><span class="swatch-tok">text</span><span class="swatch-hex">#EFEBDE</span></div><div class="swatch"><span class="swatch-chip" style="background:#AAAB9B"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#AAAB9B</span></div><div class="swatch"><span class="swatch-chip" style="background:#9C9C8E"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#9C9C8E</span></div><div class="swatch"><span class="swatch-chip" style="background:#A69408"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#A69408</span></div><div class="swatch"><span class="swatch-chip" style="background:#232000"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#232000</span></div><div class="swatch"><span class="swatch-chip" style="background:#A885D0"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#A885D0</span></div><div class="swatch"><span class="swatch-chip" style="background:#DE9C4A"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#DE9C4A</span></div><div class="swatch"><span class="swatch-chip" style="background:#DF736E"></span><span class="swatch-tok">red</span><span class="swatch-hex">#DF736E</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-garnet" data-mode="dark" style="--bg: #1C0F11; --panel: #261619; --panel-deep: #160B0D; --card: #311C20; --card-hover: #3A2125; --field: #110809; --border: #4E3539; --border-soft: #39272A; --text: #F6E7E5; --muted: #B7A4A4; --faint: #A79797; --accent: #F66366; --accent-soft: #3B1213; --purple: #C57DBA; --amber: #E19B55; --red: #DB73A3; --ink-accent: #F66366; --ink-purple: #C57DBA; --ink-amber: #E19B55; --ink-red: #DB73A3; --sel-fill: #F66366; --sel-ink: #1C0F11; --accent-wash: #432124; --live-border: #8E3C40; --selected: #502528; --hover: #352527; --chip-red: #43252F; --chip-purple: #3F2633; --chip-amber: #442B23; --chip-accent: #472225; --cover-1: linear-gradient(140deg, #F66366 0%, #E06F8C 48%, #160B0D 118%); --cover-2: linear-gradient(140deg, #E19B55 0%, #DE8978 52%, #160B0D 118%); --cover-3: linear-gradient(140deg, #C57DBA 0%, #E06F8C 50%, #160B0D 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">09</span><h3>Garnet</h3><span class="mode-tag">Dark</span></div>
+      <code class="file">garnet.json</code>
+    </header>
+    <p class="vibe">Deep burgundy and jewel-red glow, rich as a garnet stone.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Garnet dark theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Garnet colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#1C0F11"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#1C0F11</span></div><div class="swatch"><span class="swatch-chip" style="background:#261619"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#261619</span></div><div class="swatch"><span class="swatch-chip" style="background:#160B0D"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#160B0D</span></div><div class="swatch"><span class="swatch-chip" style="background:#311C20"></span><span class="swatch-tok">card</span><span class="swatch-hex">#311C20</span></div><div class="swatch"><span class="swatch-chip" style="background:#3A2125"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#3A2125</span></div><div class="swatch"><span class="swatch-chip" style="background:#110809"></span><span class="swatch-tok">field</span><span class="swatch-hex">#110809</span></div><div class="swatch"><span class="swatch-chip" style="background:#4E3539"></span><span class="swatch-tok">border</span><span class="swatch-hex">#4E3539</span></div><div class="swatch"><span class="swatch-chip" style="background:#39272A"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#39272A</span></div><div class="swatch"><span class="swatch-chip" style="background:#F6E7E5"></span><span class="swatch-tok">text</span><span class="swatch-hex">#F6E7E5</span></div><div class="swatch"><span class="swatch-chip" style="background:#B7A4A4"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#B7A4A4</span></div><div class="swatch"><span class="swatch-chip" style="background:#A79797"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#A79797</span></div><div class="swatch"><span class="swatch-chip" style="background:#F66366"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#F66366</span></div><div class="swatch"><span class="swatch-chip" style="background:#3B1213"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#3B1213</span></div><div class="swatch"><span class="swatch-chip" style="background:#C57DBA"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#C57DBA</span></div><div class="swatch"><span class="swatch-chip" style="background:#E19B55"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#E19B55</span></div><div class="swatch"><span class="swatch-chip" style="background:#DB73A3"></span><span class="swatch-tok">red</span><span class="swatch-hex">#DB73A3</span></div></footer>
+  </article></div>
+  </section>
+
+  <section class="gallery-section" id="light-themes" aria-labelledby="light-heading">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Daylight</p>
+        <h2 id="light-heading">Light themes <span class="count-badge">5</span></h2>
+      </div>
+      <p class="section-note">Paper-bright and tinted pastel surfaces with deep ink text and jewel-tone accents. All five are flagged <code>light: true</code>, so the app&rsquo;s fixed dark semantic inks stay readable on every layer.</p>
+    </div>
+    <div class="grid">
+  <article class="theme-card" id="theme-parchment" data-mode="light" style="--bg: #F7F0E4; --panel: #EEE6D9; --panel-deep: #E6DECF; --card: #E2D8C7; --card-hover: #DBD0BD; --field: #EEE6D9; --border: #B1A899; --border-soft: #C5BEB2; --text: #2F241A; --muted: #4E443A; --faint: #584F45; --accent: #82440F; --accent-soft: #F3DBC7; --purple: #7A477D; --amber: #855601; --red: #9C3F3C; --ink-accent: #004C86; --ink-purple: #5A1AB0; --ink-amber: #6F3E00; --ink-red: #9A0A26; --sel-fill: #004C86; --sel-ink: #F7F0E4; --accent-wash: #E1D3C1; --live-border: #B89574; --selected: #DDCCB9; --hover: #E3DBCE; --chip-red: #E1CBC0; --chip-purple: #DBCDCA; --chip-amber: #DDCFB6; --chip-accent: #DDCCB9; --cover-1: linear-gradient(140deg, #82440F 0%, #7E4540 48%, #E6DECF 118%); --cover-2: linear-gradient(140deg, #855601 0%, #8F4C1C 52%, #E6DECF 118%); --cover-3: linear-gradient(140deg, #7A477D 0%, #7E4540 50%, #E6DECF 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">10</span><h3>Parchment</h3><span class="mode-tag">Light</span></div>
+      <code class="file">parchment.json</code>
+    </header>
+    <p class="vibe">Sepia ink, warm paper and a sun-baked umber accent.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Parchment light theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Parchment colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#F7F0E4"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#F7F0E4</span></div><div class="swatch"><span class="swatch-chip" style="background:#EEE6D9"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#EEE6D9</span></div><div class="swatch"><span class="swatch-chip" style="background:#E6DECF"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#E6DECF</span></div><div class="swatch"><span class="swatch-chip" style="background:#E2D8C7"></span><span class="swatch-tok">card</span><span class="swatch-hex">#E2D8C7</span></div><div class="swatch"><span class="swatch-chip" style="background:#DBD0BD"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#DBD0BD</span></div><div class="swatch"><span class="swatch-chip" style="background:#EEE6D9"></span><span class="swatch-tok">field</span><span class="swatch-hex">#EEE6D9</span></div><div class="swatch"><span class="swatch-chip" style="background:#B1A899"></span><span class="swatch-tok">border</span><span class="swatch-hex">#B1A899</span></div><div class="swatch"><span class="swatch-chip" style="background:#C5BEB2"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#C5BEB2</span></div><div class="swatch"><span class="swatch-chip" style="background:#2F241A"></span><span class="swatch-tok">text</span><span class="swatch-hex">#2F241A</span></div><div class="swatch"><span class="swatch-chip" style="background:#4E443A"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#4E443A</span></div><div class="swatch"><span class="swatch-chip" style="background:#584F45"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#584F45</span></div><div class="swatch"><span class="swatch-chip" style="background:#82440F"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#82440F</span></div><div class="swatch"><span class="swatch-chip" style="background:#F3DBC7"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#F3DBC7</span></div><div class="swatch"><span class="swatch-chip" style="background:#7A477D"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#7A477D</span></div><div class="swatch"><span class="swatch-chip" style="background:#855601"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#855601</span></div><div class="swatch"><span class="swatch-chip" style="background:#9C3F3C"></span><span class="swatch-tok">red</span><span class="swatch-hex">#9C3F3C</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-rose-quartz" data-mode="light" style="--bg: #FDECF1; --panel: #F4E2E8; --panel-deep: #EDD9DF; --card: #EAD2DA; --card-hover: #E4CAD2; --field: #F4E2E8; --border: #B7A3AA; --border-soft: #CBBAC0; --text: #32242A; --muted: #524349; --faint: #5B4D52; --accent: #8F345C; --accent-soft: #F6D6E0; --purple: #7B4483; --amber: #954B1E; --red: #A03A4D; --ink-accent: #004C86; --ink-purple: #5A1AB0; --ink-amber: #6F3E00; --ink-red: #9A0A26; --sel-fill: #004C86; --sel-ink: #FDECF1; --accent-wash: #E8CDD7; --live-border: #C28BA2; --selected: #E4C6D2; --hover: #E9D8DE; --chip-red: #E7C7CF; --chip-purple: #E1C9D8; --chip-amber: #E5CAC8; --chip-accent: #E4C6D2; --cover-1: linear-gradient(140deg, #8F345C 0%, #863B6E 48%, #EDD9DF 118%); --cover-2: linear-gradient(140deg, #954B1E 0%, #9A4333 52%, #EDD9DF 118%); --cover-3: linear-gradient(140deg, #7B4483 0%, #863B6E 50%, #EDD9DF 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">11</span><h3>Rose Quartz</h3><span class="mode-tag">Light</span></div>
+      <code class="file">rose-quartz.json</code>
+    </header>
+    <p class="vibe">Blush-pink haze with deep rose-quartz petals.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Rose Quartz light theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Rose Quartz colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#FDECF1"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#FDECF1</span></div><div class="swatch"><span class="swatch-chip" style="background:#F4E2E8"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#F4E2E8</span></div><div class="swatch"><span class="swatch-chip" style="background:#EDD9DF"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#EDD9DF</span></div><div class="swatch"><span class="swatch-chip" style="background:#EAD2DA"></span><span class="swatch-tok">card</span><span class="swatch-hex">#EAD2DA</span></div><div class="swatch"><span class="swatch-chip" style="background:#E4CAD2"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#E4CAD2</span></div><div class="swatch"><span class="swatch-chip" style="background:#F4E2E8"></span><span class="swatch-tok">field</span><span class="swatch-hex">#F4E2E8</span></div><div class="swatch"><span class="swatch-chip" style="background:#B7A3AA"></span><span class="swatch-tok">border</span><span class="swatch-hex">#B7A3AA</span></div><div class="swatch"><span class="swatch-chip" style="background:#CBBAC0"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#CBBAC0</span></div><div class="swatch"><span class="swatch-chip" style="background:#32242A"></span><span class="swatch-tok">text</span><span class="swatch-hex">#32242A</span></div><div class="swatch"><span class="swatch-chip" style="background:#524349"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#524349</span></div><div class="swatch"><span class="swatch-chip" style="background:#5B4D52"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#5B4D52</span></div><div class="swatch"><span class="swatch-chip" style="background:#8F345C"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#8F345C</span></div><div class="swatch"><span class="swatch-chip" style="background:#F6D6E0"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#F6D6E0</span></div><div class="swatch"><span class="swatch-chip" style="background:#7B4483"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#7B4483</span></div><div class="swatch"><span class="swatch-chip" style="background:#954B1E"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#954B1E</span></div><div class="swatch"><span class="swatch-chip" style="background:#A03A4D"></span><span class="swatch-tok">red</span><span class="swatch-hex">#A03A4D</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-dune" data-mode="light" style="--bg: #FCEFDF; --panel: #F4E5D3; --panel-deep: #EDDCC8; --card: #E9D6C0; --card-hover: #E3CEB5; --field: #F4E5D3; --border: #B7A693; --border-soft: #CBBDAD; --text: #30241A; --muted: #514338; --faint: #5A4E43; --accent: #035F5D; --accent-soft: #C6E8E5; --purple: #764784; --amber: #984906; --red: #A33939; --ink-accent: #004C86; --ink-purple: #5A1AB0; --ink-amber: #6F3E00; --ink-red: #9A0A26; --sel-fill: #004C86; --sel-ink: #FCEFDF; --accent-wash: #D7D5C5; --live-border: #7CA298; --selected: #CDD0C0; --hover: #E9DAC9; --chip-red: #E7C9BA; --chip-purple: #E0CCC6; --chip-amber: #E5CCB2; --chip-accent: #CDD0C0; --cover-1: linear-gradient(140deg, #035F5D 0%, #37546F 48%, #EDDCC8 118%); --cover-2: linear-gradient(140deg, #984906 0%, #9D421D 52%, #EDDCC8 118%); --cover-3: linear-gradient(140deg, #764784 0%, #37546F 50%, #EDDCC8 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">12</span><h3>Dune</h3><span class="mode-tag">Light</span></div>
+      <code class="file">dune.json</code>
+    </header>
+    <p class="vibe">Sundrenched sand with a cool desert-oasis teal.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Dune light theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Dune colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#FCEFDF"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#FCEFDF</span></div><div class="swatch"><span class="swatch-chip" style="background:#F4E5D3"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#F4E5D3</span></div><div class="swatch"><span class="swatch-chip" style="background:#EDDCC8"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#EDDCC8</span></div><div class="swatch"><span class="swatch-chip" style="background:#E9D6C0"></span><span class="swatch-tok">card</span><span class="swatch-hex">#E9D6C0</span></div><div class="swatch"><span class="swatch-chip" style="background:#E3CEB5"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#E3CEB5</span></div><div class="swatch"><span class="swatch-chip" style="background:#F4E5D3"></span><span class="swatch-tok">field</span><span class="swatch-hex">#F4E5D3</span></div><div class="swatch"><span class="swatch-chip" style="background:#B7A693"></span><span class="swatch-tok">border</span><span class="swatch-hex">#B7A693</span></div><div class="swatch"><span class="swatch-chip" style="background:#CBBDAD"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#CBBDAD</span></div><div class="swatch"><span class="swatch-chip" style="background:#30241A"></span><span class="swatch-tok">text</span><span class="swatch-hex">#30241A</span></div><div class="swatch"><span class="swatch-chip" style="background:#514338"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#514338</span></div><div class="swatch"><span class="swatch-chip" style="background:#5A4E43"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#5A4E43</span></div><div class="swatch"><span class="swatch-chip" style="background:#035F5D"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#035F5D</span></div><div class="swatch"><span class="swatch-chip" style="background:#C6E8E5"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#C6E8E5</span></div><div class="swatch"><span class="swatch-chip" style="background:#764784"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#764784</span></div><div class="swatch"><span class="swatch-chip" style="background:#984906"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#984906</span></div><div class="swatch"><span class="swatch-chip" style="background:#A33939"></span><span class="swatch-tok">red</span><span class="swatch-hex">#A33939</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-seafoam" data-mode="light" style="--bg: #E4F6F1; --panel: #D9ECE7; --panel-deep: #CFE5DF; --card: #C7E0D9; --card-hover: #BDD9D1; --field: #D9ECE7; --border: #99AFA9; --border-soft: #B2C4BF; --text: #1B2A26; --muted: #3A4A46; --faint: #455450; --accent: #036048; --accent-soft: #CAE8DC; --purple: #664C90; --amber: #8A5310; --red: #9D3C4B; --ink-accent: #004C86; --ink-purple: #5A1AB0; --ink-amber: #6F3E00; --ink-red: #9A0A26; --sel-fill: #004C86; --sel-ink: #E4F6F1; --accent-wash: #BFDBD4; --live-border: #6EA698; --selected: #B7D6CE; --hover: #CFE1DC; --chip-red: #CFD0CE; --chip-purple: #C7D2D9; --chip-amber: #CCD4C5; --chip-accent: #B7D6CE; --cover-1: linear-gradient(140deg, #036048 0%, #305768 48%, #CFE5DF 118%); --cover-2: linear-gradient(140deg, #8A5310 0%, #93492B 52%, #CFE5DF 118%); --cover-3: linear-gradient(140deg, #664C90 0%, #305768 50%, #CFE5DF 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">13</span><h3>Seafoam</h3><span class="mode-tag">Light</span></div>
+      <code class="file">seafoam.json</code>
+    </header>
+    <p class="vibe">Pale mint surf with a fresh sea-green accent.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Seafoam light theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Seafoam colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#E4F6F1"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#E4F6F1</span></div><div class="swatch"><span class="swatch-chip" style="background:#D9ECE7"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#D9ECE7</span></div><div class="swatch"><span class="swatch-chip" style="background:#CFE5DF"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#CFE5DF</span></div><div class="swatch"><span class="swatch-chip" style="background:#C7E0D9"></span><span class="swatch-tok">card</span><span class="swatch-hex">#C7E0D9</span></div><div class="swatch"><span class="swatch-chip" style="background:#BDD9D1"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#BDD9D1</span></div><div class="swatch"><span class="swatch-chip" style="background:#D9ECE7"></span><span class="swatch-tok">field</span><span class="swatch-hex">#D9ECE7</span></div><div class="swatch"><span class="swatch-chip" style="background:#99AFA9"></span><span class="swatch-tok">border</span><span class="swatch-hex">#99AFA9</span></div><div class="swatch"><span class="swatch-chip" style="background:#B2C4BF"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#B2C4BF</span></div><div class="swatch"><span class="swatch-chip" style="background:#1B2A26"></span><span class="swatch-tok">text</span><span class="swatch-hex">#1B2A26</span></div><div class="swatch"><span class="swatch-chip" style="background:#3A4A46"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#3A4A46</span></div><div class="swatch"><span class="swatch-chip" style="background:#455450"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#455450</span></div><div class="swatch"><span class="swatch-chip" style="background:#036048"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#036048</span></div><div class="swatch"><span class="swatch-chip" style="background:#CAE8DC"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#CAE8DC</span></div><div class="swatch"><span class="swatch-chip" style="background:#664C90"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#664C90</span></div><div class="swatch"><span class="swatch-chip" style="background:#8A5310"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#8A5310</span></div><div class="swatch"><span class="swatch-chip" style="background:#9D3C4B"></span><span class="swatch-tok">red</span><span class="swatch-hex">#9D3C4B</span></div></footer>
+  </article>
+  <article class="theme-card" id="theme-apricot" data-mode="light" style="--bg: #FFEDE5; --panel: #F8E2D8; --panel-deep: #F1D9CF; --card: #EED3C7; --card-hover: #E9CABD; --field: #F8E2D8; --border: #BBA499; --border-soft: #CEBBB2; --text: #32221D; --muted: #53423C; --faint: #5C4C47; --accent: #912C15; --accent-soft: #FAD6CE; --purple: #80437C; --amber: #88530C; --red: #A13B3E; --ink-accent: #004C86; --ink-purple: #5A1AB0; --ink-amber: #6F3E00; --ink-red: #9A0A26; --sel-fill: #004C86; --sel-ink: #FFEDE5; --accent-wash: #ECCCC1; --live-border: #C48776; --selected: #E8C5B9; --hover: #EDD7CE; --chip-red: #EAC7BF; --chip-purple: #E5C9C9; --chip-amber: #E6CBB7; --chip-accent: #E8C5B9; --cover-1: linear-gradient(140deg, #912C15 0%, #893643 48%, #F1D9CF 118%); --cover-2: linear-gradient(140deg, #88530C 0%, #934822 52%, #F1D9CF 118%); --cover-3: linear-gradient(140deg, #80437C 0%, #893643 50%, #F1D9CF 118%)">
+    <header class="card-head">
+      <div class="card-title"><span class="num">14</span><h3>Apricot</h3><span class="mode-tag">Light</span></div>
+      <code class="file">apricot.json</code>
+    </header>
+    <p class="vibe">Creamy peach and warm apricot with a burnt coral core.</p>
+    
+    <div class="theme-window" role="img" aria-label="Mini app preview in the Apricot light theme">
+      <div class="win-titlebar">
+        <div class="win-menus"><span>File</span><span>Docks</span></div>
+        <div class="win-brand"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg><span>Obs Music Manager</span></div>
+        <div class="win-caption"><svg class="ic" aria-hidden="true"><use href="#i-min"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-max"></use></svg><svg class="ic" aria-hidden="true"><use href="#i-close"></use></svg></div>
+      </div>
+      <div class="workspace">
+        <aside class="pane scenes">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scenes</span><span class="grow"></span><span class="count">4</span></div>
+          <div class="pane-body scenes-body"><div class="scene live"><div class="scene-top"><span class="dot"></span><span class="scene-name">Just Chatting</span><span class="live-pill">LIVE</span></div><div class="scene-sub">♪ 5 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Lofi Study</span></div><div class="scene-sub">♪ 4 tracks</div></div><div class="scene"><div class="scene-top"><span class="dot"></span><span class="scene-name">Game Night</span></div><div class="scene-sub">♪ 3 tracks</div></div><div class="scene empty"><div class="scene-top"><span class="dot"></span><span class="scene-name">Starting Soon</span></div><div class="scene-sub">♪ Empty</div></div></div>
+        </aside>
+        <section class="pane playlist">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Scene Playlist</span><span class="grow"></span><span class="count">5</span></div>
+          <div class="pane-body playlist-body">
+            <div class="pl-title"><span class="pl-name">Just Chatting</span><span class="live-pill">LIVE</span></div>
+            <div class="onenter"><span class="onenter-label">On enter</span><span class="select">Fresh track <svg class="ic" aria-hidden="true"><use href="#i-chev"></use></svg></span></div>
+            <div class="tracks"><div class="track selected"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Midnight Drive</span><span class="duration">3:42</span></div><div class="track"><span class="track-cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Velvet Static</span><span class="duration">4:08</span></div><div class="track"><span class="track-cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag yt">YT</span><span class="track-title">Paper Moons</span><span class="duration">2:56</span></div><div class="track"><span class="track-cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="tag file">FILE</span><span class="track-title">Slow Orbit</span><span class="duration">3:21</span></div></div>
+          </div>
+          <div class="pane-foot"><span class="btn primary">Add selected (2)</span><span class="foot-note">5 tracks</span></div>
+        </section>
+        <section class="pane library selected-pane">
+          <div class="pane-head"><svg class="ic grip" aria-hidden="true"><use href="#i-grip"></use></svg><span>Library</span><span class="grow"></span><span class="count">24</span></div>
+          <div class="pane-body library-body">
+            <div class="lib-tools"><span class="search"><svg class="ic" aria-hidden="true"><use href="#i-search"></use></svg><span>Search library</span></span><span class="mini-pill">All tracks</span></div>
+            <div class="covers"><div class="cover-card"><span class="cover" style="background: var(--cover-1)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Neon Skyline</span><span class="cover-meta"><span class="tag yt">YT</span><span class="duration">3:18</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-2)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Golden Hour</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">4:02</span></span></div><div class="cover-card"><span class="cover" style="background: var(--cover-3)"><svg class="ic" aria-hidden="true"><use href="#i-music"></use></svg></span><span class="cover-title">Glass Garden</span><span class="cover-meta"><span class="tag file">FILE</span><span class="duration">2:47</span></span></div></div>
+          </div>
+          <div class="pane-foot lib-foot"><span class="btn outline"><svg class="ic" aria-hidden="true"><use href="#i-import"></use></svg>Import folder</span><span class="mini-pill accent-chip">Local 18 · YT 6</span></div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="seek">
+          <span class="tm">1:24</span>
+          <div class="seek-track"><div class="seek-fill"><span class="seek-knob"></span></div></div>
+          <span class="tm end">3:42</span>
+        </div>
+        <div class="t-main">
+          <div class="now"><div class="now-title">Midnight Drive</div><div class="now-sub">Scene: Just Chatting</div></div>
+          <div class="t-controls">
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-prev"></use></svg></span>
+            <span class="tbtn play"><svg class="ic" aria-hidden="true"><use href="#i-pause"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-stop"></use></svg></span>
+            <span class="tbtn"><svg class="ic" aria-hidden="true"><use href="#i-next"></use></svg></span>
+          </div>
+          <div class="t-right">
+            <div class="seg"><span class="seg-on">Shuffle</span><span class="seg-off">Ordered</span></div>
+            <div class="vol"><svg class="ic" aria-hidden="true"><use href="#i-volume"></use></svg><span class="vol-track"><span class="vol-fill"></span></span><span class="vol-num">72%</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="statusbar">
+        <span class="status-item"><span class="dot"></span>OBS connected · WebSocket 5.5.0</span>
+        <span class="status-item">Scene: Just Chatting</span>
+        <span class="status-item"><span class="dot"></span>Audio: CABLE Input</span>
+        <span class="status-spacer"></span>
+        <span class="ticker">Last log: Playing “Midnight Drive”</span>
+      </div>
+    </div>
+    <footer class="swatches" aria-label="Apricot colour tokens"><div class="swatch"><span class="swatch-chip" style="background:#FFEDE5"></span><span class="swatch-tok">bg</span><span class="swatch-hex">#FFEDE5</span></div><div class="swatch"><span class="swatch-chip" style="background:#F8E2D8"></span><span class="swatch-tok">panel</span><span class="swatch-hex">#F8E2D8</span></div><div class="swatch"><span class="swatch-chip" style="background:#F1D9CF"></span><span class="swatch-tok">panel_deep</span><span class="swatch-hex">#F1D9CF</span></div><div class="swatch"><span class="swatch-chip" style="background:#EED3C7"></span><span class="swatch-tok">card</span><span class="swatch-hex">#EED3C7</span></div><div class="swatch"><span class="swatch-chip" style="background:#E9CABD"></span><span class="swatch-tok">card_hover</span><span class="swatch-hex">#E9CABD</span></div><div class="swatch"><span class="swatch-chip" style="background:#F8E2D8"></span><span class="swatch-tok">field</span><span class="swatch-hex">#F8E2D8</span></div><div class="swatch"><span class="swatch-chip" style="background:#BBA499"></span><span class="swatch-tok">border</span><span class="swatch-hex">#BBA499</span></div><div class="swatch"><span class="swatch-chip" style="background:#CEBBB2"></span><span class="swatch-tok">border_soft</span><span class="swatch-hex">#CEBBB2</span></div><div class="swatch"><span class="swatch-chip" style="background:#32221D"></span><span class="swatch-tok">text</span><span class="swatch-hex">#32221D</span></div><div class="swatch"><span class="swatch-chip" style="background:#53423C"></span><span class="swatch-tok">muted</span><span class="swatch-hex">#53423C</span></div><div class="swatch"><span class="swatch-chip" style="background:#5C4C47"></span><span class="swatch-tok">faint</span><span class="swatch-hex">#5C4C47</span></div><div class="swatch"><span class="swatch-chip" style="background:#912C15"></span><span class="swatch-tok">accent</span><span class="swatch-hex">#912C15</span></div><div class="swatch"><span class="swatch-chip" style="background:#FAD6CE"></span><span class="swatch-tok">accent_soft</span><span class="swatch-hex">#FAD6CE</span></div><div class="swatch"><span class="swatch-chip" style="background:#80437C"></span><span class="swatch-tok">purple</span><span class="swatch-hex">#80437C</span></div><div class="swatch"><span class="swatch-chip" style="background:#88530C"></span><span class="swatch-tok">amber</span><span class="swatch-hex">#88530C</span></div><div class="swatch"><span class="swatch-chip" style="background:#A13B3E"></span><span class="swatch-tok">red</span><span class="swatch-hex">#A13B3E</span></div></footer>
+  </article></div>
+  </section>
+
+  <section class="install" id="install" aria-labelledby="install-heading">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Getting started</p>
+        <h2 id="install-heading">Install a theme</h2>
+      </div>
+      <p class="section-note">The 14 themes on this page are custom imports. They sit alongside the built-in palettes &mdash; Graphite, Macchiato, Mocha, Frappe and Latte, plus Ember, Mosslight, Foundry, Nordic Frost, Oatgrass and Lavender Haze above. Nothing is bundled or overwritten; you choose when to add one.</p>
+    </div>
+    <div class="install-grid">
+      <article class="install-card">
+        <span class="step">01 · copy</span>
+        <h3>Drop the JSON in <code>config/themes/</code></h3>
+        <p>Copy any file from <code>themes/</code> into the <code>themes</code> folder inside Obs Music Manager&rsquo;s config directory. By default that is <code>config/themes/</code> beside <code>obs-music-manager.exe</code>; if you use <code>OMM_CONFIG_DIR</code>, put it there instead.</p>
+        <p>Then open <strong>Settings → Appearance</strong> and click <strong>Reload</strong>. The new theme appears in the theme cards and under <strong>Custom themes</strong>.</p>
+        <div class="code-block">config/themes/
+├─ tidepool.json
+├─ vesper.json
+└─ … 12 more</div>
+      </article>
+      <article class="install-card">
+        <span class="step">02 · import</span>
+        <h3>Or use <code>Import theme…</code></h3>
+        <p>In <strong>Settings → Appearance</strong>, click <strong>Import theme…</strong> and pick a JSON file. The app validates it, stores it as <code>config/themes/&lt;id&gt;.json</code> with the id taken from the file name, trims the display name, and selects nothing else for you.</p>
+        <p>Click a theme card to apply it immediately. To remove one later, use the trash button in the <strong>Custom themes</strong> list; the confirmation dialog protects you from accidents.</p>
+        <p>Want something new? The in-app <strong>theme maker</strong> in Settings → Appearance lets you create and edit custom themes without hand-editing JSON.</p>
+        <div class="code-block">Settings → Appearance
+Import theme…  ·  Theme maker  ·  Reload
+Custom themes
+  Tidepool  ·  Vesper  ·  …</div>
+      </article>
+      <article class="install-card validation-card">
+        <span class="step">03 · verified</span>
+        <h3>Checked before you import</h3>
+        <p><code>themes/validate_themes.py</code> parses all 14 files with Python&rsquo;s standard library and checks schema, ids, file size limits and WCAG contrast ratios.</p>
+        <ul class="check-list">
+          <li><svg class="ic" aria-hidden="true"><use href="#i-check"></use></svg><span><strong>App bar mirrored:</strong> <code>muted</code> and <code>faint</code> ≥ 4.5:1 on all five text surfaces; <code>text &gt; muted &gt; faint</code> hierarchy.</span></li>
+          <li><svg class="ic" aria-hidden="true"><use href="#i-check"></use></svg><span><strong>Text &amp; buttons:</strong> <code>text</code> ≥ 7:1 on every surface; <code>bg</code> against <code>accent</code> ≥ 4.5:1 for button labels.</span></li>
+          <li><svg class="ic" aria-hidden="true"><use href="#i-check"></use></svg><span><strong>Inks &amp; tints:</strong> light fixed semantic inks ≥ 4.5:1; dark semantic inks ≥ 4.5:1; callout tints and borders checked too.</span></li>
+        </ul>
+        <div class="cmd">python themes/validate_themes.py</div>
+        <div class="install-foot">All 14 themes pass with zero warnings. Run the script after editing any token to see the per-theme minimum ratios.</div>
+      </article>
+    </div>
+  </section>
+</main>
+
+<footer class="page-footer">
+  <span><strong>Obs Music Manager · Custom Theme Gallery</strong> — 14 importable palettes, 224 tokens, one static HTML file.</span>
+  <span>No external fonts, scripts, images or network requests. Prefer a plain list? See <strong>themes/README.md</strong>.</span>
+</footer>
+</body>
+</html>
