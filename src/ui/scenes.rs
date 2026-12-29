@@ -9,15 +9,19 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use super::theme::{Heights, Pal, Radius, Space};
 use super::widgets::{self, *};
 use super::{
-    mark_pane, panel_header, playlist_for_scene, sync_drafts, AppState, PanelId, Screen,
-    SettingsTab,
+    mark_pane, panel_header, playlist_for_scene, scene_is_excluded, sync_drafts,
+    visible_scene_names, AppState, PanelId, Screen, SettingsTab,
 };
 use rune_kit::ScrollBar as _;
 
 /// Selects a scene for playlist editing and marks the Scenes pane selected. Changing the
 /// selected scene clears any Scene Playlist item selection so it cannot leak into another
-/// scene's playlist (even when both playlists share a track).
+/// scene's playlist (even when both playlists share a track). Excluded scenes are never
+/// selectable from the Scenes panel.
 fn select_scene(s: &mut AppState, name: &str) {
+    if scene_is_excluded(s.settings(), name) {
+        return;
+    }
     if s.selected_scene.as_deref() != Some(name) {
         s.selected_playlist_item = None;
     }
@@ -25,9 +29,46 @@ fn select_scene(s: &mut AppState, name: &str) {
     s.selected_pane = PanelId::Scenes;
 }
 
+/// Centered empty-state card shared by the OBS-offline/no-scenes and all-scenes-excluded
+/// states (keeps the `scenes-empty` / `scenes-open-settings` keys stable).
+fn scenes_empty_state(title: &str, body: String, k: &Kit, p: &Pal) -> El {
+    col()
+        .key("scenes-empty")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(Space::MD)
+        .px(Space::XXL)
+        .child(icon(&widgets::MUSIC, 26.0).color(p.faint))
+        .child(text(title).font(k.ty.ui_medium).color(p.text))
+        .child(
+            text(body)
+                .font(k.ty.small)
+                .color(p.muted)
+                .wrap()
+                .align(Align::Center),
+        )
+        .child(
+            Button::new("Open OBS settings")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&widgets::GEAR)
+                .on_press(|s: &mut AppState| {
+                    s.screen = Screen::Settings;
+                    s.settings_tab = SettingsTab::Obs;
+                    sync_drafts(s);
+                })
+                .build(k)
+                .key("scenes-open-settings"),
+        )
+}
+
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
     let snap = s.snap();
     let obs = &snap.obs;
+    let settings = s.settings();
+    let visible = visible_scene_names(settings, &obs.scenes);
 
     let mut root = col()
         .key("panel-scenes")
@@ -40,7 +81,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
             s,
             PanelId::Scenes,
             "Scenes",
-            Some(format!("{}", obs.scenes.len())),
+            Some(format!("{}", visible.len())),
             k,
             p,
         ));
@@ -80,44 +121,23 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
         } else {
             "Start OBS and enable its WebSocket server (Tools \u{2192} WebSocket Server Settings, port 4455), then connect in Settings \u{2192} OBS."
         };
-        root = root.child(
-            col()
-                .key("scenes-empty")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .center()
-                .gap(Space::MD)
-                .px(Space::XXL)
-                .child(icon(&widgets::MUSIC, 26.0).color(p.faint))
-                .child(text(title).font(k.ty.ui_medium).color(p.text))
-                .child(
-                    text(body)
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .wrap()
-                        .align(Align::Center),
-                )
-                .child(
-                    Button::new("Open OBS settings")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .icon(&widgets::GEAR)
-                        .on_press(|s: &mut AppState| {
-                            s.screen = Screen::Settings;
-                            s.settings_tab = SettingsTab::Obs;
-                            sync_drafts(s);
-                        })
-                        .build(k)
-                        .key("scenes-open-settings"),
-                ),
-        );
+        root = root.child(scenes_empty_state(title, body.to_string(), k, p));
+        return mark_pane(root, PanelId::Scenes);
+    }
+
+    // OBS reported scenes, but every one of them is excluded from the main interface.
+    if visible.is_empty() {
+        root = root.child(scenes_empty_state(
+            "All scenes are excluded",
+            "Every scene OBS reported is excluded: excluded scenes are hidden here, skipped during playback and their source is removed from OBS. Manage exclusions in Settings \u{2192} OBS to bring scenes back.".to_string(),
+            k,
+            p,
+        ));
         return mark_pane(root, PanelId::Scenes);
     }
 
     let q = s.scene_search.text.trim().to_lowercase();
-    let matching: Vec<&String> = obs
-        .scenes
+    let matching: Vec<&String> = visible
         .iter()
         .filter(|sc| q.is_empty() || sc.to_lowercase().contains(&q))
         .collect();
@@ -295,11 +315,14 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
     );
 
     // Playlists for scenes no longer reported by OBS are kept by the core; surface them.
+    // Excluded scenes and their saved playlists live only in Settings → OBS.
     let missing: Vec<String> = snap
         .playlists
         .iter()
         .filter_map(|pl| pl.scene.as_ref())
-        .filter(|sc| !obs.scenes.iter().any(|x| x == *sc))
+        .filter(|sc| {
+            !obs.scenes.iter().any(|x| x == *sc) && !scene_is_excluded(settings, sc.as_str())
+        })
         .cloned()
         .collect();
     if !missing.is_empty() {

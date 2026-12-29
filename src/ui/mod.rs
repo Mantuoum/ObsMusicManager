@@ -1097,25 +1097,90 @@ pub(super) fn apply_theme(s: &mut AppState, name: &str) {
     s.theme_name = name;
 }
 
-fn fix_selected_scene(s: &mut AppState) {
-    let snap = &s.last_snapshot;
-    let valid = s
+/// True when `scene` is excluded from the main interface and automatic source management
+/// (`Settings::source_excluded_scenes`: exact, case-sensitive names, trimmed by normalization).
+fn excluded_contains(excluded: &[String], scene: &str) -> bool {
+    excluded.iter().any(|ex| ex == scene)
+}
+
+/// True when `scene` is excluded (exact, case-sensitive match against the normalized
+/// `source_excluded_scenes` list).
+pub fn scene_is_excluded(settings: &Settings, scene: &str) -> bool {
+    excluded_contains(&settings.source_excluded_scenes, scene)
+}
+
+/// Non-excluded scenes in their original OBS order.
+pub fn visible_scene_names(settings: &Settings, scenes: &[String]) -> Vec<String> {
+    scenes
+        .iter()
+        .filter(|scene| !scene_is_excluded(settings, scene))
+        .cloned()
+        .collect()
+}
+
+/// True when `playlist` belongs to an excluded scene.
+pub fn playlist_is_excluded(settings: &Settings, playlist: &Playlist) -> bool {
+    playlist
+        .scene
+        .as_deref()
+        .is_some_and(|scene| scene_is_excluded(settings, scene))
+}
+
+/// Playlist for the selected scene when that scene is visible (reported and not excluded in
+/// the current or optimistic settings); otherwise `None`.
+pub fn selected_playlist(s: &AppState) -> Option<&Playlist> {
+    let scene = s
         .selected_scene
-        .as_ref()
-        .is_some_and(|sc| snap.obs.scenes.iter().any(|x| x == sc));
-    if !valid {
-        let next = snap
-            .obs
-            .current_scene
-            .clone()
-            .filter(|c| snap.obs.scenes.iter().any(|x| x == c))
-            .or_else(|| snap.obs.scenes.first().cloned());
-        if s.selected_scene != next {
-            s.selected_scene = next;
-            // A selection belongs to the playlist of the scene it was made in; never carry it
-            // across a snapshot/auto-driven scene change.
-            s.selected_playlist_item = None;
-        }
+        .as_deref()
+        .filter(|scene| !scene_is_excluded(s.settings(), scene))?;
+    playlist_for_scene(s.snap(), Some(scene))
+}
+
+/// Pure selection rule behind [`fix_selected_scene`]: keep `selected` when it is a reported,
+/// non-excluded scene; else fall back to `current` when reported and not excluded; else the
+/// first non-excluded scene in OBS order; else `None`.
+fn valid_selected_scene(
+    selected: Option<&str>,
+    scenes: &[String],
+    current: Option<&str>,
+    excluded: &[String],
+) -> Option<String> {
+    let visible = |scene: &str| {
+        scenes.iter().any(|x| x.as_str() == scene) && !excluded_contains(excluded, scene)
+    };
+    if let Some(sel) = selected.filter(|scene| visible(scene)) {
+        return Some(sel.to_string());
+    }
+    if let Some(cur) = current.filter(|scene| visible(scene)) {
+        return Some(cur.to_string());
+    }
+    scenes
+        .iter()
+        .find(|scene| !excluded_contains(excluded, scene.as_str()))
+        .cloned()
+}
+
+/// Keeps `selected_scene` on a visible, non-excluded OBS scene (using the optimistic settings
+/// overlay so a just-toggled exclusion applies at once), clearing `selected_playlist_item`
+/// whenever the selection changes. Returns true when it changed.
+fn fix_selected_scene(s: &mut AppState) -> bool {
+    let next = {
+        let snap = &s.last_snapshot;
+        valid_selected_scene(
+            s.selected_scene.as_deref(),
+            &snap.obs.scenes,
+            snap.obs.current_scene.as_deref(),
+            &s.settings().source_excluded_scenes,
+        )
+    };
+    if s.selected_scene != next {
+        s.selected_scene = next;
+        // A selection belongs to the playlist of the scene it was made in; never carry it
+        // across a snapshot/auto-driven scene change.
+        s.selected_playlist_item = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -1275,10 +1340,29 @@ pub fn playlist_by_id(snap: &Snapshot, id: PlaylistId) -> Option<&Playlist> {
     snap.playlists.iter().find(|p| p.id == id)
 }
 
-/// The playlist currently driving playback (or bound to the live scene when stopped).
+/// The playlist currently driving playback (or bound to the live scene when stopped),
+/// ignoring excluded scenes. Uses the snapshot's saved settings; the UI passes its optimistic
+/// overlay through [`active_playlist_id_excluding`].
 pub fn active_playlist_id(snap: &Snapshot) -> Option<PlaylistId> {
-    snap.playback.playlist_id.or_else(|| {
+    active_playlist_id_excluding(snap, &snap.settings.source_excluded_scenes)
+}
+
+/// Like [`active_playlist_id`], with an explicit exclusion list. A playback playlist whose
+/// scene is excluded is not treated as active, and the stopped fallback skips an excluded
+/// current scene.
+pub fn active_playlist_id_excluding(snap: &Snapshot, excluded: &[String]) -> Option<PlaylistId> {
+    let playback = snap.playback.playlist_id.filter(|id| {
+        playlist_by_id(snap, *id).is_none_or(|pl| {
+            !pl.scene
+                .as_deref()
+                .is_some_and(|scene| excluded_contains(excluded, scene))
+        })
+    });
+    playback.or_else(|| {
         let scene = snap.obs.current_scene.as_deref()?;
+        if excluded_contains(excluded, scene) {
+            return None;
+        }
         playlist_for_scene(snap, Some(scene)).map(|p| p.id)
     })
 }
@@ -1714,6 +1798,12 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    // Keep the selected scene visible against the latest snapshot and optimistic exclusions
+    // (e.g. toggling an exclusion in Settings hides that scene at once).
+    if fix_selected_scene(s) {
+        changed = true;
+    }
+
     // The theme maker draft is kept when leaving the tab or screen (Cancel / Save /
     // discarding the draft are the only ways to end it). Blur its text fields while it is
     // off screen so an unmounted focused field never blocks plain shortcuts on return.
@@ -1823,10 +1913,10 @@ fn wanted_cover_ids(
 }
 
 /// Item ids of the selected scene's playlist that still exist in the library (missing tracks
-/// have no cover to load).
+/// have no cover to load). Hidden when the selected scene is excluded.
 fn cover_playlist_items(s: &AppState) -> Vec<TrackId> {
     let snap = &s.last_snapshot;
-    playlist_for_scene(snap, s.selected_scene.as_deref())
+    selected_playlist(s)
         .map(|pl| {
             pl.items
                 .iter()
@@ -2199,7 +2289,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.selected_pane,
             &s.library_selection,
             s.selected_playlist_item,
-            playlist_for_scene(s.snap(), s.selected_scene.as_deref()),
+            selected_playlist(s),
         );
         if let Some(action) = action {
             match action {
@@ -3608,6 +3698,130 @@ mod tests {
             st.output_device_name.clear();
         });
         assert!(cleared.output_device_selected);
+    }
+
+    #[test]
+    fn visible_scenes_keep_obs_order_and_drop_exact_excluded_names() {
+        let scenes: Vec<String> = ["Scene 1", "Scene 2", "scene 2", "Scene 3"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let settings = Settings {
+            source_excluded_scenes: vec!["Scene 2".into()],
+            ..Settings::default()
+        };
+        assert_eq!(
+            visible_scene_names(&settings, &scenes),
+            vec![
+                "Scene 1".to_string(),
+                "scene 2".to_string(),
+                "Scene 3".to_string()
+            ]
+        );
+        // Exclusion is exact/case-sensitive; unknown names change nothing.
+        assert_eq!(visible_scene_names(&Settings::default(), &scenes), scenes);
+        let unknown = Settings {
+            source_excluded_scenes: vec!["Not a scene".into()],
+            ..Settings::default()
+        };
+        assert_eq!(visible_scene_names(&unknown, &scenes), scenes);
+    }
+
+    #[test]
+    fn selected_scene_falls_back_past_excluded_or_missing_scenes() {
+        let scenes: Vec<String> = ["Scene 1", "Scene 2", "Scene 3"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let excluded = vec!["Scene 2".to_string()];
+        // A valid visible selection stays even when the live scene differs.
+        assert_eq!(
+            valid_selected_scene(Some("Scene 3"), &scenes, Some("Scene 1"), &excluded),
+            Some("Scene 3".to_string())
+        );
+        // An excluded selection falls back to the current scene when it is visible.
+        assert_eq!(
+            valid_selected_scene(Some("Scene 2"), &scenes, Some("Scene 1"), &excluded),
+            Some("Scene 1".to_string())
+        );
+        // An excluded current scene falls back to the first visible scene in OBS order.
+        assert_eq!(
+            valid_selected_scene(Some("Scene 2"), &scenes, Some("Scene 2"), &excluded),
+            Some("Scene 1".to_string())
+        );
+        // Missing selections and current scenes are treated as invalid.
+        assert_eq!(
+            valid_selected_scene(Some("Gone"), &scenes, Some("Scene 2"), &excluded),
+            Some("Scene 1".to_string())
+        );
+        assert_eq!(
+            valid_selected_scene(None, &scenes, Some("Gone"), &excluded),
+            Some("Scene 1".to_string())
+        );
+        // Nothing selectable -> None (all scenes excluded, or no scenes reported).
+        assert_eq!(
+            valid_selected_scene(
+                Some("Scene 1"),
+                &scenes,
+                Some("Scene 1"),
+                &["Scene 1".into(), "Scene 2".into(), "Scene 3".into()]
+            ),
+            None
+        );
+        assert_eq!(valid_selected_scene(None, &[], Some("Scene 1"), &[]), None);
+    }
+
+    fn test_playlist(id: PlaylistId, scene: &str) -> Playlist {
+        Playlist {
+            id,
+            name: scene.to_string(),
+            scene: Some(scene.to_string()),
+            mode: Default::default(),
+            on_enter: Default::default(),
+            items: Vec::new(),
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn active_playlist_ignores_excluded_scenes() {
+        let mut snap = Snapshot {
+            playlists: vec![test_playlist(1, "Scene 1"), test_playlist(2, "Scene 2")],
+            ..Snapshot::default()
+        };
+        snap.obs.scenes = vec!["Scene 1".into(), "Scene 2".into()];
+        snap.obs.current_scene = Some("Scene 1".into());
+
+        // Playing playlist 1 is active; stopping falls back to the live scene's playlist.
+        snap.playback.playlist_id = Some(1);
+        assert_eq!(active_playlist_id(&snap), Some(1));
+        snap.playback.playlist_id = None;
+        assert_eq!(active_playlist_id(&snap), Some(1));
+
+        // An excluded playing playlist is not active; the fallback skips the excluded
+        // current scene (None) but resolves a visible current scene's playlist.
+        let excluded_scene1 = vec!["Scene 1".to_string()];
+        snap.playback.playlist_id = Some(1);
+        assert_eq!(active_playlist_id_excluding(&snap, &excluded_scene1), None);
+        snap.obs.current_scene = Some("Scene 2".into());
+        assert_eq!(
+            active_playlist_id_excluding(&snap, &excluded_scene1),
+            Some(2)
+        );
+
+        // A stopped fallback on an excluded current scene yields no active playlist.
+        snap.playback.playlist_id = None;
+        snap.obs.current_scene = Some("Scene 1".into());
+        assert_eq!(active_playlist_id_excluding(&snap, &excluded_scene1), None);
+
+        // The snapshot-settings wrapper honors saved exclusions too.
+        snap.settings.source_excluded_scenes = vec!["Scene 1".into()];
+        assert_eq!(active_playlist_id(&snap), None);
+        snap.playback.playlist_id = Some(1);
+        assert_eq!(active_playlist_id(&snap), None);
+        // A non-excluded playback playlist still wins over an excluded current scene.
+        snap.playback.playlist_id = Some(2);
+        assert_eq!(active_playlist_id(&snap), Some(2));
     }
 
     #[test]

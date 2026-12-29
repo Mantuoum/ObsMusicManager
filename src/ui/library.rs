@@ -17,12 +17,23 @@ use super::theme::{Heights, ItemMetrics, Pal, Radius, Space, Widths};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
 use super::{
-    note_cover_visible, panel_header, playlist_for_scene, toast_error, toast_info, toast_warn,
-    toggle_select, AppState, Confirm, CoverPanel, LibraryFilter, PanelId,
+    note_cover_visible, panel_header, playlist_is_excluded, selected_playlist, toast_error,
+    toast_info, toast_warn, toggle_select, AppState, Confirm, CoverPanel, LibraryFilter, PanelId,
 };
-use crate::api::{Command, Group, GroupId, ItemView, PlayState, PreviewView, Track, TrackId};
+use crate::api::{
+    Command, Group, GroupId, ItemView, PlayState, Playlist, PreviewView, Settings, Track, TrackId,
+};
 use crate::core::library::SUPPORTED_EXTENSIONS;
 use rune_kit::ScrollBar as _;
+
+/// Playlists offered in the Library's "Add to…" menu: every saved playlist whose scene is
+/// not excluded (excluded scenes stay out of the main interface).
+fn add_menu_playlists<'a>(settings: &Settings, playlists: &'a [Playlist]) -> Vec<&'a Playlist> {
+    playlists
+        .iter()
+        .filter(|pl| !playlist_is_excluded(settings, pl))
+        .collect()
+}
 
 /// Payload of an in-app drag from the Library panel (a track row/card or the current
 /// selection) so the Scene Playlist panel can add those tracks on drop.
@@ -329,8 +340,7 @@ pub(super) fn a11y_playing_label(title: &str, playing: bool) -> String {
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let snap = s.snap();
     let lib = &snap.library;
-    let selected_scene = s.selected_scene.clone();
-    let scene_pl = playlist_for_scene(snap, selected_scene.as_deref());
+    let scene_pl = selected_playlist(s);
     let box_view = s.settings().library_view == ItemView::Box;
     let m = ItemMetrics::new(s.settings().item_scale.factor());
     let ctx = ItemCtx { k, p, m: &m };
@@ -744,10 +754,11 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     s.open_menu = None;
                 }
             });
-        if snap.playlists.is_empty() {
+        let visible_playlists = add_menu_playlists(s.settings(), &snap.playlists);
+        if visible_playlists.is_empty() {
             add_menu = add_menu.item(MenuItem::new("No playlists yet").disabled(true));
         } else {
-            for pl in &snap.playlists {
+            for pl in visible_playlists {
                 let pid = pl.id;
                 add_menu = add_menu.item(MenuItem::new(format!("Add to {}", pl.name)).on_select(
                     move |s: &mut AppState| {
@@ -1184,6 +1195,51 @@ mod tests {
             a11y_playing_label("Neon Skyline", true),
             "Neon Skyline (playing)"
         );
+    }
+
+    #[test]
+    fn add_menu_skips_excluded_scene_playlists() {
+        let pl = |id: u64, scene: Option<&str>| Playlist {
+            id,
+            name: scene.unwrap_or("Unnamed").to_string(),
+            scene: scene.map(str::to_string),
+            mode: Default::default(),
+            on_enter: Default::default(),
+            items: Vec::new(),
+            paused: false,
+        };
+        let playlists = vec![
+            pl(1, Some("Scene 1")),
+            pl(2, Some("Scene 2")),
+            pl(3, Some("Scene 3")),
+            pl(4, None),
+        ];
+        let settings = Settings {
+            source_excluded_scenes: vec!["Scene 2".into()],
+            ..Settings::default()
+        };
+        let ids: Vec<u64> = add_menu_playlists(&settings, &playlists)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, vec![1, 3, 4]);
+        // Exclusion is exact and case-sensitive.
+        let lower = Settings {
+            source_excluded_scenes: vec!["scene 2".into()],
+            ..Settings::default()
+        };
+        assert_eq!(add_menu_playlists(&lower, &playlists).len(), 4);
+        // Every scene-bearing playlist excluded -> only unbound test data remains (real
+        // normalized data has no unbound playlists, so the caller shows the placeholder).
+        let all = Settings {
+            source_excluded_scenes: vec!["Scene 1".into(), "Scene 2".into(), "Scene 3".into()],
+            ..Settings::default()
+        };
+        let remaining: Vec<u64> = add_menu_playlists(&all, &playlists)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(remaining, vec![4]);
     }
 
     #[test]

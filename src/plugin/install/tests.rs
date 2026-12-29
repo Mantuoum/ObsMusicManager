@@ -126,6 +126,8 @@ struct FaultFs {
     deny_create_needle: Option<String>,
     deny_remove_needle: Option<String>,
     reparse_needle: Option<String>,
+    /// Counts `is_file` probes (view target-presence checks) for read-only health tests.
+    is_file_calls: AtomicU64,
 }
 
 impl FaultFs {
@@ -137,7 +139,12 @@ impl FaultFs {
             deny_create_needle: None,
             deny_remove_needle: None,
             reparse_needle: None,
+            is_file_calls: AtomicU64::new(0),
         }
+    }
+
+    fn is_file_calls(&self) -> u64 {
+        self.is_file_calls.load(Ordering::SeqCst)
     }
 
     fn matches(needle: &Option<String>, path: &Path) -> bool {
@@ -179,6 +186,7 @@ impl FileSystem for FaultFs {
     }
 
     fn is_file(&self, path: &Path) -> bool {
+        self.is_file_calls.fetch_add(1, Ordering::SeqCst);
         if Self::matches(&self.reparse_needle, path) {
             return false;
         }
@@ -4654,6 +4662,237 @@ fn absolutize_config_dir_normalizes_relative_and_parent_paths() {
     let rel_parent = absolutize_config_dir(PathBuf::from(r"rel-a\..\rel-cfg"));
     assert!(rel_parent.is_absolute());
     assert_eq!(rel_parent, cwd.join("rel-cfg"));
+}
+
+#[test]
+fn health_tick_while_obs_closed_runs_only_the_cheap_process_check() {
+    let fx = Fixture::new("w-health-closed");
+    let mut worker = fx.worker_user();
+    let ev = worker.startup();
+    assert_eq!(last_view(&ev).state, PluginInstallState::Missing);
+    let root_before = list_names(&fx.root);
+
+    let disc_before = locks(&fx).discovery_calls;
+    let cheap_before = locks(&fx).cheap_running_checks;
+    let is_file_before = fx.fs.is_file_calls();
+    for _ in 0..4 {
+        let ev = worker.on_health_tick();
+        assert!(ev.is_empty(), "closed OBS must emit no events");
+    }
+    let state = locks(&fx);
+    assert_eq!(
+        state.discovery_calls, disc_before,
+        "closed OBS must not trigger discovery"
+    );
+    assert_eq!(
+        state.cheap_running_checks,
+        cheap_before + 4,
+        "each closed tick must use the cheap OBS-running check"
+    );
+    drop(state);
+    assert_eq!(
+        fx.fs.is_file_calls(),
+        is_file_before,
+        "closed OBS must not probe plugin view files"
+    );
+    assert_eq!(list_names(&fx.root), root_before);
+    assert!(!fx.portable_target().exists());
+    assert!(!staging_root(&fx.config_dir).exists());
+    assert!(!marker_exists(&fx));
+
+    // A plugin file appearing while OBS is closed is not probed/emitted until OBS opens.
+    write_file(&fx.portable_target().join(OBS_DLL), b"USER-DLL");
+    let is_file_after_manual = fx.fs.is_file_calls();
+    assert!(worker.on_health_tick().is_empty());
+    assert_eq!(locks(&fx).discovery_calls, disc_before);
+    assert_eq!(fx.fs.is_file_calls(), is_file_after_manual);
+}
+
+#[test]
+fn health_tick_detects_obs_start_and_plugin_dll_changes_without_repeats() {
+    let fx = Fixture::new("w-health-running");
+    let mut worker = fx.worker_user();
+    let ev = worker.startup();
+    assert_eq!(last_view(&ev).state, PluginInstallState::Missing);
+    assert_eq!(last_view(&ev).obs.len(), 1);
+    assert!(!last_view(&ev).obs[0].running);
+
+    // OBS starts: first running tick refreshes discovery and emits the updated view.
+    fx.set_running(555, Some("\"obs64.exe\" --portable"));
+    let disc_before = locks(&fx).discovery_calls;
+    let cheap_before = locks(&fx).cheap_running_checks;
+    let ev = worker.on_health_tick();
+    assert!(locks(&fx).discovery_calls > disc_before);
+    assert!(locks(&fx).cheap_running_checks > cheap_before);
+    let views = view_events(&ev);
+    assert_eq!(views.len(), 1, "OBS start must emit one updated view");
+    let v = &views[0];
+    assert_eq!(v.state, PluginInstallState::Missing);
+    assert_eq!(v.obs.len(), 1);
+    assert!(v.obs[0].running);
+    assert_eq!(v.obs[0].source, "running");
+
+    // Plugin DLL appears in the target while OBS keeps running: no rescan, view refreshed
+    // from target file presence -> NoHandshake.
+    write_file(&fx.portable_target().join(OBS_DLL), b"USER-DLL");
+    let disc_before = locks(&fx).discovery_calls;
+    let is_file_before = fx.fs.is_file_calls();
+    let ev = worker.on_health_tick();
+    assert_eq!(
+        locks(&fx).discovery_calls,
+        disc_before,
+        "continuous running uses target file presence, not discovery"
+    );
+    assert!(fx.fs.is_file_calls() > is_file_before);
+    assert_eq!(view_events(&ev).len(), 1);
+    let v = last_view(&ev);
+    assert_eq!(v.state, PluginInstallState::NoHandshake);
+    let active = v
+        .targets
+        .iter()
+        .find(|t| t.path == fx.portable_target())
+        .expect("portable target listed");
+    assert!(active.present);
+
+    // Unchanged state produces no repeated View events (3 idle ticks).
+    let disc_before = locks(&fx).discovery_calls;
+    let cheap_before = locks(&fx).cheap_running_checks;
+    for _ in 0..3 {
+        let ev = worker.on_health_tick();
+        assert!(
+            view_events(&ev).is_empty(),
+            "unchanged state must not re-emit a View"
+        );
+        assert!(log_events(&ev).is_empty());
+        assert!(notice_events(&ev).is_empty());
+    }
+    assert_eq!(locks(&fx).discovery_calls, disc_before);
+    assert_eq!(locks(&fx).cheap_running_checks, cheap_before + 3);
+
+    // Plugin DLL removed while OBS is running: view flips back to Missing once.
+    std::fs::remove_file(fx.portable_target().join(OBS_DLL)).unwrap();
+    let ev = worker.on_health_tick();
+    assert_eq!(view_events(&ev).len(), 1);
+    assert_eq!(last_view(&ev).state, PluginInstallState::Missing);
+    assert!(worker.on_health_tick().is_empty());
+
+    // OBS closes: one transition tick clears running flags and emits the changed view, then
+    // further closed ticks are silent and do no discovery/file probes.
+    locks(&fx).env.running.clear();
+    let disc_before = locks(&fx).discovery_calls;
+    let ev = worker.on_health_tick();
+    assert!(locks(&fx).discovery_calls > disc_before);
+    let views = view_events(&ev);
+    assert_eq!(views.len(), 1);
+    assert!(!views[0].obs[0].running);
+
+    let disc_after = locks(&fx).discovery_calls;
+    let is_file_after = fx.fs.is_file_calls();
+    assert!(worker.on_health_tick().is_empty());
+    assert_eq!(locks(&fx).discovery_calls, disc_after);
+    assert_eq!(fx.fs.is_file_calls(), is_file_after);
+}
+
+#[test]
+fn health_tick_is_read_only_and_never_installs_restarts_or_elevates() {
+    let fx = Fixture::new("w-health-readonly");
+    let mut worker = fx.worker_user();
+    let ev = worker.startup();
+    assert_eq!(last_view(&ev).state, PluginInstallState::Missing);
+
+    fx.set_running(321, Some("\"obs64.exe\" --portable"));
+    let ev = worker.on_health_tick();
+    assert_eq!(view_events(&ev).len(), 1);
+    assert_eq!(last_view(&ev).state, PluginInstallState::Missing);
+
+    // Simulate the plugin file appearing externally while OBS is open (e.g. manual copy).
+    let target = fx.portable_target();
+    write_file(&target.join(OBS_DLL), b"USER-DLL");
+    let ev = worker.on_health_tick();
+    assert_eq!(last_view(&ev).state, PluginInstallState::NoHandshake);
+    assert!(notice_events(&ev).is_empty());
+    assert!(log_events(&ev).is_empty());
+    for _ in 0..3 {
+        let _ = worker.on_health_tick();
+    }
+
+    // No staged payload, pending marker, backup, helper/UAC, close or relaunch happened.
+    assert!(!staging_root(&fx.config_dir).exists());
+    assert!(
+        !fx.config_dir.exists(),
+        "health ticks must not write config"
+    );
+    assert!(!marker_exists(&fx));
+    let state = locks(&fx);
+    assert!(state.helper_calls.is_empty());
+    assert!(state.close_calls.is_empty());
+    assert!(state.wait_calls.is_empty());
+    assert!(state.launch_calls.is_empty());
+    drop(state);
+
+    // The user's plugin file and the bundled payload were not modified.
+    assert_eq!(read_file(&target.join(OBS_DLL)), "USER-DLL");
+    assert_eq!(
+        list_names(&target),
+        vec![OBS_DLL],
+        "health ticks must not copy LICENSE/README into the target"
+    );
+    assert_eq!(read_file(&fx.payload_dir.join(OBS_DLL)), "NEW-DLL");
+    assert_eq!(read_file(&fx.payload_dir.join("LICENSE")), "NEW-LICENSE");
+    assert_eq!(read_file(&fx.payload_dir.join("README.txt")), "NEW-README");
+}
+
+#[test]
+fn health_tick_keeps_link_context_updates_immediate_and_unclobbered() {
+    let fx = Fixture::new("w-health-context");
+    // Plugin files present so the handshake state drives the view.
+    write_file(&fx.portable_target().join(OBS_DLL), b"USER-DLL");
+    fx.set_running(444, Some("\"obs64.exe\" --portable"));
+    let mut worker = fx.worker_user();
+    let ev = worker.startup();
+    assert_eq!(last_view(&ev).state, PluginInstallState::NoHandshake);
+
+    // Startup seeded health tracking from discovery: the first running tick needs no rescan.
+    let disc_before = locks(&fx).discovery_calls;
+    assert!(worker.on_health_tick().is_empty());
+    assert_eq!(locks(&fx).discovery_calls, disc_before);
+
+    // Link context updates push their view immediately.
+    let ev = worker.handle(InstallCommand::Context(fx.ctx_link(
+        PluginLinkState::Connected,
+        Some("0.1.0"),
+        Some(1),
+    )));
+    let views = view_events(&ev);
+    assert_eq!(views.len(), 1, "Context must emit a View immediately");
+    assert_eq!(last_view(&ev).state, PluginInstallState::Current);
+
+    // The periodic tick after the context update does not re-emit or clobber it.
+    let ev = worker.on_health_tick();
+    assert!(view_events(&ev).is_empty());
+    assert_eq!(worker.test_view().state, PluginInstallState::Current);
+
+    // Incompatible/protocol-mismatch context stays visible across health ticks.
+    let ev = worker.handle(InstallCommand::Context(fx.ctx_link(
+        PluginLinkState::Incompatible,
+        Some("0.1.0"),
+        Some(2),
+    )));
+    assert_eq!(view_events(&ev).len(), 1);
+    assert_eq!(last_view(&ev).state, PluginInstallState::Incompatible);
+    assert!(worker.on_health_tick().is_empty());
+    assert_eq!(worker.test_view().state, PluginInstallState::Incompatible);
+
+    // Dropping the link back to Listening pushes immediately and returns to NoHandshake.
+    let ev = worker.handle(InstallCommand::Context(fx.ctx_link(
+        PluginLinkState::Listening,
+        None,
+        None,
+    )));
+    let views = view_events(&ev);
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].state, PluginInstallState::NoHandshake);
+    assert!(worker.on_health_tick().is_empty());
 }
 
 #[test]

@@ -5,48 +5,64 @@ mixes it (stream, recording, monitor) like any other source, while staying inaud
 the rest of Windows (including Discord's screen-share audio) until OBS monitoring is
 turned on?
 
-> **Current state (2026-12-26):** the **OBS plugin (direct) route is the default** on
+> **Current state (2026-12-29):** the **OBS plugin (direct) route is the default** on
 > fresh installs (`settings.audio_route = "obs_plugin"`). Pre-v7 settings files without
 > `audio_route` migrate to VB-Cable (`cable`); explicit v7+ values stay; unknown/missing
 > falls back to `obs_plugin`. The main mixer starts on the saved route via
 > `audio::spawn_with_link(link, initial_route)`. VB-Cable remains a fully supported
 > optional route (Settings → OBS → Audio route; disabled output picker on the plugin
 > route with a VB-Cable-only note). Preview and tone/example mixers stay on the Cable
-> path, and `Snapshot::demo()` is pinned to Cable. Schema is **v8**.
+> path, and `Snapshot::demo()` is pinned to Cable. Schema is **v9** (v8's
+> `obs_source_audio_tracks` field was removed in v9; older v8 files still load and the
+> unknown field is dropped on the next save). The app never calls
+> `SetInputAudioTracks`/`GetInputAudioTracks`; the source keeps OBS's default audio
+> tracks — there are no audio-track controls, settings, or two-way track sync.
 >
-> Automatic OBS source management (`auto_manage_obs_source`, default on) + OBS audio
-> tracks 1–6 + two-way sync are landed and hardened by the bugfix/speedup pass (33a5f60):
-> only non-excluded scenes whose playlist has songs are managed; the switch governs
-> placement/cleanup only — the selected OBS audio tracks (default Track 1, 1–6, empty
-> allowed with an amber "no tracks selected" warning) are always applied and kept in sync
-> while the source exists, even with the switch off. The app ensures the active route's
-> exact source (creating it only in a target scene; plugin route requires the plugin
-> loaded), applies tracks (track failure fails the sync before scene items), adds enabled
-> top-level scene items where missing (existing/disabled left alone; never duplicates),
-> and cleans up pending exact cleanup sources from route changes/source renames (run even
+> Automatic OBS source management (`auto_manage_obs_source`, default on) governs
+> placement/cleanup in non-excluded scenes whose playlist has songs: it adds the active
+> route's exact source an enabled top-level scene item where missing (creating it only in
+> a target scene; plugin route requires the plugin loaded), never re-enables a disabled
+> item or duplicates, and **keeps an existing placed source** when a playlist later
+> becomes empty (it does not remove the active source from non-excluded scenes). It also
+> cleans up pending exact cleanup sources from route changes/source renames (run even
 > with empty targets without creating inputs; failures keep entries for retry; inputs
 > never deleted; generation guards ignore stale results; stale old items in scenes
 > excluded at cleanup time or appearing later are not retroactively cleaned once
-> confirmed). Auto-start runs when the source was added to the live scene while playback
-> was Stopped (not Paused), never after a manual Stop. Manual **Remove source from all
-> scenes** removes only the current route's exact-name top-level items from all scenes
-> (confirm dialog; no-op Info, failure Warning) and pauses automatic placement
-> (`auto_source_suppressed`) until **Set up OBS source**/successful setup, a route change,
-> toggling auto management, or reconnect; auto-sync failures show in the card/wizard
-> (`auto_source_error`) with one deduped Warning notice per distinct message. Track
-> applies are pending/confirmed: a missing-source apply is not confirmed and the saved
-> selection is applied when the source appears before adopting OBS tracks; failure or
-> timeout retries once then warns once and reverts to OBS's observed value. While OBS is
-> connected the worker polls input presence + tracks every 1.5 s and scans scene-item
-> presence on the first poll/changed/every 4th poll (~6 s) with a 2 s overall poll budget;
-> the watch survives reconnect and is re-sent on Connected (no polling while
-> disconnected). OBS-side track changes are adopted only when confirmed and no apply is
-> pending (no echo loop; settings dirty only on real change). Top-level scene items only
-> — items inside OBS groups are not seen or changed. Help (`F1`) is truthful that source
-> management auto-changes OBS placement/cleanup when enabled and tracks are always applied;
-> the plugin is still never auto-installed. Stats-only plugin-link updates and no-op
-> observations skip snapshot republish/repaint (final release idle hidden ~0% CPU; see
-> `SPEC.md` §1.1). Older phases below are kept as historical record.
+> confirmed). Excluded scenes are hidden from the Scenes panel, Scene Playlist selection
+> and Library "Add to…" menu, play silence when OBS switches to them (engine saves the old
+> position, fades/stops the old voice with scene-transition semantics, clears playback
+> bindings and active runtime, keeps `live_scene` internally; un-excluding the live scene
+> reactivates it per `on_enter`), and the app's active exact-name source is removed from
+> them via `SyncAutoSources.excluded_scenes` (filtered to current OBS scenes in OBS order;
+> stale saved names never sent) without creating/deleting inputs; while auto management is
+> off and exclusions exist the engine sends a cleanup-only sync so exclusion still removes
+> the source without placement. Auto-start runs when the source was added to the live
+> scene while playback was Stopped (not Paused), never after a manual Stop or in an
+> excluded scene. Manual **Remove source from all scenes** removes only the current
+> route's exact-name top-level items from all scenes (confirm dialog; no-op Info, failure
+> Warning) and pauses automatic placement (`auto_source_suppressed`) until **Set up OBS
+> source**/successful setup, a route change, toggling auto management, or reconnect;
+> auto-sync failures show in the card/wizard (`auto_source_error`) with one deduped
+> Warning notice per distinct message. While OBS is connected the worker polls input
+> presence every 1.5 s and scans scene-item presence on the first poll/changed/every 4th
+> poll (~6 s) with a 2 s overall poll budget; the watch survives reconnect and is re-sent
+> on Connected (no polling while disconnected). Top-level scene items only — items inside
+> OBS groups are not seen or changed. Periodic plugin health detection is **detect-and-guide
+> only**: the installer worker's idle health poll (every 2 s; cheap OBS-process check while
+> closed, target-DLL view rebuild while OBS is open, view emitted only when changed) and
+> the OBS worker's `GetInputKindList` probe (right after connect + every 2 s while
+> connected → `PluginKindObserved` → runtime `ObsState.plugin_kind_available`) never
+> install/update/uninstall/restart/elevate/log/notice or write anything; install/update/
+> uninstall/restart + UAC remain manual-only. Settings → OBS combines files/OBS-loaded/
+> source-communication health chips and completes the plugin setup step from either a
+> healthy current handshake with ready files or OBS reporting the loaded plugin kind with
+> ready files (`Loaded in OBS — waiting for a source`). The Automatic source management
+> switch card and Scene exclusions card are separate (`obs-auto-source-card`,
+> `obs-scene-exclusions-card`). Help (`F1`) is truthful that source management auto-changes
+> OBS placement/cleanup when enabled, excluded scenes are hidden/silent with the source
+> removed, and the plugin is never auto-installed. Stats-only plugin-link updates,
+> duplicate installer views and no-op observations skip snapshot republish/repaint. Older
+> phases below are kept as historical record.
 
 ## What we know about the pieces
 
@@ -151,7 +167,7 @@ truth is the plugin's spoken `HELLO` version (0.1.0, protocol 1; no hash/manifes
 **no silent fallback** to cable/speakers and OBS is never force-killed. Regular OBS 33+
 targets `C:\ProgramData\obs-studio\plugins\obs-music-manager\`, portable OBS targets
 `<OBS folder>\plugins\obs-music-manager\`; settings schema was v7 then (`audio_route`,
-`obs_install_path`; now v8 as above). Release packaging ships the plugin payload in `plugin\` beside the
+`obs_install_path`; now v9 as above). Release packaging ships the plugin payload in `plugin\` beside the
 exe plus a standalone `obs-music-manager-plugin-<version>.zip` (see
 `.github/workflows/release.yml`, `scripts/package-release.ps1`, `plugin/README.md`).
 
@@ -179,7 +195,8 @@ is the default** on fresh installs while **VB-Cable stays available as an option
 route**; pre-v7 settings migrate to VB-Cable and explicit v7+ choices are preserved. The
 plugin route is installed/upgraded only by the manual plugin button (state-dependent
 label **Install plugin** / **Update plugin** / **Reinstall plugin**) and never silently
-falls back; automatic source management, OBS audio tracks 1–6, two-way sync and the
-bugfix/speedup pass (suppression after manual Remove, deduped errors, pending cleanup,
-confirmed tracks, leaner polling, no stats-only repaints) are summarized in Current state
-at the top.
+falls back; automatic source management + scene exclusions, periodic detect-and-guide
+plugin health checks, the split automatic-management/exclusions cards and the bugfix/
+speedup pass (suppression after manual Remove, deduped errors, pending cleanup, leaner
+polling, no stats-only repaints; OBS audio tracks 1–6 and two-way track sync were later
+removed in schema v9) are summarized in Current state at the top.

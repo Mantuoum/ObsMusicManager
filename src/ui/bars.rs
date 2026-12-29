@@ -9,8 +9,8 @@ use rune_kit::{
 use super::theme::{Heights, Pal, Radius, Space, Widths};
 use super::widgets::{self, *};
 use super::{
-    active_playlist_id, playlist_by_id, playlist_for_scene, sync_drafts, AppState, Screen,
-    ScrubOverride, SettingsTab,
+    active_playlist_id_excluding, playlist_by_id, playlist_for_scene, playlist_is_excluded,
+    scene_is_excluded, sync_drafts, AppState, Screen, ScrubOverride, SettingsTab,
 };
 use crate::api::{
     AudioRoute, Command, LogLine, PlayState, PlaybackMode, PluginInstallState, PluginLinkState,
@@ -157,8 +157,9 @@ fn open_settings_obs(s: &mut AppState) {
 pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let snap = s.snap();
     let pb = &snap.playback;
+    let settings = s.settings();
 
-    let active_id = active_playlist_id(snap);
+    let active_id = active_playlist_id_excluding(snap, &settings.source_excluded_scenes);
     let active_pl = active_id.and_then(|id| playlist_by_id(snap, id));
     let has_live = active_id.is_some();
 
@@ -170,7 +171,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     };
 
     // The playlist actually producing audio right now (stopped playback has none, even if the
-    // live scene still resolves to a playlist).
+    // live scene still resolves to a playlist). An excluded scene's playlist never counts.
     let playing_pl = if nothing {
         None
     } else {
@@ -181,15 +182,21 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
                     .as_deref()
                     .and_then(|sc| playlist_for_scene(snap, Some(sc)))
             })
+            .filter(|pl| !playlist_is_excluded(settings, pl))
     };
+    // Never surface an excluded scene name in now-playing, even if playback state lags.
+    let visible_pb_scene = pb
+        .scene
+        .as_deref()
+        .filter(|scene| !scene_is_excluded(settings, scene));
     // Label the scene so the subtitle never reads like what is currently playing.
-    let subtitle = match &pb.scene {
+    let subtitle = match visible_pb_scene {
         Some(scene) => {
             let mut parts = vec![format!("Scene: {scene}")];
             // The core keeps one playlist per scene, named after the scene; only name a playlist
             // when it somehow differs from the scene.
             if let Some(pl) = playing_pl {
-                if &pl.name != scene {
+                if pl.name.as_str() != scene {
                     parts.push(format!("Playlist: {}", pl.name));
                 }
             }

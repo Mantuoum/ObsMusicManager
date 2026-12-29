@@ -1,9 +1,10 @@
 //! Settings → OBS: the guided OBS setup card (progress header, numbered checklist with the
 //! active step expanded as the step-by-step wizard panel, large audio-route tiles), the Done
 //! summary with its three action tiles (Connect to OBS, OBS plugin, OBS source) and the Manage
-//! & details cards (connection fields, audio route, plugin details/installer, OBS audio tracks,
-//! automatic source management). Manage & details stays reachable below the wizard while setup
-//! is incomplete, skipping only the card whose step is already expanded inline.
+//! & details cards (connection fields, audio route, plugin details/installer with periodic
+//! OBS plugin-kind detection health, automatic source management switch, and scene
+//! exclusions). Manage & details stays reachable below the wizard while setup is incomplete,
+//! skipping only the card whose step is already expanded inline.
 
 use rune::{
     col, el, icon, row, text, Color, Cursor, El, FileDialogOptions, Key, KeyEvent, TextStyle, Tx,
@@ -69,28 +70,84 @@ fn link_detail(link: &PluginLinkView) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Plugin files are present on disk: current, newer compatible, or installed but not yet
+/// connected to a source. Outdated (needs an update), Missing and error states are excluded.
+fn plugin_files_ready(state: PluginInstallState) -> bool {
+    matches!(
+        state,
+        PluginInstallState::Current
+            | PluginInstallState::NewerCompatible
+            | PluginInstallState::NoHandshake
+    )
+}
+
+/// True when OBS reports that it has loaded the Obs Music Manager plugin input kind.
+fn obs_has_plugin_kind(obs: &ObsState) -> bool {
+    obs.connected && obs.plugin_kind_available == Some(true)
+}
+
+/// True when the plugin handshake is connected and speaks the current protocol and a current
+/// or newer compatible version (mirrors `plugin_link_summary`'s Ok cases).
+fn link_connected_healthy(link: &PluginLinkView) -> bool {
+    if link.state != PluginLinkState::Connected || link.protocol != Some(PROTOCOL_VERSION) {
+        return false;
+    }
+    let Some(spoken) = link
+        .plugin_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    matches!(
+        compare_spoken_version(PROTOCOL_VERSION, spoken),
+        Compatibility::Current | Compatibility::NewerCompatible
+    )
+}
+
 /// Link-card label while the pipe is listening (no handshake yet), made state-aware from the
-/// install state so the link card and install card never contradict each other.
-fn listening_link_label(install_state: PluginInstallState) -> (&'static str, StatusTone) {
-    match install_state {
-        PluginInstallState::Missing => ("Plugin not installed", StatusTone::Warn),
-        PluginInstallState::NoHandshake => (
+/// install state and OBS's periodic plugin-kind detection so the link card, details card and
+/// checklist never contradict each other.
+fn listening_link_label(
+    obs: &ObsState,
+    install_state: PluginInstallState,
+) -> (&'static str, StatusTone) {
+    if plugin_files_ready(install_state) {
+        if !obs.connected {
+            return (
+                "Installed \u{2014} connect to OBS to check",
+                StatusTone::Info,
+            );
+        }
+        if obs_has_plugin_kind(obs) {
+            return (
+                "Loaded in OBS \u{2014} waiting for a source",
+                StatusTone::Ok,
+            );
+        }
+        return (
             "Installed \u{2014} restart OBS to load it",
             StatusTone::Info,
-        ),
+        );
+    }
+    match install_state {
+        PluginInstallState::Missing => ("Plugin not installed", StatusTone::Warn),
         PluginInstallState::UnsupportedObs => {
             ("OBS 33+ required for the plugin", StatusTone::Error)
         }
         PluginInstallState::Error => ("Plugin setup error", StatusTone::Error),
-        _ => ("Waiting for OBS plugin", StatusTone::Info),
+        PluginInstallState::Incompatible => (INCOMPATIBLE_LABEL, StatusTone::Error),
+        other => plugin_install_summary(other),
     }
 }
 
 /// Map the plugin link handshake to an honest status line (protocol/version compatibility and
-/// error detail). The link card only renders on the OBS plugin route. `pending` keeps the
-/// older-plugin line neutral/staged when an upgrade is already queued instead of repeating
-/// restart instructions.
+/// error detail), using OBS's plugin-kind detection while no handshake exists yet. `pending`
+/// keeps the older-plugin line neutral/staged when an upgrade is already queued instead of
+/// repeating restart instructions.
 fn plugin_link_summary(
+    obs: &ObsState,
     link: &PluginLinkView,
     bundled_version: &str,
     install_state: PluginInstallState,
@@ -98,7 +155,7 @@ fn plugin_link_summary(
 ) -> StatusSummary {
     match link.state {
         PluginLinkState::Listening => {
-            let (label, tone) = listening_link_label(install_state);
+            let (label, tone) = listening_link_label(obs, install_state);
             StatusSummary {
                 label: label.to_string(),
                 tone,
@@ -148,15 +205,13 @@ fn plugin_link_summary(
                 }
             }
             Some(_) | None => StatusSummary {
-                label: "OBS plugin incompatible \u{2014} update the app or reinstall the plugin"
-                    .to_string(),
+                label: INCOMPATIBLE_LABEL.to_string(),
                 tone: StatusTone::Error,
                 detail: link_detail(link),
             },
         },
         PluginLinkState::Incompatible => StatusSummary {
-            label: "OBS plugin incompatible \u{2014} update the app or reinstall the plugin"
-                .to_string(),
+            label: INCOMPATIBLE_LABEL.to_string(),
             tone: StatusTone::Error,
             detail: link_detail(link),
         },
@@ -176,8 +231,47 @@ fn plugin_link_summary(
     }
 }
 
+/// Context-aware overall plugin status combining install files, OBS plugin-kind detection and
+/// the source handshake. This is the single primary status line for the wizard step, details
+/// card, Done tile and checklist row.
+fn plugin_health_summary(
+    obs: &ObsState,
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+) -> StatusSummary {
+    plugin_link_summary(
+        obs,
+        link,
+        &install.bundled_plugin_version,
+        install.state,
+        install.pending,
+    )
+}
+
+/// True when the OBS plugin step is complete on the plugin route: either a healthy current
+/// handshake with current files, or OBS reports the plugin kind loaded and the installed files
+/// are ready (so setup can advance before a playback source creates the pipe handshake). An
+/// outdated/incompatible/error handshake never counts as done.
+fn plugin_step_done(obs: &ObsState, link: &PluginLinkView, install: &PluginInstallView) -> bool {
+    let healthy_link = link_connected_healthy(link);
+    if healthy_link
+        && matches!(
+            install.state,
+            PluginInstallState::Current | PluginInstallState::NewerCompatible
+        )
+    {
+        return true;
+    }
+    let bad_link = matches!(
+        link.state,
+        PluginLinkState::Incompatible | PluginLinkState::Error
+    ) || (link.state == PluginLinkState::Connected && !healthy_link);
+    obs_has_plugin_kind(obs) && plugin_files_ready(install.state) && !bad_link
+}
+
 /// Label and tone for each OBS plugin install/update state (plain language, no protocol
-/// numbers or repeated instructions).
+/// numbers or repeated instructions). State-only fallback; UI status lines use
+/// `plugin_health_summary` so OBS detection and the handshake are taken into account.
 fn plugin_install_summary(state: PluginInstallState) -> (&'static str, StatusTone) {
     match state {
         PluginInstallState::Idle => ("Not checked yet", StatusTone::Info),
@@ -572,11 +666,24 @@ fn plugin_install_title(bundled_version: &str) -> String {
 }
 
 /// UI-owned short detail for states whose backend prose is no longer shown (one fact beyond
-/// the state line at most).
-fn custom_install_detail(install: &PluginInstallView) -> Option<&'static str> {
+/// the state line at most), aware of OBS's plugin-kind detection so it never asks for a restart
+/// once OBS reports the plugin loaded or when it cannot check because OBS is offline.
+fn custom_install_detail(
+    obs: &ObsState,
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+) -> Option<&'static str> {
     match install.state {
         PluginInstallState::NoHandshake => {
-            Some("Set up OBS source to add it once OBS has restarted.")
+            if link_connected_healthy(link) {
+                None
+            } else if obs_has_plugin_kind(obs) {
+                Some("Set up OBS source to connect to the plugin.")
+            } else if !obs.connected {
+                None
+            } else {
+                Some("Restart OBS to load the plugin, then set up OBS source.")
+            }
         }
         _ => None,
     }
@@ -746,14 +853,10 @@ impl SetupProgress {
         link: &PluginLinkView,
         source_done: bool,
     ) -> Self {
-        // The plugin step is complete once OBS is talking to a current (or newer compatible)
-        // plugin. VB-Cable needs no plugin at all.
-        let plugin_done = route == AudioRoute::Cable
-            || (link.state == PluginLinkState::Connected
-                && matches!(
-                    install.state,
-                    PluginInstallState::Current | PluginInstallState::NewerCompatible
-                ));
+        // The plugin step is complete once OBS either talks to a current (or newer compatible)
+        // plugin, or reports the plugin kind loaded with current/installed files (before a
+        // playback source creates the handshake). VB-Cable needs no plugin at all.
+        let plugin_done = route == AudioRoute::Cable || plugin_step_done(obs, link, install);
         SetupProgress {
             route,
             connected: obs.connected,
@@ -1690,6 +1793,8 @@ fn step_heading(
 fn continue_block_reason(
     step: WizardStep,
     progress: &SetupProgress,
+    obs: &ObsState,
+    link: &PluginLinkView,
     install: &PluginInstallView,
 ) -> Option<String> {
     if progress.step_done(step, false) && step != WizardStep::Route && step != WizardStep::Source {
@@ -1705,12 +1810,26 @@ fn continue_block_reason(
                 Some("Waiting for the plugin install to finish".to_string())
             } else if restart_obs_visible(install) {
                 Some("Restart OBS to finish the plugin setup".to_string())
-            } else if install.state == PluginInstallState::NoHandshake {
-                Some("Restart OBS to load the plugin".to_string())
             } else if install.state == PluginInstallState::UnsupportedObs {
                 Some("Switch to VB-Cable \u{2014} it works with OBS 28+".to_string())
-            } else if install.state == PluginInstallState::Incompatible {
+            } else if install.state == PluginInstallState::Incompatible
+                || link.state == PluginLinkState::Incompatible
+            {
                 Some("Update the app or reinstall the plugin".to_string())
+            } else if link.state == PluginLinkState::Error {
+                Some("Fix the plugin link error to continue".to_string())
+            } else if plugin_files_ready(install.state) {
+                if link.state == PluginLinkState::Connected {
+                    Some("Update the plugin to continue".to_string())
+                } else if !obs.connected {
+                    Some("Connect to OBS to check the plugin".to_string())
+                } else {
+                    Some("Restart OBS to load the plugin".to_string())
+                }
+            } else if install.state == PluginInstallState::Outdated
+                || link.state == PluginLinkState::Connected
+            {
+                Some("Update the plugin to continue".to_string())
             } else {
                 Some("Install the plugin to continue".to_string())
             }
@@ -1776,87 +1895,24 @@ fn step_status_key(step: WizardStep) -> &'static str {
     }
 }
 
-/// Merged plugin link + install status for the checklist plugin row: done only when OBS talks
-/// to a current plugin with nothing staged.
-fn plugin_row_status(link: &PluginLinkView, install: &PluginInstallView) -> StepRowStatus {
-    match link.state {
-        PluginLinkState::Incompatible => {
-            return StepRowStatus {
-                label: INCOMPATIBLE_LABEL.to_string(),
-                tone: StatusTone::Error,
-                done: false,
-            };
-        }
-        PluginLinkState::Error => {
-            let detail = link
-                .detail
-                .as_deref()
-                .map(str::trim)
-                .filter(|d| !d.is_empty())
-                .unwrap_or("unknown error");
-            return StepRowStatus {
-                label: format!("Plugin link error: {detail}"),
-                tone: StatusTone::Error,
-                done: false,
-            };
-        }
-        _ => {}
-    }
-    let summary = plugin_link_summary(
-        link,
-        &install.bundled_plugin_version,
-        install.state,
-        install.pending,
-    );
-    let installed = matches!(
-        install.state,
-        PluginInstallState::Current | PluginInstallState::NewerCompatible
-    );
-    if link.state == PluginLinkState::Connected {
-        if installed && install.pending.is_none() {
-            if summary.tone == StatusTone::Ok {
-                return StepRowStatus {
-                    label: summary.label,
-                    tone: StatusTone::Ok,
-                    done: true,
-                };
-            }
-            // The handshake reports an older/unrecognised version while files look current.
-            return StepRowStatus {
-                label: summary.label,
-                tone: summary.tone,
-                done: false,
-            };
-        }
-        if summary.tone == StatusTone::Error {
-            return StepRowStatus {
-                label: summary.label,
-                tone: StatusTone::Error,
-                done: false,
-            };
-        }
+/// Merged plugin link + install + OBS detection status for the checklist plugin row: done when
+/// OBS reports the loaded plugin with ready files, or talks to a current plugin.
+fn plugin_row_status(
+    obs: &ObsState,
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+) -> StepRowStatus {
+    let summary = plugin_health_summary(obs, link, install);
+    let done = plugin_step_done(obs, link, install);
+    let tone = if summary.tone == StatusTone::Ok && !done {
+        StatusTone::Info
     } else {
-        if install.state == PluginInstallState::Incompatible {
-            return StepRowStatus {
-                label: INCOMPATIBLE_LABEL.to_string(),
-                tone: StatusTone::Error,
-                done: false,
-            };
-        }
-        // The files are installed but no handshake arrived yet: OBS still has to load it.
-        if installed {
-            return StepRowStatus {
-                label: "Installed \u{2014} restart OBS to load it".to_string(),
-                tone: StatusTone::Info,
-                done: false,
-            };
-        }
-    }
-    let (label, tone) = plugin_install_summary(install.state);
+        summary.tone
+    };
     StepRowStatus {
-        label: label.to_string(),
+        label: summary.label,
         tone,
-        done: false,
+        done,
     }
 }
 
@@ -1912,7 +1968,7 @@ fn checklist_status(
                 done,
             }
         }
-        WizardStep::Plugin => plugin_row_status(link, install),
+        WizardStep::Plugin => plugin_row_status(obs, link, install),
         WizardStep::Source => {
             if progress.source_done {
                 StepRowStatus {
@@ -1979,7 +2035,7 @@ fn step_tone(
             }
         }
         WizardStep::Route => StatusTone::Info,
-        WizardStep::Plugin => plugin_row_status(link, install).tone,
+        WizardStep::Plugin => plugin_row_status(obs, link, install).tone,
         WizardStep::Source => source_readiness(obs, link, install, progress).1,
         WizardStep::Done => StatusTone::Ok,
     }
@@ -2529,47 +2585,220 @@ fn route_step(k: &Kit, p: &Pal, route: AudioRoute) -> StepBody {
     }
 }
 
-/// Secondary "Plugin link" line (label, tone dot, link state and any detail). Shown only when
-/// the link handshake says something the install state line does not.
-fn plugin_link_line(k: &Kit, p: &Pal, summary: &StatusSummary) -> El {
-    let mut line = col()
-        .key("obs-plugin-link-row")
+/// Compact installed-files health chip for the plugin status block.
+fn plugin_files_chip(link: &PluginLinkView, install: &PluginInstallView) -> (String, StatusTone) {
+    // A healthy handshake proves the files are installed even when discovery lags.
+    if link_connected_healthy(link)
+        && matches!(
+            install.state,
+            PluginInstallState::Missing
+                | PluginInstallState::NoHandshake
+                | PluginInstallState::Outdated
+        )
+    {
+        return ("Files: installed".to_string(), StatusTone::Ok);
+    }
+    let (label, tone) = match install.state {
+        PluginInstallState::Idle => ("Files: not checked", StatusTone::Info),
+        PluginInstallState::Working => ("Files: updating\u{2026}", StatusTone::Info),
+        PluginInstallState::Missing => ("Files: not installed", StatusTone::Warn),
+        PluginInstallState::NoHandshake => ("Files: installed", StatusTone::Ok),
+        PluginInstallState::Current => ("Files: installed \u{00b7} up to date", StatusTone::Ok),
+        PluginInstallState::NewerCompatible => {
+            ("Files: installed \u{00b7} newer compatible", StatusTone::Ok)
+        }
+        PluginInstallState::Outdated => ("Files: update available", StatusTone::Warn),
+        PluginInstallState::Incompatible => ("Files: incompatible", StatusTone::Error),
+        PluginInstallState::RestartRequired => ("Files: update staged", StatusTone::Warn),
+        PluginInstallState::UpdateDeferred => ("Files: update waiting for OBS", StatusTone::Warn),
+        PluginInstallState::NeedsElevation => ("Files: permission needed", StatusTone::Warn),
+        PluginInstallState::UnsupportedObs => ("Files: not checked", StatusTone::Info),
+        PluginInstallState::Error => ("Files: setup error", StatusTone::Error),
+    };
+    (label.to_string(), tone)
+}
+
+/// Compact OBS plugin-kind detection chip (periodic `GetInputKindList` health).
+fn plugin_obs_chip(obs: &ObsState, link: &PluginLinkView) -> (String, StatusTone) {
+    if link.state == PluginLinkState::Connected || obs_has_plugin_kind(obs) {
+        return ("OBS: plugin loaded".to_string(), StatusTone::Ok);
+    }
+    if !obs.connected {
+        return ("OBS: connect to check".to_string(), StatusTone::Info);
+    }
+    match obs.plugin_kind_available {
+        Some(true) => ("OBS: plugin loaded".to_string(), StatusTone::Ok),
+        Some(false) => ("OBS: plugin not loaded".to_string(), StatusTone::Warn),
+        None => ("OBS: checking\u{2026}".to_string(), StatusTone::Info),
+    }
+}
+
+/// Compact source communication chip (pipe handshake state).
+fn plugin_comm_chip(link: &PluginLinkView) -> (String, StatusTone) {
+    match link.state {
+        PluginLinkState::Connected => {
+            if link_connected_healthy(link) {
+                ("Source: connected".to_string(), StatusTone::Ok)
+            } else if link.protocol == Some(PROTOCOL_VERSION) {
+                let spoken = link
+                    .plugin_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("");
+                if matches!(
+                    compare_spoken_version(PROTOCOL_VERSION, spoken),
+                    Compatibility::Outdated
+                ) {
+                    (
+                        "Source: connected \u{00b7} older plugin".to_string(),
+                        StatusTone::Warn,
+                    )
+                } else {
+                    (
+                        "Source: unrecognised version".to_string(),
+                        StatusTone::Error,
+                    )
+                }
+            } else {
+                ("Source: incompatible".to_string(), StatusTone::Error)
+            }
+        }
+        PluginLinkState::Listening => {
+            ("Source: waiting for a source".to_string(), StatusTone::Info)
+        }
+        PluginLinkState::Incompatible => {
+            ("Source: handshake rejected".to_string(), StatusTone::Error)
+        }
+        PluginLinkState::Error => ("Source: connection error".to_string(), StatusTone::Error),
+    }
+}
+
+/// Small pill health chip with a tone dot and short label (files, OBS detection, source link).
+fn plugin_health_chip(k: &Kit, p: &Pal, key: &'static str, label: String, tone: StatusTone) -> El {
+    let (fill, border) = match tone {
+        StatusTone::Ok => (p.accent.alpha(0.12), p.accent.alpha(0.35)),
+        StatusTone::Info => (p.card_hover, p.border_soft),
+        StatusTone::Warn => (p.amber.alpha(0.14), p.amber.alpha(0.4)),
+        StatusTone::Error => (p.red.alpha(0.14), p.red.alpha(0.45)),
+    };
+    row()
+        .label(label.clone())
+        .h(Heights::STATUS_PILL)
+        .px(Space::SM)
+        .gap(Space::XS)
+        .center_y()
+        .shrink()
+        .radius(Radius::PILL)
+        .fill(fill)
+        .border(1.0, border)
+        .child(dot(tone.dot_color(p), Space::SM))
+        .child(
+            text(label)
+                .key(key)
+                .font(k.ty.small)
+                .color(tone.text_color(p))
+                .nowrap(),
+        )
+}
+
+/// Compact secondary health chips: installed files, OBS plugin-kind detection and source link.
+fn plugin_health_chips_row(
+    k: &Kit,
+    p: &Pal,
+    obs: &ObsState,
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+) -> El {
+    let (files_label, files_tone) = plugin_files_chip(link, install);
+    let (obs_label, obs_tone) = plugin_obs_chip(obs, link);
+    let (comm_label, comm_tone) = plugin_comm_chip(link);
+    row()
+        .key("obs-plugin-health")
         .w_full()
         .min_w(0.0)
-        .gap(Space::XXS)
+        .gap(Space::SM)
+        .center_y()
+        .flex_wrap()
+        .child(plugin_health_chip(
+            k,
+            p,
+            "obs-plugin-files-status",
+            files_label,
+            files_tone,
+        ))
+        .child(plugin_health_chip(
+            k,
+            p,
+            "obs-plugin-kind-status",
+            obs_label,
+            obs_tone,
+        ))
+        .child(plugin_health_chip(
+            k,
+            p,
+            "obs-plugin-comm-status",
+            comm_label,
+            comm_tone,
+        ))
+}
+
+/// Primary status row shared by the plugin wizard step and the Plugin details card: working
+/// spinner or tone dot, the context-aware primary status sentence, and optional bundled-version
+/// meta on the right.
+fn plugin_status_primary_row(
+    k: &Kit,
+    p: &Pal,
+    summary: &StatusSummary,
+    working: bool,
+    bundled: Option<&str>,
+) -> El {
+    let mut row_el = row()
+        .key("obs-plugin-state-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::MD)
+        .center_y()
+        .child(if working {
+            Spinner::new().size(14.0).color(p.accent).build(k)
+        } else {
+            dot(summary.tone.dot_color(p), 10.0)
+        })
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::SM)
-                .center_y()
-                .child(text("Plugin link").font(k.ty.small_medium).color(p.muted))
-                .child(dot(summary.tone.dot_color(p), 8.0))
-                .child(
-                    text(summary.label.clone())
-                        .key("obs-plugin-link-state")
-                        .font(k.ty.small)
-                        .color(summary.tone.text_color(p))
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+            text(summary.label.clone())
+                .key("obs-plugin-state")
+                .font(TextStyle {
+                    size: 15.0,
+                    weight: 500.0,
+                    line_height: 20.0,
+                    ..k.ty.ui_medium
+                })
+                .color(summary.tone.text_color(p))
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
         );
-    if let Some(detail) = &summary.detail {
-        line = line.child(
-            text(detail.clone())
-                .key("obs-plugin-link-detail")
+    if let Some(bundled) = bundled {
+        row_el = row_el.child(
+            text(bundled.to_string())
+                .key("obs-plugin-bundled")
                 .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
+                .color(p.faint)
+                .nowrap(),
         );
     }
-    line
+    row_el
 }
 
 /// Error/next-step callouts of the plugin installer (invalid-folder remediation, custom next
 /// step, tone-coloured backend detail).
-fn install_callouts(k: &Kit, p: &Pal, install: &PluginInstallView) -> Vec<El> {
+fn install_callouts(
+    obs: &ObsState,
+    link: &PluginLinkView,
+    k: &Kit,
+    p: &Pal,
+    install: &PluginInstallView,
+) -> Vec<El> {
     if invalid_selected_folder(install) {
         // Single error copy: the red callout names the invalid folder and carries the inline
         // remediation actions.
@@ -2586,7 +2815,7 @@ fn install_callouts(k: &Kit, p: &Pal, install: &PluginInstallView) -> Vec<El> {
             .child(detail_row(k, p, detail, StatusTone::Error))
             .child(folder_actions_row(k, true))];
     }
-    if let Some(detail) = custom_install_detail(install) {
+    if let Some(detail) = custom_install_detail(obs, link, install) {
         return vec![text(detail)
             .key("obs-plugin-detail")
             .font(k.ty.small)
@@ -2710,7 +2939,23 @@ fn install_actions_row(
 }
 
 /// One-line guidance under the plugin actions (what clicking does or why it is blocked).
-fn install_note_row(k: &Kit, p: &Pal, install: &PluginInstallView, obs: &ObsState) -> Option<El> {
+/// Suppressed when a healthy handshake already proves a current plugin while discovery lags.
+fn install_note_row(
+    k: &Kit,
+    p: &Pal,
+    obs: &ObsState,
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+) -> Option<El> {
+    if link_connected_healthy(link)
+        && install.pending.is_none()
+        && matches!(
+            install.state,
+            PluginInstallState::Missing | PluginInstallState::NoHandshake
+        )
+    {
+        return None;
+    }
     let (note, tone) = install_obs_note(install, obs)?;
     Some(note_row(
         k,
@@ -2762,7 +3007,13 @@ fn install_details(k: &Kit, p: &Pal, install: &PluginInstallView, titled: bool) 
             .key("obs-plugin-targets")
             .w_full()
             .min_w(0.0)
-            .gap(Space::XXS);
+            .gap(Space::XS)
+            .child(
+                text("Target folders")
+                    .key("obs-plugin-targets-label")
+                    .font(k.ty.small_medium)
+                    .color(p.muted),
+            );
         for (i, target) in install.targets.iter().enumerate() {
             let path = target.path.display().to_string();
             let info = if target.present {
@@ -2812,6 +3063,7 @@ fn install_details(k: &Kit, p: &Pal, install: &PluginInstallView, titled: bool) 
         .gap(Space::XS)
         .child(
             text("OBS installations")
+                .key("obs-plugin-obs-list-title")
                 .font(k.ty.small_medium)
                 .color(p.muted),
         );
@@ -2891,9 +3143,9 @@ fn install_details(k: &Kit, p: &Pal, install: &PluginInstallView, titled: bool) 
     details.child(obs_block)
 }
 
-/// Step 3 (plugin route) — Install plugin: live install state, big manual action, guidance,
-/// and quiet install details (targets, folder picker) plus the quiet Uninstall action below the
-/// navigation footer.
+/// Step 3 (plugin route) — Install plugin: live context-aware status + health chips, callouts,
+/// big manual action, guidance, and quiet install details (targets, folder picker) plus the
+/// quiet Uninstall action below the navigation footer.
 fn plugin_step(
     k: &Kit,
     p: &Pal,
@@ -2901,56 +3153,30 @@ fn plugin_step(
     link: &PluginLinkView,
     install: &PluginInstallView,
 ) -> StepBody {
-    let (install_label, install_tone) = plugin_install_summary(install.state);
+    let summary = plugin_health_summary(obs, link, install);
     let working = install.state == PluginInstallState::Working;
     let mut content: Vec<El> = Vec::new();
-    content.push(
-        row()
-            .key("obs-plugin-state-row")
-            .w_full()
-            .min_w(0.0)
-            .gap(Space::MD)
-            .center_y()
-            .child(if working {
-                Spinner::new().size(16.0).color(p.accent).build(k)
-            } else {
-                dot(install_tone.dot_color(p), 10.0)
-            })
-            .child(
-                text(install_label)
-                    .key("obs-plugin-state")
-                    .font(TextStyle {
-                        size: 15.0,
-                        weight: 500.0,
-                        line_height: 20.0,
-                        ..k.ty.ui_medium
-                    })
-                    .color(install_tone.text_color(p))
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                text(plugin_install_title(&install.bundled_plugin_version))
-                    .key("obs-plugin-bundled")
-                    .font(k.ty.small)
-                    .color(p.faint)
-                    .nowrap(),
-            ),
-    );
-    let link_summary = plugin_link_summary(
-        link,
-        &install.bundled_plugin_version,
-        install.state,
-        install.pending,
-    );
-    if link_summary.label != install_label || link_summary.detail.is_some() {
-        content.push(plugin_link_line(k, p, &link_summary));
+    content.push(plugin_status_primary_row(
+        k,
+        p,
+        &summary,
+        working,
+        Some(&plugin_install_title(&install.bundled_plugin_version)),
+    ));
+    content.push(plugin_health_chips_row(k, p, obs, link, install));
+    if let Some(detail) = &summary.detail {
+        content.push(
+            text(detail.clone())
+                .key("obs-plugin-link-detail")
+                .font(k.ty.small)
+                .color(p.muted)
+                .wrap(),
+        );
     }
-    content.extend(install_callouts(k, p, install));
+    content.extend(install_callouts(obs, link, k, p, install));
     let actions = install_actions_row(k, p, install, obs, true, false);
     let mut notes = Vec::new();
-    if let Some(note) = install_note_row(k, p, install, obs) {
+    if let Some(note) = install_note_row(k, p, obs, link, install) {
         notes.push(note);
     }
     if let Some(pending) = install_pending_row(k, p, install) {
@@ -2970,7 +3196,14 @@ fn plugin_step(
                 .gap(Space::MD)
                 .center_y()
                 .flex_wrap()
-                .child(el().grow(1.0))
+                .child(
+                    text("Uninstall removes the plugin files from OBS.")
+                        .font(k.ty.small)
+                        .color(p.muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(uninstall_plugin_button(k, install)),
         );
     StepBody {
@@ -2996,18 +3229,18 @@ fn source_readiness(
         );
     }
     if progress.plugin_needed() && !progress.plugin_done {
-        if link.state == PluginLinkState::Connected {
+        if link.state == PluginLinkState::Connected
+            || matches!(
+                link.state,
+                PluginLinkState::Incompatible | PluginLinkState::Error
+            )
+        {
             return (
                 "Finish the plugin step first.".to_string(),
                 StatusTone::Warn,
             );
         }
-        if matches!(
-            install.state,
-            PluginInstallState::Current
-                | PluginInstallState::NewerCompatible
-                | PluginInstallState::NoHandshake
-        ) {
+        if plugin_files_ready(install.state) {
             return (
                 "Restart OBS so it loads the plugin, then set up the source.".to_string(),
                 StatusTone::Warn,
@@ -3152,6 +3385,7 @@ fn source_step(
 
 /// Navigation footer of the wizard panel: Back on the left, the one-line reason Continue is
 /// still disabled (when it is) and Continue / Finish on the right.
+#[allow(clippy::too_many_arguments)]
 fn wizard_footer(
     k: &Kit,
     p: &Pal,
@@ -3159,6 +3393,8 @@ fn wizard_footer(
     step: WizardStep,
     progress: &SetupProgress,
     route_confirmed: bool,
+    obs: &ObsState,
+    link: &PluginLinkView,
     install: &PluginInstallView,
 ) -> El {
     // The Audio route step is always continuable: a route is always selected, and pressing
@@ -3176,7 +3412,7 @@ fn wizard_footer(
     let hint = if done {
         None
     } else {
-        continue_block_reason(step, progress, install)
+        continue_block_reason(step, progress, obs, link, install)
     };
     let back_help = if prev.is_some() {
         "Go back to the previous step"
@@ -3418,6 +3654,8 @@ fn setup_card(
                 current,
                 progress,
                 route_confirmed,
+                obs,
+                link,
                 install,
             ));
             if let Some(details) = body.details {
@@ -3586,28 +3824,33 @@ fn plugin_tile_summary(state: PluginInstallState) -> (&'static str, StatusTone) 
     }
 }
 
-/// Merged status pill of the Done plugin tile: on the plugin route the live handshake is what
-/// matters ("Connected" when OBS is running the current plugin), so the pill and the separate
-/// link line never say the same thing twice. The VB-Cable route does not use the plugin, so its
-/// tile keeps the plain install state.
+/// Merged status pill of the Done plugin tile, context-aware from install, OBS plugin-kind
+/// detection and the live handshake. On the plugin route "Connected" means a healthy current
+/// handshake, "Loaded" means OBS has the plugin loaded while waiting for a source, and
+/// "Connect to check" means OBS is offline so loading cannot be verified.
 fn plugin_tile_status(
+    obs: &ObsState,
     link: &PluginLinkView,
     install: &PluginInstallView,
     route: AudioRoute,
 ) -> (&'static str, StatusTone) {
     if route == AudioRoute::Cable {
+        if plugin_files_ready(install.state) && install.pending.is_none() {
+            if link_connected_healthy(link) || obs_has_plugin_kind(obs) {
+                return ("Installed", StatusTone::Ok);
+            }
+            if obs.connected {
+                return ("Restart OBS", StatusTone::Warn);
+            }
+            return ("Installed", StatusTone::Info);
+        }
         return plugin_tile_summary(install.state);
     }
     match link.state {
         PluginLinkState::Incompatible => return ("Incompatible", StatusTone::Error),
         PluginLinkState::Error => return ("Link error", StatusTone::Error),
         PluginLinkState::Connected => {
-            let summary = plugin_link_summary(
-                link,
-                &install.bundled_plugin_version,
-                install.state,
-                install.pending,
-            );
+            let summary = plugin_health_summary(obs, link, install);
             let installed = matches!(
                 install.state,
                 PluginInstallState::Current | PluginInstallState::NewerCompatible
@@ -3623,15 +3866,17 @@ fn plugin_tile_status(
             }
         }
         PluginLinkState::Listening => {
-            let installed = matches!(
-                install.state,
-                PluginInstallState::Current | PluginInstallState::NewerCompatible
-            );
-            if installed && install.pending.is_none() {
-                return ("Restart OBS", StatusTone::Warn);
-            }
             if install.state == PluginInstallState::Incompatible {
                 return ("Incompatible", StatusTone::Error);
+            }
+            if plugin_files_ready(install.state) && install.pending.is_none() {
+                if obs_has_plugin_kind(obs) {
+                    return ("Loaded", StatusTone::Ok);
+                }
+                if !obs.connected {
+                    return ("Connect to check", StatusTone::Info);
+                }
+                return ("Restart OBS", StatusTone::Warn);
             }
         }
     }
@@ -3840,7 +4085,7 @@ fn plugin_action_tile(
     obs: &ObsState,
     route: AudioRoute,
 ) -> El {
-    let (short, tone) = plugin_tile_status(link, install, route);
+    let (short, tone) = plugin_tile_status(obs, link, install, route);
     let (kind, action_label, enabled, help) = plugin_tile_action(install, obs);
     let primary = plugin_tile_action_primary(install, obs, kind);
     let action_btn = tile_btn(
@@ -3874,23 +4119,20 @@ fn plugin_action_tile(
             "obs-tile-plugin-status",
         )));
     if route == AudioRoute::ObsPlugin {
-        let link_summary = plugin_link_summary(
-            link,
-            &install.bundled_plugin_version,
-            install.state,
-            install.pending,
-        );
+        let health = plugin_health_summary(obs, link, install);
         // The pill is "Connected" when the handshake and installed version are both current;
-        // only show the link line when it carries extra detail (older version, incompatibility,
-        // link error) so the tile never states the same success twice.
-        let pill_covers_link = short == "Connected" && link_summary.detail.is_none();
+        // only show the health line when it carries extra detail (older version, incompatibility,
+        // link error, or OBS loaded while waiting for a source) so the tile never states the
+        // same success twice.
+        let pill_covers_link = short == "Connected" && health.detail.is_none();
         let link_adds_info = !pill_covers_link
-            && !matches!(link.state, PluginLinkState::Listening)
-            && (link.state == PluginLinkState::Connected
-                || matches!(
-                    link.state,
-                    PluginLinkState::Incompatible | PluginLinkState::Error
-                ));
+            && (matches!(
+                link.state,
+                PluginLinkState::Connected | PluginLinkState::Incompatible | PluginLinkState::Error
+            ) || (link.state == PluginLinkState::Listening
+                && health.tone == StatusTone::Ok
+                && health.label != short)
+                || health.detail.is_some());
         if link_adds_info {
             let mut link_block = col()
                 .key("obs-plugin-link-card")
@@ -3903,18 +4145,18 @@ fn plugin_action_tile(
                         .min_w(0.0)
                         .gap(Space::SM)
                         .center_y()
-                        .child(dot(link_summary.tone.dot_color(p), 7.0))
+                        .child(dot(health.tone.dot_color(p), 7.0))
                         .child(
-                            text(link_summary.label.clone())
+                            text(health.label.clone())
                                 .key("obs-plugin-link-state")
                                 .font(k.ty.small)
-                                .color(link_summary.tone.text_color(p))
+                                .color(health.tone.text_color(p))
                                 .wrap()
                                 .grow(1.0)
                                 .min_w(0.0),
                         ),
                 );
-            if let Some(detail) = &link_summary.detail {
+            if let Some(detail) = &health.detail {
                 link_block = link_block.child(
                     text(detail.clone())
                         .key("obs-plugin-link-detail")
@@ -3938,13 +4180,10 @@ fn plugin_action_tile(
 
 /// Done action tile 3 — OBS source: live status pill, the route's source name, the big Set up
 /// OBS source action and the quiet danger-ink Remove source from all scenes row.
-#[allow(clippy::too_many_arguments)]
 fn source_action_tile(
     k: &Kit,
     p: &Pal,
     obs: &ObsState,
-    link: &PluginLinkView,
-    install: &PluginInstallView,
     progress: &SetupProgress,
     source_name: &str,
     setup_help: &str,
@@ -3952,18 +4191,13 @@ fn source_action_tile(
 ) -> El {
     let connected = obs.connected;
     let route = progress.route;
-    let plugin_ready = link.state == PluginLinkState::Connected
-        && matches!(
-            install.state,
-            PluginInstallState::Current | PluginInstallState::NewerCompatible
-        );
     let (status, tone) = if !connected {
         ("Waiting for OBS", StatusTone::Info)
     } else if setup_failed(obs) {
         ("Setup failed", StatusTone::Error)
     } else if progress.source_done {
         ("Added to scenes", StatusTone::Ok)
-    } else if route == AudioRoute::ObsPlugin && !plugin_ready {
+    } else if route == AudioRoute::ObsPlugin && !progress.plugin_done {
         ("Waiting for plugin", StatusTone::Warn)
     } else {
         ("Ready to add", StatusTone::Info)
@@ -4038,8 +4272,6 @@ fn action_tiles_row(
             k,
             p,
             obs,
-            link,
-            install,
             progress,
             source_name,
             setup_help,
@@ -4103,18 +4335,20 @@ fn route_manage_card(k: &Kit, p: &Pal, route: AudioRoute, install: &PluginInstal
     card
 }
 
-/// Quiet Plugin details card: full install state sentence, callouts (invalid-folder
-/// remediation), guidance, pending action, the quiet Uninstall action and the collapsible
-/// install details (targets, detected OBS installations, folder picker). The state-specific
-/// Install/Update/Reinstall or Restart action lives on the OBS plugin tile above.
+/// Quiet Plugin details card: header with quiet bundled-version meta, a clear status block
+/// (context-aware primary status, health chips for files / OBS plugin-kind detection / source
+/// communication, any detail line), callouts and notes, then a balanced action row (install
+/// details toggle + quiet Uninstall), divider and collapsible install details pane. The
+/// state-specific Install/Update/Reinstall or Restart action lives on the OBS plugin tile above.
 fn plugin_manage_card(
     s: &AppState,
     k: &Kit,
     p: &Pal,
     obs: &ObsState,
+    link: &PluginLinkView,
     install: &PluginInstallView,
 ) -> El {
-    let (install_label, install_tone) = plugin_install_summary(install.state);
+    let summary = plugin_health_summary(obs, link, install);
     let working = install.state == PluginInstallState::Working;
     let mut card = compact_card(p).key("obs-plugin-install-card").child(
         row()
@@ -4128,61 +4362,39 @@ fn plugin_manage_card(
                     .key("obs-plugin-bundled")
                     .font(k.ty.small)
                     .color(p.faint)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
+                    .nowrap(),
             ),
     );
-    // A current plugin is already reported by the OBS plugin tile pill ("Connected" on the
-    // plugin route, "Installed" on VB-Cable), so the details card only repeats the state row
-    // when something is wrong or pending.
-    if !matches!(
-        install.state,
-        PluginInstallState::Current | PluginInstallState::NewerCompatible
-    ) {
-        card = card.child(
-            row()
-                .key("obs-plugin-state-row")
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::MD)
-                .center_y()
-                .child(if working {
-                    Spinner::new().size(14.0).color(p.accent).build(k)
-                } else {
-                    dot(install_tone.dot_color(p), 10.0)
-                })
-                .child(
-                    text(install_label)
-                        .key("obs-plugin-state")
-                        .font(k.ty.ui_medium)
-                        .color(install_tone.text_color(p))
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+    let mut status = col()
+        .key("obs-plugin-status-block")
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::SM)
+        .padding(Space::MD)
+        .radius(Radius::LG)
+        .fill(p.card)
+        .border(1.0, p.border_soft)
+        .child(plugin_status_primary_row(k, p, &summary, working, None))
+        .child(plugin_health_chips_row(k, p, obs, link, install));
+    if let Some(detail) = &summary.detail {
+        status = status.child(
+            text(detail.clone())
+                .key("obs-plugin-link-detail")
+                .font(k.ty.small)
+                .color(p.muted)
+                .wrap(),
         );
     }
-    for callout in install_callouts(k, p, install) {
+    card = card.child(status);
+    for callout in install_callouts(obs, link, k, p, install) {
         card = card.child(callout);
     }
-    if let Some(note) = install_note_row(k, p, install, obs) {
+    if let Some(note) = install_note_row(k, p, obs, link, install) {
         card = card.child(note);
     }
     if let Some(pending) = install_pending_row(k, p, install) {
         card = card.child(pending);
     }
-    card = card.child(
-        row()
-            .key("obs-plugin-manage-row")
-            .w_full()
-            .min_w(0.0)
-            .gap(Space::MD)
-            .center_y()
-            .flex_wrap()
-            .child(el().grow(1.0))
-            .child(uninstall_plugin_button(k, install)),
-    );
     let toggle_text = if s.obs_install_details_open {
         "Hide install details"
     } else {
@@ -4224,7 +4436,18 @@ fn plugin_manage_card(
     let toggle = widgets::key_activate(toggle, |s: &mut AppState, _tx: &mut Tx| {
         s.obs_install_details_open = !s.obs_install_details_open;
     });
-    card = card.child(row().w_full().child(toggle));
+    card = card.child(
+        row()
+            .key("obs-plugin-manage-row")
+            .w_full()
+            .min_w(0.0)
+            .gap(Space::MD)
+            .center_y()
+            .flex_wrap()
+            .child(toggle)
+            .child(el().grow(1.0))
+            .child(uninstall_plugin_button(k, install)),
+    );
     if s.obs_install_details_open {
         card = card
             .child(divider_el(p))
@@ -4300,10 +4523,10 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
         page = page.child(route_manage_card(k, p, route, install));
     }
     if current != WizardStep::Plugin {
-        page = page.child(plugin_manage_card(s, k, p, obs, install));
+        page = page.child(plugin_manage_card(s, k, p, obs, link, install));
     }
-    page.child(source_management::audio_tracks_card(s, k, p))
-        .child(source_management::auto_source_card(s, k, p, snap))
+    page.child(source_management::auto_source_card(s, k, p, snap))
+        .child(source_management::scene_exclusions_card(s, k, p, snap))
 }
 
 #[cfg(test)]
@@ -4337,6 +4560,15 @@ mod tests {
 
     fn summary_for(state: PluginInstallState) -> (&'static str, StatusTone) {
         plugin_install_summary(state)
+    }
+
+    fn link_summary(
+        link: &PluginLinkView,
+        bundled: &str,
+        state: PluginInstallState,
+        pending: Option<PendingPluginAction>,
+    ) -> StatusSummary {
+        plugin_link_summary(&obs_state(true), link, bundled, state, pending)
     }
 
     #[test]
@@ -4378,6 +4610,83 @@ mod tests {
     }
 
     #[test]
+    fn plugin_health_chips_report_files_obs_detection_and_source_link() {
+        let listening = PluginLinkView::default();
+        let mut loaded = obs_state(true);
+        loaded.plugin_kind_available = Some(true);
+        let mut not_loaded = obs_state(true);
+        not_loaded.plugin_kind_available = Some(false);
+        let unknown = obs_state(true);
+        let offline = obs_state(false);
+        let current = PluginInstallView {
+            state: Current,
+            ..Default::default()
+        };
+        let missing = demo_missing_install();
+
+        assert_eq!(plugin_obs_chip(&loaded, &listening).0, "OBS: plugin loaded");
+        assert_eq!(plugin_obs_chip(&loaded, &listening).1, StatusTone::Ok);
+        assert_eq!(
+            plugin_obs_chip(&not_loaded, &listening).0,
+            "OBS: plugin not loaded"
+        );
+        assert_eq!(
+            plugin_obs_chip(&unknown, &listening).0,
+            "OBS: checking\u{2026}"
+        );
+        assert_eq!(
+            plugin_obs_chip(&offline, &listening).0,
+            "OBS: connect to check"
+        );
+        // A live handshake proves the plugin is loaded even if OBS detection lags.
+        let (ready_link, _) = ready_plugin();
+        assert_eq!(
+            plugin_obs_chip(&not_loaded, &ready_link),
+            ("OBS: plugin loaded".to_string(), StatusTone::Ok)
+        );
+
+        assert_eq!(
+            plugin_files_chip(&listening, &current),
+            (
+                "Files: installed \u{00b7} up to date".to_string(),
+                StatusTone::Ok
+            )
+        );
+        assert_eq!(
+            plugin_files_chip(&listening, &missing),
+            ("Files: not installed".to_string(), StatusTone::Warn)
+        );
+        // Discovery lagging behind a healthy current handshake never shows "not installed".
+        assert_eq!(
+            plugin_files_chip(&ready_link, &missing),
+            ("Files: installed".to_string(), StatusTone::Ok)
+        );
+
+        assert_eq!(
+            plugin_comm_chip(&listening),
+            ("Source: waiting for a source".to_string(), StatusTone::Info)
+        );
+        assert_eq!(
+            plugin_comm_chip(&ready_link),
+            ("Source: connected".to_string(), StatusTone::Ok)
+        );
+        let mut older = link(PluginLinkState::Connected);
+        older.plugin_version = Some("0.0.9".into());
+        older.protocol = Some(1);
+        assert_eq!(
+            plugin_comm_chip(&older),
+            (
+                "Source: connected \u{00b7} older plugin".to_string(),
+                StatusTone::Warn
+            )
+        );
+        assert_eq!(
+            plugin_comm_chip(&link(PluginLinkState::Error)),
+            ("Source: connection error".to_string(), StatusTone::Error)
+        );
+    }
+
+    #[test]
     fn install_button_labels_are_state_specific() {
         assert_eq!(install_button_label(Missing), "Install plugin");
         assert_eq!(install_button_label(Error), "Install plugin");
@@ -4413,7 +4722,7 @@ mod tests {
         let mut pre = link(PluginLinkState::Connected);
         pre.plugin_version = Some("0.1.0-beta".into());
         pre.protocol = Some(1);
-        let summary = plugin_link_summary(&pre, "0.1.0", Current, None);
+        let summary = link_summary(&pre, "0.1.0", Current, None);
         assert!(summary.label.contains("older than v0.1.0"));
         assert!(summary.label.contains("upgrade available"));
         assert_eq!(summary.tone, StatusTone::Warn);
@@ -4421,7 +4730,7 @@ mod tests {
         let mut leading_v = link(PluginLinkState::Connected);
         leading_v.plugin_version = Some("v0.1.0".into());
         leading_v.protocol = Some(1);
-        let summary = plugin_link_summary(&leading_v, "0.1.0", Current, None);
+        let summary = link_summary(&leading_v, "0.1.0", Current, None);
         assert!(summary
             .label
             .contains("Plugin reports an unrecognised version"));
@@ -4432,7 +4741,7 @@ mod tests {
         let mut build = link(PluginLinkState::Connected);
         build.plugin_version = Some("0.1.0+abc".into());
         build.protocol = Some(1);
-        let summary = plugin_link_summary(&build, "0.1.0", Current, None);
+        let summary = link_summary(&build, "0.1.0", Current, None);
         assert_eq!(summary.label, "Plugin connected (v0.1.0+abc)");
         assert!(matches!(
             compare_spoken_version(1, "0.1.0-beta"),
@@ -4514,17 +4823,31 @@ mod tests {
                 "{state:?} backend detail should show"
             );
         }
-        // NoHandshake owns a short custom next step instead of the backend prose.
+        // NoHandshake owns a short context-aware next step instead of the backend prose.
         let no_handshake = PluginInstallView {
             state: NoHandshake,
             detail: Some("Plugin files are installed — click Set up OBS source".into()),
             ..Default::default()
         };
+        let listening = link(PluginLinkState::Listening);
         assert_eq!(
-            custom_install_detail(&no_handshake),
-            Some("Set up OBS source to add it once OBS has restarted.")
+            custom_install_detail(&obs_state(true), &listening, &no_handshake),
+            Some("Restart OBS to load the plugin, then set up OBS source.")
         );
-        assert_eq!(custom_install_detail(&no_detail), None);
+        let mut kind_loaded = obs_state(true);
+        kind_loaded.plugin_kind_available = Some(true);
+        assert_eq!(
+            custom_install_detail(&kind_loaded, &listening, &no_handshake),
+            Some("Set up OBS source to connect to the plugin.")
+        );
+        assert_eq!(
+            custom_install_detail(&obs_state(false), &listening, &no_handshake),
+            None
+        );
+        assert_eq!(
+            custom_install_detail(&obs_state(true), &listening, &no_detail),
+            None
+        );
     }
 
     const PLUGIN_SETUP_OK: &str = "Plugin source 'Scene Music (Direct)' added to 2 scenes (2 added). The VB-Cable source 'Scene Music' is left in place.";
@@ -4851,6 +5174,73 @@ mod tests {
     }
 
     #[test]
+    fn plugin_step_completes_when_obs_loads_plugin_kind_with_ready_files() {
+        let listening = PluginLinkView::default();
+        let mut loaded = obs_state(true);
+        loaded.plugin_kind_available = Some(true);
+        let mut not_loaded = obs_state(true);
+        not_loaded.plugin_kind_available = Some(false);
+        let unknown = obs_state(true);
+        let offline = obs_state(false);
+
+        for state in [Current, NewerCompatible, NoHandshake] {
+            let install = PluginInstallView {
+                state,
+                ..Default::default()
+            };
+            let p = SetupProgress::new(&loaded, AudioRoute::ObsPlugin, &install, &listening);
+            assert!(p.plugin_done, "{state:?} + loaded kind should be done");
+            assert_eq!(p.auto_step(true), WizardStep::Source, "{state:?}");
+            // Without OBS reporting the plugin kind loaded, no handshake means not done yet.
+            for obs in [&not_loaded, &unknown, &offline] {
+                let p = SetupProgress::new(obs, AudioRoute::ObsPlugin, &install, &listening);
+                assert!(
+                    !p.plugin_done,
+                    "{state:?} with kind {:?}/connected {} should not be done",
+                    obs.plugin_kind_available, obs.connected
+                );
+            }
+        }
+        // Files that need an install/update or are broken never complete on kind detection alone.
+        for state in [
+            Missing,
+            Outdated,
+            Error,
+            UnsupportedObs,
+            NeedsElevation,
+            Incompatible,
+            RestartRequired,
+            UpdateDeferred,
+            Working,
+            Idle,
+        ] {
+            let install = PluginInstallView {
+                state,
+                ..Default::default()
+            };
+            let p = SetupProgress::new(&loaded, AudioRoute::ObsPlugin, &install, &listening);
+            assert!(
+                !p.plugin_done,
+                "{state:?} should not complete the plugin step"
+            );
+        }
+        // An outdated handshake still needs an update even with kind loaded and current files.
+        let mut older = link(PluginLinkState::Connected);
+        older.plugin_version = Some("0.0.9".into());
+        older.protocol = Some(1);
+        let current_files = PluginInstallView {
+            state: Current,
+            ..Default::default()
+        };
+        let p = SetupProgress::new(&loaded, AudioRoute::ObsPlugin, &current_files, &older);
+        assert!(!p.plugin_done);
+        // Healthy connected current plugin completes even when OBS kind detection is unknown.
+        let (ready_link, ready_install) = ready_plugin();
+        let p = SetupProgress::new(&unknown, AudioRoute::ObsPlugin, &ready_install, &ready_link);
+        assert!(p.plugin_done);
+    }
+
+    #[test]
     fn resolve_honours_explicit_steps_and_guards_done() {
         let missing = demo_missing_install();
         let (ready_link, ready_install) = ready_plugin();
@@ -4936,22 +5326,25 @@ mod tests {
         let (ready_link, ready_install) = ready_plugin();
         let offline = obs_state(false);
         let online = obs_state(true);
+        let mut kind_loaded = obs_state(true);
+        kind_loaded.plugin_kind_available = Some(true);
         let listening = PluginLinkView::default();
 
         // Connect: offline blocks, connected allows.
         let p_off = SetupProgress::new(&offline, AudioRoute::ObsPlugin, &missing, &listening);
         assert_eq!(
-            continue_block_reason(WizardStep::Connect, &p_off, &missing).as_deref(),
+            continue_block_reason(WizardStep::Connect, &p_off, &offline, &listening, &missing)
+                .as_deref(),
             Some("Connect to OBS to continue")
         );
         let p_on = SetupProgress::new(&online, AudioRoute::ObsPlugin, &missing, &listening);
         assert_eq!(
-            continue_block_reason(WizardStep::Connect, &p_on, &missing),
+            continue_block_reason(WizardStep::Connect, &p_on, &online, &listening, &missing),
             None
         );
         // Route is always allowed (a route is always selected).
         assert_eq!(
-            continue_block_reason(WizardStep::Route, &p_on, &missing),
+            continue_block_reason(WizardStep::Route, &p_on, &online, &listening, &missing),
             None
         );
 
@@ -4959,11 +5352,18 @@ mod tests {
         let p_ready =
             SetupProgress::new(&online, AudioRoute::ObsPlugin, &ready_install, &ready_link);
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_ready, &ready_install),
+            continue_block_reason(
+                WizardStep::Plugin,
+                &p_ready,
+                &online,
+                &ready_link,
+                &ready_install
+            ),
             None
         );
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_on, &missing).as_deref(),
+            continue_block_reason(WizardStep::Plugin, &p_on, &online, &listening, &missing)
+                .as_deref(),
             Some("Install the plugin to continue")
         );
         let working = PluginInstallView {
@@ -4972,7 +5372,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_on, &working).as_deref(),
+            continue_block_reason(WizardStep::Plugin, &p_on, &online, &listening, &working)
+                .as_deref(),
             Some("Waiting for the plugin install to finish")
         );
         let restart = PluginInstallView {
@@ -4981,7 +5382,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_on, &restart).as_deref(),
+            continue_block_reason(WizardStep::Plugin, &p_on, &online, &listening, &restart)
+                .as_deref(),
             Some("Restart OBS to finish the plugin setup")
         );
         let no_handshake = PluginInstallView {
@@ -4990,8 +5392,47 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_on, &no_handshake).as_deref(),
+            continue_block_reason(
+                WizardStep::Plugin,
+                &p_on,
+                &online,
+                &listening,
+                &no_handshake
+            )
+            .as_deref(),
             Some("Restart OBS to load the plugin")
+        );
+        // Disconnected with installed files: ask to connect to check instead of restarting.
+        let p_off_ready =
+            SetupProgress::new(&offline, AudioRoute::ObsPlugin, &no_handshake, &listening);
+        assert_eq!(
+            continue_block_reason(
+                WizardStep::Plugin,
+                &p_off_ready,
+                &offline,
+                &listening,
+                &no_handshake
+            )
+            .as_deref(),
+            Some("Connect to OBS to check the plugin")
+        );
+        // OBS reports the plugin kind loaded: the plugin step is done, no restart hint.
+        let p_loaded = SetupProgress::new(
+            &kind_loaded,
+            AudioRoute::ObsPlugin,
+            &no_handshake,
+            &listening,
+        );
+        assert!(p_loaded.plugin_done);
+        assert_eq!(
+            continue_block_reason(
+                WizardStep::Plugin,
+                &p_loaded,
+                &kind_loaded,
+                &listening,
+                &no_handshake
+            ),
+            None
         );
         let unsupported = PluginInstallView {
             state: UnsupportedObs,
@@ -4999,7 +5440,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_on, &unsupported).as_deref(),
+            continue_block_reason(WizardStep::Plugin, &p_on, &online, &listening, &unsupported)
+                .as_deref(),
             Some("Switch to VB-Cable \u{2014} it works with OBS 28+")
         );
         let incompatible = PluginInstallView {
@@ -5007,21 +5449,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            continue_block_reason(WizardStep::Plugin, &p_on, &incompatible).as_deref(),
+            continue_block_reason(
+                WizardStep::Plugin,
+                &p_on,
+                &online,
+                &listening,
+                &incompatible
+            )
+            .as_deref(),
             Some("Update the app or reinstall the plugin")
         );
 
         // Source step reasons.
         assert_eq!(
-            continue_block_reason(WizardStep::Source, &p_off, &missing).as_deref(),
+            continue_block_reason(WizardStep::Source, &p_off, &offline, &listening, &missing)
+                .as_deref(),
             Some("Connect to OBS first")
         );
         assert_eq!(
-            continue_block_reason(WizardStep::Source, &p_on, &missing).as_deref(),
+            continue_block_reason(WizardStep::Source, &p_on, &online, &listening, &missing)
+                .as_deref(),
             Some("Finish the plugin step first")
         );
         assert_eq!(
-            continue_block_reason(WizardStep::Source, &p_ready, &ready_install).as_deref(),
+            continue_block_reason(
+                WizardStep::Source,
+                &p_ready,
+                &online,
+                &ready_link,
+                &ready_install
+            )
+            .as_deref(),
             Some("Set up the source to finish")
         );
         let p_done = SetupProgress::new(
@@ -5031,18 +5489,31 @@ mod tests {
             &ready_link,
         );
         assert_eq!(
-            continue_block_reason(WizardStep::Source, &p_done, &ready_install),
+            continue_block_reason(
+                WizardStep::Source,
+                &p_done,
+                &online,
+                &ready_link,
+                &ready_install
+            ),
             None
         );
         assert_eq!(
-            continue_block_reason(WizardStep::Done, &p_done, &ready_install),
+            continue_block_reason(
+                WizardStep::Done,
+                &p_done,
+                &online,
+                &ready_link,
+                &ready_install
+            ),
             None
         );
 
         // Cable: the source step is not blocked by the plugin.
         let p_cable = SetupProgress::new(&online, AudioRoute::Cable, &missing, &listening);
         assert_eq!(
-            continue_block_reason(WizardStep::Source, &p_cable, &missing).as_deref(),
+            continue_block_reason(WizardStep::Source, &p_cable, &online, &listening, &missing)
+                .as_deref(),
             Some("Set up the source to finish")
         );
     }
@@ -5084,19 +5555,45 @@ mod tests {
     #[test]
     fn link_summary_is_state_aware_and_concise() {
         let ready = Current;
-        let summary = plugin_link_summary(&link(PluginLinkState::Listening), "0.1.0", ready, None);
-        assert_eq!(summary.label, "Waiting for OBS plugin");
+        let summary = link_summary(&link(PluginLinkState::Listening), "0.1.0", ready, None);
+        assert_eq!(summary.label, "Installed \u{2014} restart OBS to load it");
         assert_eq!(summary.tone, StatusTone::Info);
         assert!(summary.detail.is_none());
 
+        // OBS reporting the plugin kind loaded turns the listening line into loaded/waiting.
+        let mut kind_loaded = obs_state(true);
+        kind_loaded.plugin_kind_available = Some(true);
+        let loaded = plugin_link_summary(
+            &kind_loaded,
+            &link(PluginLinkState::Listening),
+            "0.1.0",
+            ready,
+            None,
+        );
+        assert_eq!(loaded.label, "Loaded in OBS \u{2014} waiting for a source");
+        assert_eq!(loaded.tone, StatusTone::Ok);
+
+        // Disconnected: files installed, connection needed to check (no restart or missing claim).
+        let offline_ready = plugin_link_summary(
+            &obs_state(false),
+            &link(PluginLinkState::Listening),
+            "0.1.0",
+            ready,
+            None,
+        );
+        assert_eq!(
+            offline_ready.label,
+            "Installed \u{2014} connect to OBS to check"
+        );
+        assert_eq!(offline_ready.tone, StatusTone::Info);
+
         // Listening follows the install state: no "waiting" when the plugin is missing.
-        let missing =
-            plugin_link_summary(&link(PluginLinkState::Listening), "0.1.0", Missing, None);
+        let missing = link_summary(&link(PluginLinkState::Listening), "0.1.0", Missing, None);
         assert_eq!(missing.label, "Plugin not installed");
         assert_eq!(missing.tone, StatusTone::Warn);
         assert!(missing.detail.is_none());
 
-        let no_handshake = plugin_link_summary(
+        let no_handshake = link_summary(
             &link(PluginLinkState::Listening),
             "0.1.0",
             NoHandshake,
@@ -5108,7 +5605,7 @@ mod tests {
         );
         assert!(no_handshake.detail.is_none());
 
-        let unsupported = plugin_link_summary(
+        let unsupported = link_summary(
             &link(PluginLinkState::Listening),
             "0.1.0",
             UnsupportedObs,
@@ -5120,7 +5617,7 @@ mod tests {
         let mut connected = link(PluginLinkState::Connected);
         connected.plugin_version = Some("0.1.0".into());
         connected.protocol = Some(1);
-        let plugin = plugin_link_summary(&connected, "0.1.0", ready, None);
+        let plugin = link_summary(&connected, "0.1.0", ready, None);
         assert_eq!(plugin.label, "Plugin connected (v0.1.0)");
         assert_eq!(plugin.tone, StatusTone::Ok);
         assert!(!plugin.label.contains("VB-Cable"));
@@ -5132,13 +5629,13 @@ mod tests {
         let mut older = link(PluginLinkState::Connected);
         older.plugin_version = Some("0.0.9".into());
         older.protocol = Some(1);
-        let summary = plugin_link_summary(&older, "0.1.0", Current, None);
+        let summary = link_summary(&older, "0.1.0", Current, None);
         assert!(summary.label.contains("Plugin v0.0.9 is older than v0.1.0"));
         assert!(summary.label.contains("upgrade available"));
         assert!(!summary.label.contains("restart OBS"));
         assert_eq!(summary.tone, StatusTone::Warn);
 
-        let staged = plugin_link_summary(
+        let staged = link_summary(
             &older,
             "0.1.0",
             RestartRequired,
@@ -5151,7 +5648,7 @@ mod tests {
         let mut newer = link(PluginLinkState::Connected);
         newer.plugin_version = Some("0.2.0".into());
         newer.protocol = Some(1);
-        let summary = plugin_link_summary(&newer, "0.1.0", Current, None);
+        let summary = link_summary(&newer, "0.1.0", Current, None);
         assert!(summary
             .label
             .contains("Plugin v0.2.0 is newer than v0.1.0 (compatible)"));
@@ -5160,7 +5657,7 @@ mod tests {
         let mut wrong_protocol = link(PluginLinkState::Connected);
         wrong_protocol.plugin_version = Some("0.1.0".into());
         wrong_protocol.protocol = Some(2);
-        let summary = plugin_link_summary(&wrong_protocol, "0.1.0", Incompatible, None);
+        let summary = link_summary(&wrong_protocol, "0.1.0", Incompatible, None);
         assert_eq!(
             summary.label,
             "OBS plugin incompatible \u{2014} update the app or reinstall the plugin"
@@ -5170,7 +5667,7 @@ mod tests {
 
         let mut incompatible = link(PluginLinkState::Incompatible);
         incompatible.protocol = Some(3);
-        let summary = plugin_link_summary(&incompatible, "0.1.0", Incompatible, None);
+        let summary = link_summary(&incompatible, "0.1.0", Incompatible, None);
         assert_eq!(
             summary.label,
             "OBS plugin incompatible \u{2014} update the app or reinstall the plugin"
@@ -5180,11 +5677,11 @@ mod tests {
 
         let mut error = link(PluginLinkState::Error);
         error.detail = Some("pipe busy".into());
-        let summary = plugin_link_summary(&error, "0.1.0", Current, None);
+        let summary = link_summary(&error, "0.1.0", Current, None);
         assert_eq!(summary.label, "Plugin link error: pipe busy");
         assert_eq!(summary.tone, StatusTone::Error);
 
-        let summary = plugin_link_summary(&link(PluginLinkState::Error), "0.1.0", Current, None);
+        let summary = link_summary(&link(PluginLinkState::Error), "0.1.0", Current, None);
         assert_eq!(summary.label, "Plugin link error: unknown error");
     }
 
@@ -5898,30 +6395,54 @@ mod tests {
     #[test]
     fn plugin_row_status_prefers_link_errors_and_marks_done_only_when_current() {
         let listening = PluginLinkView::default();
+        let online = obs_state(true);
+        let offline = obs_state(false);
+        let mut kind_loaded = online.clone();
+        kind_loaded.plugin_kind_available = Some(true);
         // Link errors override whatever the install state says.
         let mut bad_link = link(PluginLinkState::Incompatible);
         bad_link.detail = None;
-        let status = plugin_row_status(&bad_link, &ready_plugin().1);
+        let status = plugin_row_status(&online, &bad_link, &ready_plugin().1);
         assert_eq!(status.label, INCOMPATIBLE_LABEL);
         assert_eq!(status.tone, StatusTone::Error);
         assert!(!status.done);
         let mut err_link = link(PluginLinkState::Error);
         err_link.detail = Some("pipe busy".into());
-        let status = plugin_row_status(&err_link, &ready_plugin().1);
+        let status = plugin_row_status(&online, &err_link, &ready_plugin().1);
         assert_eq!(status.label, "Plugin link error: pipe busy");
         assert_eq!(status.tone, StatusTone::Error);
         assert!(!status.done);
 
         let (ready_link, mut ready_install) = ready_plugin();
         ready_install.bundled_plugin_version = "0.1.0".into();
-        let status = plugin_row_status(&ready_link, &ready_install);
+        let status = plugin_row_status(&online, &ready_link, &ready_install);
         assert_eq!(status.label, "Plugin connected (v0.1.0)");
         assert_eq!(status.tone, StatusTone::Ok);
         assert!(status.done);
 
-        // Files current but nothing staged on a dropped handshake: restart OBS to load it.
-        let status = plugin_row_status(&listening, &ready_install);
+        // Files current but OBS does not list the plugin kind yet: restart OBS to load it.
+        let status = plugin_row_status(&online, &listening, &ready_install);
         assert_eq!(status.label, "Installed \u{2014} restart OBS to load it");
+        assert_eq!(status.tone, StatusTone::Info);
+        assert!(!status.done);
+
+        // OBS reports the plugin kind loaded even before a source creates the handshake:
+        // the plugin step is complete and the status says loaded/waiting.
+        let status = plugin_row_status(&kind_loaded, &listening, &ready_install);
+        assert_eq!(status.label, "Loaded in OBS \u{2014} waiting for a source");
+        assert_eq!(status.tone, StatusTone::Ok);
+        assert!(status.done);
+        let no_handshake = PluginInstallView {
+            state: NoHandshake,
+            ..ready_install.clone()
+        };
+        let status = plugin_row_status(&kind_loaded, &listening, &no_handshake);
+        assert_eq!(status.label, "Loaded in OBS \u{2014} waiting for a source");
+        assert!(status.done);
+
+        // OBS offline: files installed, connect to check instead of a false restart/missing.
+        let status = plugin_row_status(&offline, &listening, &ready_install);
+        assert_eq!(status.label, "Installed \u{2014} connect to OBS to check");
         assert_eq!(status.tone, StatusTone::Info);
         assert!(!status.done);
 
@@ -5946,7 +6467,7 @@ mod tests {
             ),
             (
                 UnsupportedObs,
-                "OBS 33 or newer is required",
+                "OBS 33+ required for the plugin",
                 StatusTone::Error,
             ),
             (Working, "Working\u{2026}", StatusTone::Info),
@@ -5961,7 +6482,7 @@ mod tests {
                 state,
                 ..ready_install.clone()
             };
-            let status = plugin_row_status(&listening, &install);
+            let status = plugin_row_status(&online, &listening, &install);
             assert_eq!(status.label, label, "{state:?}");
             assert_eq!(status.tone, tone, "{state:?}");
             assert!(!status.done, "{state:?}");
@@ -5975,11 +6496,14 @@ mod tests {
             state: Outdated,
             ..ready_install.clone()
         };
-        let status = plugin_row_status(&older, &outdated);
-        assert_eq!(status.label, "Update available");
+        let status = plugin_row_status(&online, &older, &outdated);
+        assert_eq!(
+            status.label,
+            "Plugin v0.0.9 is older than v0.1.0 \u{2014} upgrade available"
+        );
         assert_eq!(status.tone, StatusTone::Warn);
         // ...and a Current install can never be done while the handshake is old.
-        let status = plugin_row_status(&older, &ready_install);
+        let status = plugin_row_status(&online, &older, &ready_install);
         assert!(status.label.contains("older than v0.1.0"));
         assert_eq!(status.tone, StatusTone::Warn);
         assert!(!status.done);
@@ -6041,20 +6565,26 @@ mod tests {
             plugin_tile_summary(Incompatible),
             ("Incompatible", StatusTone::Error)
         );
-        // On the plugin route the pill merges the live handshake: connected + current reads
-        // "Connected" (never a second duplicate success line); a dropped handshake asks for a
-        // restart; VB-Cable keeps the plain install state.
+        // On the plugin route the pill merges the live handshake and OBS plugin-kind detection:
+        // connected + current reads "Connected"; OBS reports the plugin loaded while no source
+        // is connected reads "Loaded"; offline says "Connect to check"; VB-Cable keeps a short
+        // installed state.
         let (ready_link, ready_install) = ready_plugin();
+        let online = obs_state(true);
+        let offline = obs_state(false);
+        let mut kind_loaded = online.clone();
+        kind_loaded.plugin_kind_available = Some(true);
         assert_eq!(
-            plugin_tile_status(&ready_link, &ready_install, AudioRoute::ObsPlugin),
+            plugin_tile_status(&online, &ready_link, &ready_install, AudioRoute::ObsPlugin),
             ("Connected", StatusTone::Ok)
         );
         assert_eq!(
-            plugin_tile_status(&ready_link, &ready_install, AudioRoute::Cable),
+            plugin_tile_status(&online, &ready_link, &ready_install, AudioRoute::Cable),
             ("Installed", StatusTone::Ok)
         );
         assert_eq!(
             plugin_tile_status(
+                &online,
                 &link(PluginLinkState::Listening),
                 &ready_install,
                 AudioRoute::ObsPlugin
@@ -6063,6 +6593,25 @@ mod tests {
         );
         assert_eq!(
             plugin_tile_status(
+                &kind_loaded,
+                &link(PluginLinkState::Listening),
+                &ready_install,
+                AudioRoute::ObsPlugin
+            ),
+            ("Loaded", StatusTone::Ok)
+        );
+        assert_eq!(
+            plugin_tile_status(
+                &offline,
+                &link(PluginLinkState::Listening),
+                &ready_install,
+                AudioRoute::ObsPlugin
+            ),
+            ("Connect to check", StatusTone::Info)
+        );
+        assert_eq!(
+            plugin_tile_status(
+                &online,
                 &link(PluginLinkState::Incompatible),
                 &ready_install,
                 AudioRoute::ObsPlugin
@@ -6071,6 +6620,7 @@ mod tests {
         );
         assert_eq!(
             plugin_tile_status(
+                &online,
                 &link(PluginLinkState::Error),
                 &ready_install,
                 AudioRoute::ObsPlugin

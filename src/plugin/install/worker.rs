@@ -2,7 +2,11 @@
 //! running-OBS guards, graceful close/restart, staging, elevation fallback and status events.
 //!
 //! Only manual commands (`InstallOrUpdate`, `Uninstall`, `RestartObs`) ever write plugin files
-//! or close OBS. `Scan`, `Context` and `SetObsPath` only refresh status/view.
+//! or close OBS. `Scan`, `Context` and `SetObsPath` only refresh status/view. While idle the
+//! worker also runs a read-only health poll (`HEALTH_POLL_MS`) that only checks anything when
+//! OBS is open (cheap process check when closed): it refreshes discovery on OBS open/close and
+//! re-emits the view when the plugin file state changes - detect-and-guide only, never writes,
+//! installs, elevates or restarts.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +34,9 @@ use crate::plugin::{compare_spoken_version, Compatibility, PLUGIN_VERSION};
 
 const CLOSE_WAIT_MS: u32 = 15_000;
 const PENDING_POLL_MS: u64 = 500;
+/// Idle health-poll period: cheap OBS-running check, plus view refresh while OBS is open.
+/// Detection only - never writes files, installs, elevates or restarts anything.
+const HEALTH_POLL_MS: u64 = 2000;
 
 enum OpFailure {
     NeedsElevation(String),
@@ -114,6 +121,9 @@ pub(crate) struct Worker {
     path_error: Option<(String, String)>,
     last_view: Option<PluginInstallView>,
     last_user_error_logged: Option<String>,
+    /// Last OBS-running state seen by health polling (or seeded by startup discovery).
+    /// `None` until startup confirms it; drives closed->open rescan and open->closed flag clear.
+    obs_running_last: Option<bool>,
 }
 
 impl Worker {
@@ -163,6 +173,7 @@ impl Worker {
             path_error: None,
             last_view: None,
             last_user_error_logged: None,
+            obs_running_last: None,
         }
     }
 
@@ -908,7 +919,47 @@ impl Worker {
             }
         }
 
+        // Seed health-poll tracking from the final discovery pass so the next tick can tell a
+        // closed->open or open->closed transition without any extra process check.
+        self.obs_running_last = Some(self.discovery.any_running());
         self.push_view(&mut events, true);
+        events
+    }
+
+    /// Periodic detect-and-guide health poll (called on the idle `HEALTH_POLL_MS` timeout).
+    ///
+    /// While OBS is closed only the cheap `Platform::any_obs_running` process check runs:
+    /// no discovery, filesystem/plugin probes or events. When OBS opens (first observed
+    /// running), discovery is refreshed once so running flags/targets are current; while
+    /// OBS stays open the view is rebuilt cheaply (it checks target file presence) and emitted
+    /// only when it differs from `last_view`. A single open->closed transition refreshes
+    /// discovery to clear stale running flags and emit the changed view once.
+    ///
+    /// Never writes files, stages/applies plugin changes, logs, shows notices or elevates.
+    pub(crate) fn on_health_tick(&mut self) -> Vec<InstallEvent> {
+        let mut events = Vec::new();
+        if self.is_shutdown() || !self.scanned || self.pending.is_some() {
+            return events;
+        }
+        let running = self.platform.any_obs_running();
+        let was_running = self.obs_running_last.replace(running);
+        if !running {
+            if was_running == Some(true) {
+                // OBS closed: refresh once so stale running flags are cleared.
+                self.rescan();
+            } else {
+                return events;
+            }
+        } else if was_running != Some(true) {
+            // OBS opened (or first observed running): refresh discovery for running flags,
+            // targets and versions.
+            self.rescan();
+        }
+        let view = self.build_view_with(self.override_state.clone());
+        if self.last_view.as_ref() != Some(&view) {
+            self.last_view = Some(view.clone());
+            events.push(InstallEvent::View(view));
+        }
         events
     }
 
@@ -1590,9 +1641,16 @@ fn worker_loop_inner(mut worker: Worker, rx: Receiver<InstallCommand>, tx: Sende
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            match rx.recv() {
+            match rx.recv_timeout(Duration::from_millis(HEALTH_POLL_MS)) {
                 Ok(cmd) => cmd,
-                Err(_) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if worker.is_shutdown() {
+                        break;
+                    }
+                    send_all(&tx, worker.on_health_tick());
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         };
         let mut batch = vec![first];

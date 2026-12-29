@@ -5,6 +5,12 @@
 //! actions (`InstallOrUpdate`, `Uninstall`, `RestartObs`) or when applying an already-requested
 //! pending action after OBS exits / on the next startup. [`InstallCommand::Scan`],
 //! [`InstallCommand::Context`] and [`InstallCommand::SetObsPath`] only update status.
+//!
+//! While idle (`HEALTH_POLL_MS` = 2 s) the worker also performs detect-and-guide periodic health
+//! detection so status recovers after the plugin is installed/removed or OBS is started/stopped
+//! while the app runs. It only inspects anything while OBS is open (a cheap process check when
+//! closed), never writes files, never installs/updates/restarts OBS and never prompts for UAC;
+//! it emits a view only when the observed status changes.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

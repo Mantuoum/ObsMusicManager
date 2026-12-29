@@ -57,9 +57,10 @@ layouts, build/install/test) and `themes/README.md`. `F01_WORK.md` and
   freeze `Snapshot::demo()`, normal runs follow the live core; snapshots are 2x on this 200% DPI
   PC). Never claim UI works without viewing a snapshot; never leave a GUI/test instance running.
 - **UI smoke:** `powershell -ExecutionPolicy Bypass -File scripts\ui-smoke.ps1 [-Exe path]` runs
-  every demo scene (currently 69) at 1280x800 and 960x600 with a fresh temp `OMM_CONFIG_DIR`,
+  every demo scene (currently 70) at 1280x800 and 960x600 with a fresh temp `OMM_CONFIG_DIR`,
   checking non-empty PNGs and tree keys/visibility/text. Add fixtures and smoke assertions for
-  new UI; latest count/run is in `plan.md`.
+  new UI; latest count/run is in `plan.md`. Removed `demo-audio-tracks-empty`; added
+  `demo-excluded-main` and `demo-plugin-loaded-waiting`.
 - **Review build:** `cargo build --release`, then copy `target\release\obs-music-manager.exe` to
   `review\obs-music-manager.exe`. Release builds use the Windows GUI subsystem (no console);
   debug keeps the console for logs. A running exe locks the file - wait for the user to close it
@@ -83,11 +84,12 @@ layouts, build/install/test) and `themes/README.md`. `F01_WORK.md` and
 - Local environment: OBS 33.0.3, VB-Audio Virtual Cable, yt-dlp and ffmpeg on PATH. Rune
   reference checkout if needed: `C:\My files\Open code projects\temp\rune-ref` (re-clone:
   `git clone --depth 1 --branch dev https://github.com/anomalyco/rune`).
-- Baseline at last full verification (2026-12-26, `139de40`; re-run and update `plan.md` when it
-  changes): **791 lib passed / 5 ignored**, `mvp_flow` **1 passed / 1 ignored**, doc tests 0,
-  UI smoke **138 runs / 69 scenes** pass, fmt/clippy clean. Release idle (OBS disconnected):
-  hidden tray **15.7 MB** working set / ~0% CPU; visible window **49.0 MB** working set (19.4 MB
-  private) / ~0.03% CPU all cores.
+- Baseline at last full verification (2026-12-29; re-run and update `plan.md` when it
+  changes): **802 lib passed / 5 ignored**, `mvp_flow` **1 passed / 1 ignored**, doc tests 0,
+  UI smoke **140 runs / 70 scenes** pass, fmt/clippy clean. Release idle has **not** been
+  re-measured on this build yet (earlier baseline on a previous build, OBS disconnected:
+  hidden tray ~15.7 MB working set / ~0% CPU; visible window ~49.0 MB working set, ~19.4 MB
+  private / ~0.03% CPU all cores).
 
 ## Architecture & invariants
 
@@ -140,60 +142,84 @@ layouts, build/install/test) and `themes/README.md`. `F01_WORK.md` and
   separate lazy mixer/source (`audio::spawn()`) with its own `preview_device`/`preview_volume`
   (default 0.5, Windows default device), preview voice tokens and `preview_audio_session` event
   tagging; it never touches OBS/cable or main playback and tears down after end/stop/error.
-- **Routes & persisted data** (`src/api.rs`, `src/storage/mod.rs`): `SCHEMA_VERSION = 8`. Fresh
-  settings use `AudioRoute::ObsPlugin`; pre-v7 files without `audio_route` migrate to `Cable`,
-  explicit v7+ values stay; unknown/null maps to `ObsPlugin`; `Snapshot::demo()` and preview/tone
-  mixers stay Cable. v8 added `auto_manage_obs_source = true`, `source_excluded_scenes = []`,
-  `obs_source_audio_tracks = [1]` (1..=6, sorted/deduped, empty allowed; lenient deserializer
-  never quarantines settings). v6 added `output_device_selected`; v7 added `audio_route` +
-  `obs_install_path`. Files with `version > SCHEMA_VERSION` are quarantined to `.corrupt` on
-  load/save (never overwrite/rotate over `.bak`). Saves: atomic tmp -> rotate valid main to
-  `.bak` -> rename; corrupt main -> `.corrupt` then `.bak`; normalize on load. Config dir is
+- **Routes & persisted data** (`src/api.rs`, `src/storage/mod.rs`): `SCHEMA_VERSION = 9`.
+  Fresh settings use `AudioRoute::ObsPlugin`; pre-v7 files without `audio_route` migrate to
+  `Cable`, explicit v7+ values stay; unknown/null maps to `ObsPlugin`; `Snapshot::demo()` and
+  preview/tone mixers stay Cable. v6 added `output_device_selected`; v7 added `audio_route` +
+  `obs_install_path`; v8 added `auto_manage_obs_source = true`, `source_excluded_scenes = []`;
+  **v9 removed `obs_source_audio_tracks` completely** (older v8 files carrying it load cleanly
+  and the unknown field is dropped on the next save). The app never calls
+  `SetInputAudioTracks`/`GetInputAudioTracks`; the source keeps OBS's default audio tracks.
+  Files with `version > SCHEMA_VERSION` (v10+) are quarantined to `.corrupt` on load/save
+  (never overwrite/rotate over `.bak`). Saves: atomic tmp -> rotate valid main to `.bak` ->
+  rename; corrupt main -> `.corrupt` then `.bak`; normalize on load. Config dir is
   `<exe dir>/config` or `OMM_CONFIG_DIR`.
 - **OBS worker** (`src/obs/`): hand-rolled obs-websocket v5 over blocking tungstenite; retries
   with backoff using the last `Connect` config. Commands/events are documented in
-  `src/obs/mod.rs` (`SetupSource`, `RemoveSource`, `SyncAutoSources`, `ApplySourceAudioTracks`,
-  `WatchSource`, `Activity`, `Get/SetInputAudioTracks`). Emits `Activity` before `Connected`
+  `src/obs/mod.rs` (`SetupSource`, `RemoveSource`, `SyncAutoSources`, `WatchSource`,
+  `PluginKindObserved`, `Activity`). Emits `Activity` before `Connected`
   (`Activity -> Connected -> Scenes`); activity polls every 500 ms, timeout/generic failures
   retain the last-known value, 204/`UnknownRequestType` disables that request and forces false.
   `Connected.version` is the **obs-websocket** version, not OBS Studio. `Disconnected` clears
   `obs.scenes`/`obs.current_scene` while playback/live scene continues. `SetupSource` is
   idempotent/route-aware: cable ensures `wasapi_input_capture` on CABLE Output; plugin checks
   `GetInputKindList` and reuses/creates `obs_music_manager_source`; monitor NONE; manual setup
-  re-enables disabled items, automatic sync never does; never touches the other route's input.
-- **Automatic OBS source management & two-way sync** (`src/core/auto_source.rs`,
+  re-enables disabled items, automatic sync never does; never touches the other route's input
+  or any audio-track selection. While connected the worker probes `GetInputKindList` right
+  after connect + the initial scene fetch and every `PLUGIN_KIND_POLL_INTERVAL` (2 s) with a
+  bounded timeout, emitting `PluginKindObserved { available }` only on first probe/change;
+  `UnknownRequestType` disables the probe for the session and emits false once; generic
+  failures/timeouts are silent and never end the session. `ObsState.plugin_kind_available:
+  Option<bool>` is runtime-only (`None` unknown/disconnected, `Some(true)` OBS lists the plugin
+  kind, `Some(false)` connected but not listed), cleared on disconnect.
+- **Automatic OBS source management & exclusions** (`src/core/auto_source.rs`,
   `src/core/engine.rs`, `src/obs/`, `src/ui/settings/source_management.rs`): default on; exact
-  trimmed/case-sensitive excluded scenes are never auto-changed/cleaned/auto-started. Target
-  scenes = managed scenes with a bound playlist of >= 1 item; cleanup scenes = all managed.
+  trimmed/case-sensitive excluded scenes are never auto-changed/cleaned/auto-started, hidden
+  from the Scenes panel, Scene Playlist selection/panel and Library "Add to…" menu (saved
+  playlists stay; only in Settings exclusions), and silent: switching OBS to one saves the old
+  position, fades/stops the old voice with scene-transition semantics, clears playback
+  bindings/active runtime, keeps `live_scene` internally and never starts its playlist;
+  unexcluding the live scene reactivates per `on_enter` (unrelated settings edits never
+  reactivate; auto-start skips them). Automatic placement adds the source to non-excluded
+  scenes as soon as their playlist gets music and **keeps an existing placed source** when the
+  playlist later becomes empty (does NOT remove it from non-excluded scenes); never re-enables
+  disabled items/duplicates; only **top-level scene items** (OBS group children untouched).
   Worker ensures exact `api::obs_source_name(base, route)` (plugin `"<base> (Direct)"`, cable
-  `"<base>"`; default base `Scene Music`); plugin route requires plugin kind or fails with no
-  changes/cleanup; adds enabled top-level items only where missing (never re-enables disabled,
-  never duplicates); only **top-level scene items** are seen/changed (OBS group children
-  untouched). Always applies OBS audio tracks even with auto off. `SyncAutoSources` (with
-  monotonic `generation`, only sent when its signature changes) ignores stale results;
-  pending exact `CleanupSource { route, name }` entries cover route changes and source renames
-  (retried on failure, run even with empty targets, never delete inputs or touch foreign
-  kinds). Known limitation: stale old-name/inactive-route items in scenes excluded at cleanup
-  time or appearing later are not retroactively cleaned once an entry is confirmed. Auto-start
-  only when sync added the source to the live scene while playback is `Stopped`, playlist
-  non-empty/not paused, scene not excluded, and `manual_stopped` is false; manual Stop is never
-  overridden. Manual `RemoveObsSource { route }` is exact-name/route-specific, removes matching
-  top-level items in all scenes (incl. disabled/duplicates), never inputs; notices Success
-  (changed), Info (no-op), Warning (failed); success sets runtime
-  `ObsState.auto_source_suppressed` (pauses automatic placement until Setup click/success,
-  route change, auto toggle, reconnect). Runtime `ObsState.auto_source_error` is the last
-  auto-sync failure (one deduped Warning per distinct message; cleared on success, auto off/
-  toggle, route change, disconnect/reconnect, setup). Track lifecycle: desired selection is
-  applied on connect/route change even with auto off; missing exact-name source is an
-  unconfirmed no-op and the saved selection is applied when the source first appears (before
-  adopting OBS tracks); apply timeout 5 s, retries once, then deduped Warning + revert to
-  observed; failed reads never reuse the previous route's tracks; OBS-side tracks are adopted
-  only when confirmed, no apply pending, active route, and value differs (no echo loop).
-  Runtime-only `ObsState.source_presence` (never persisted) drives status/reconcile. Watch polls
-  while connected only: 1.5 s input/tracks poll, scene scan on first/changed/every 4th poll
-  (~6 s), 2 s overall budget aborting on failure, re-sent on `Connected` and survives
-  reconnect. No per-poll disk writes or settings dirtying. Stale saved exclusions show as
-  `Not in OBS`.
+  `"<base>"`; default `Scene Music`); plugin route requires plugin kind or fails with no
+  changes/cleanup; creates only in a target scene and nothing with empty targets.
+  `SyncAutoSources { generation, route, target_scenes, cleanup_scenes, cleanup_sources,
+  excluded_scenes }` (monotonic generation, sent only when its signature changes; signature
+  includes filtered excluded scenes and plugin readiness incl. `plugin_kind_available`)
+  ignores stale results/skips superseded queued syncs; `excluded_scenes` is filtered to current
+  OBS scenes in OBS order (stale names never sent). Worker removes active exact-name source
+  top-level items from excluded scenes without creating/deleting inputs, reports
+  `removed_scenes`/`changed`/failures, skips excluded targets; engine drops removed excluded
+  scenes from `source_presence`. Auto ON = full sync with excluded list; OFF with exclusions =
+  cleanup-only sync (empty target/cleanup/cleanup_sources + excluded list) so exclusion still
+  removes the active source without placement; OFF and none = nothing. Pending exact
+  `CleanupSource { route, name }` entries cover route changes/source renames (retried on
+  failure, run with empty targets, never delete inputs or touch foreign kinds). Known
+  limitation: stale old-name/inactive-route items in scenes excluded at cleanup time or
+  appearing later are not retroactively cleaned once confirmed. Auto-start only when sync added
+  the source to the live scene while `Stopped`, playlist non-empty/not paused, scene not
+  excluded, `manual_stopped` false; manual Stop never overridden. Manual `RemoveObsSource
+  { route }` is exact-name/route-specific, removes matching top-level items in all scenes
+  (incl. disabled/duplicates), never inputs; notices Success/Info(no-op)/Warning; success sets
+  runtime `auto_source_suppressed` (resume on Setup click/success, route change, auto toggle,
+  reconnect). Runtime `auto_source_error` is the last failure (one deduped Warning; cleared on
+  success/auto off/toggle/route change/reconnect/setup). Runtime-only
+  `ObsState.source_presence` drives status/reconcile. Watch polls connected only: input
+  presence 1.5 s, scene scan first/changed/every 4th poll (~6 s), 2 s budget aborting on
+  failure, re-sent on `Connected`, survives reconnect; no per-poll disk writes/dirtying.
+  Stale saved exclusions show `Not in OBS`. Settings -> OBS renders two separate cards: the
+  switch-only Automatic source management card (`obs-auto-source-card`, switch
+  `obs-auto-source-manage`, error/paused rows) and the Scene exclusions card after it in
+  Manage & details (`obs-scene-exclusions-card`, title/desc/count
+  `obs-scene-exclusions-title/desc/count`, offline/stale `obs-scene-exclusions-offline`):
+  rows with scene name, track-count/no-songs subline (`obs-source-tracks-*`), status badge
+  **Present / Disabled in OBS / No songs — skipped / Not present / Excluded / Not in OBS**,
+  switch-style Include/Exclude (`role=switch`, `obs-source-exclude-*`); summary `No scenes
+  excluded` / `1 of 4 scenes excluded` / `All N scenes excluded`.
 - **OBS plugin app side & installer** (`src/plugin/`): always-on named-pipe server
   `\\.\pipe\obs-music-manager-audio-v1`. Constants `PROTOCOL_VERSION = 1`,
   `PLUGIN_VERSION = "0.1.0"` must stay in sync with `plugin/` (CI checks version). **Handshake
@@ -204,7 +230,25 @@ layouts, build/install/test) and `themes/README.md`. `F01_WORK.md` and
   so a 1 s retrying plugin doesn't flicker `Listening`; server/thread spawn failure degrades to
   `Error` link + safe no-op. Installer (`src/plugin/install*`, worker `omm-plugin-install`) is
   **manual trigger only** - never auto-install/auto-upgrade from detection/startup/route
-  change; no `plugin_auto_install` setting. Staged/deferred actions write atomic
+  change; no `plugin_auto_install` setting. Periodic health detection (`HEALTH_POLL_MS = 2000`
+  idle poll) is detect-and-guide only: while OBS is closed only a cheap process check runs (no
+  discovery/filesystem/plugin probes); OBS open/close transitions rescan discovery; while OBS
+  is running it rebuilds the view cheaply (target DLL presence) and emits `View` only when
+  changed; a health tick never stages/applies/logs/notices/elevates/restarts/writes anything.
+  Engine handles `PluginKindObserved` (visible only on change; retries auto-sync because
+  `plugin_kind_available` is part of readiness), resets it on Connected/Disconnected, sends
+  read-only `InstallCommand::Scan` on connect/disconnect, and skips publishing snapshots for
+  duplicate/unchanged installer `View` events (full-view compare). UI plugin
+  details/wizard/checklist/Done tile use one health summary combining files, OBS plugin-kind
+  detection and pipe communication (`Files: …`, `OBS: plugin loaded` / `plugin not loaded` /
+  `checking…` / `connect to check`, `Source: connected` / `waiting for a source` / older plugin
+  etc.) with the same health chips row in details card + wizard plugin step; status `Loaded in
+  OBS — waiting for a source`. Setup plugin step is complete when a healthy current handshake
+  has ready files OR OBS reports plugin kind loaded and files ready (Current/NewerCompatible/
+  NoHandshake, no unhealthy handshake), so setup advances before a source creates the
+  handshake. Plugin details card: status block (primary status + chips + detail), balanced
+  Show/Hide install details toggle + Uninstall row, Target folders / OBS installations sections.
+  Staged/deferred actions write atomic
   `<config>/plugin-pending.json` (`action` + required `version` `0.1.0`; corrupt/mismatch/
   unknown ignored and removed once); pending uninstall clears staging. Startup/OBS-exit/
   RestartObs auto-apply only honors the marker and never triggers UAC (denied stays pending +
@@ -264,8 +308,11 @@ layouts, build/install/test) and `themes/README.md`. `F01_WORK.md` and
   survive snapshots. Shortcuts use shared `api::canonical_shortcut_binding` /
   `ShortcutSettings::enabled_conflict` (don't duplicate parsing in UI); while text editing only
   command chords or f1-f24/printscreen fire; media keys fixed; fixed Delete acts on Main only.
-  Help/Guide copy must stay truthful about what modifies OBS (auto source placement/cleanup
-  when enabled, audio tracks always applied, explicit setup/remove/plugin actions). `ui::run`
+  Settings -> OBS cards: Connection, Audio route, Plugin details, then the separate Automatic
+  source management switch card and Scene exclusions card. Help/Guide copy must stay truthful
+  about what modifies OBS (auto source placement/cleanup when enabled, excluded scenes
+  hidden/silent with active source removed, placement keeps an existing source when a playlist
+  becomes empty, explicit setup/remove/plugin actions; app never changes OBS audio tracks). `ui::run`
   forces Rune's **CPU painter** (`CpuFirst::Only`) unless `RUNE_CPU_FIRST` is set - don't remove
   it; it keeps idle memory/CPU low. Tray Show/Hide, Play/Pause, Exit; single instance
   `dev.obsmm.obsmusicmanager`; close-to-tray when minimized; headless skips OS hooks and tray.

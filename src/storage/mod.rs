@@ -3,7 +3,7 @@
 //! gitignored; it may contain credentials and must never be committed.
 //!
 //! Files: `settings.json`, `library.json`, `playlists.json`. Each is a versioned JSON
-//! document (`{ "version": 8, ... }`). Writes are atomic: serialize to `<file>.tmp`,
+//! document (`{ "version": 9, ... }`). Writes are atomic: serialize to `<file>.tmp`,
 //! rotate a *valid* existing main to `<file>.bak`, then rename the tmp into place.
 //! Loads tolerate a UTF-8 BOM and missing files; a main that fails to parse — or
 //! carries a schema version newer than this build supports — is moved to
@@ -17,7 +17,8 @@
 //! v5 added Library preview device/name/volume; v6 added `output_device_selected`;
 //! v7 added `audio_route` and `obs_install_path`; v8 added `auto_manage_obs_source`
 //! (default true), `source_excluded_scenes` (default empty) and
-//! `obs_source_audio_tracks` (default `[1]`)). `audio_route` defaults to the
+//! `obs_source_audio_tracks`; v9 removed that field (older files that still carry it
+//! load cleanly and it is dropped on the next save)). `audio_route` defaults to the
 //! direct OBS plugin route for fresh installs and v7 files missing the key, while
 //! pre-v7 files without the key migrate to `Cable` (those users were on VB-Audio).
 //!
@@ -40,7 +41,7 @@ use crate::api::{
 };
 
 /// Schema version written into every document (newer versions are rejected on load).
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Upper bound on a single theme JSON file (256 KB).
 const MAX_THEME_FILE_BYTES: u64 = 256 * 1024;
@@ -739,7 +740,6 @@ mod tests {
             obs_install_path: Some("C:/Program Files/obs-studio".into()),
             auto_manage_obs_source: false,
             source_excluded_scenes: vec!["Scene B".into(), "Scene C".into()],
-            obs_source_audio_tracks: vec![2, 4],
         }
     }
 
@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn docs_are_versioned_and_have_no_bom() {
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
         let d = TempDir::new("versioned");
         save_settings(d.path(), &sample_settings()).unwrap();
         save_library(d.path(), &sample_library()).unwrap();
@@ -1760,7 +1760,6 @@ mod tests {
         let s = Settings::default();
         assert!(s.auto_manage_obs_source, "auto management defaults on");
         assert!(s.source_excluded_scenes.is_empty());
-        assert_eq!(s.obs_source_audio_tracks, vec![1], "default Track 1");
     }
 
     #[test]
@@ -1776,13 +1775,12 @@ mod tests {
             s.source_excluded_scenes.is_empty(),
             "v8 default: no exclusions"
         );
-        assert_eq!(s.obs_source_audio_tracks, vec![1], "v8 default: Track 1");
         assert_eq!(s.audio_route, AudioRoute::Cable, "v7 route preserved");
         assert_eq!(s.obs_source_name, "My Tunes");
     }
 
     #[test]
-    fn source_exclusions_and_audio_tracks_are_normalized_on_load() {
+    fn source_exclusions_are_normalized_on_load() {
         let d = TempDir::new("v8-normalize");
         raw_doc(
             &d.path().join("settings.json"),
@@ -1790,53 +1788,50 @@ mod tests {
                 "version": 8,
                 "settings": {
                     "source_excluded_scenes": [" Scene 1 ", "", "Scene 1", "Scene 2", "  ", "Scene 2"],
-                    "obs_source_audio_tracks": [6, 0, 2, 2, 9, 4, 1, 7]
+                    "auto_manage_obs_source": false
                 }
             }"#,
         );
         let s = load_settings(d.path());
         assert_eq!(s.source_excluded_scenes, vec!["Scene 1", "Scene 2"]);
-        assert_eq!(s.obs_source_audio_tracks, vec![1, 2, 4, 6]);
-
-        // An explicitly empty track selection stays empty (no tracks assigned).
-        raw_doc(
-            &d.path().join("settings.json"),
-            r#"{ "version": 8, "settings": { "obs_source_audio_tracks": [], "auto_manage_obs_source": false } }"#,
-        );
-        let s = load_settings(d.path());
-        assert!(s.obs_source_audio_tracks.is_empty());
         assert!(!s.auto_manage_obs_source);
     }
 
     #[test]
-    fn malformed_audio_track_values_do_not_quarantine_settings() {
-        let d = TempDir::new("v8-tracks-tolerant");
-        for (bad, want) in [
-            (r#"[-1]"#, vec![1u8]),
-            (r#"[300]"#, vec![1]),
-            (r#""2,4""#, vec![1]),
-            (r#"{"1":true}"#, vec![1]),
-            (r#"5"#, vec![1]),
-            (r#"null"#, vec![1]),
-            (r#"[0, 9]"#, vec![1]),
-            (r#"["2", null, 4]"#, vec![4]),
-        ] {
-            raw_doc(
-                &d.path().join("settings.json"),
-                &format!(
-                    r#"{{ "version": 8, "settings": {{ "obs_source_audio_tracks": {bad}, "volume": 0.42, "theme": "mocha", "obs_source_name": "Kept" }} }}"#
-                ),
-            );
-            let s = load_settings(d.path());
-            assert_eq!(s.obs_source_audio_tracks, want, "{bad}");
-            assert_eq!(s.volume, 0.42, "other fields survive {bad}");
-            assert_eq!(s.theme, "mocha", "other fields survive {bad}");
-            assert_eq!(s.obs_source_name, "Kept", "other fields survive {bad}");
-            assert!(
-                !d.path().join("settings.json.corrupt").exists(),
-                "tolerated value must not quarantine settings: {bad}"
-            );
-        }
+    fn v8_settings_with_audio_tracks_field_load_and_drop_it_on_save() {
+        let d = TempDir::new("v8-tracks-removed");
+        raw_doc(
+            &d.path().join("settings.json"),
+            r#"{
+                "version": 8,
+                "settings": {
+                    "obs_source_audio_tracks": [2, 4],
+                    "volume": 0.42,
+                    "theme": "mocha",
+                    "obs_source_name": "Kept"
+                }
+            }"#,
+        );
+        let s = load_settings(d.path());
+        assert_eq!(s.volume, 0.42, "other fields survive");
+        assert_eq!(s.theme, "mocha");
+        assert_eq!(s.obs_source_name, "Kept");
+        assert!(
+            !d.path().join("settings.json.corrupt").exists(),
+            "removed field must not quarantine settings"
+        );
+
+        save_settings(d.path(), &s).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(written["version"], SCHEMA_VERSION);
+        assert_eq!(written["settings"]["volume"], 0.42);
+        assert_eq!(written["settings"]["theme"], "mocha");
+        assert!(
+            written["settings"].get("obs_source_audio_tracks").is_none(),
+            "removed field must not be written back"
+        );
+        assert_eq!(load_settings(d.path()), s);
     }
 
     #[test]
@@ -1845,35 +1840,28 @@ mod tests {
         let mut s = Settings {
             auto_manage_obs_source: false,
             source_excluded_scenes: vec!["Scene 3".into(), "Scene 1".into()],
-            obs_source_audio_tracks: vec![1, 3, 6],
             ..Settings::default()
         };
         save_settings(d.path(), &s).unwrap();
         assert_eq!(load_settings(d.path()), s);
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(d.path().join("settings.json")).unwrap()).unwrap();
-        assert_eq!(written["version"], 8);
+        assert_eq!(written["version"], SCHEMA_VERSION);
         assert_eq!(written["settings"]["auto_manage_obs_source"], false);
         assert_eq!(
             written["settings"]["source_excluded_scenes"],
             serde_json::json!(["Scene 3", "Scene 1"])
         );
-        assert_eq!(
-            written["settings"]["obs_source_audio_tracks"],
-            serde_json::json!([1, 3, 6])
-        );
 
-        s.obs_source_audio_tracks = vec![5, 5, 0, 2];
         s.source_excluded_scenes = vec![" Scene X ".into(), "".into(), "Scene X".into()];
         s.normalize();
-        assert_eq!(s.obs_source_audio_tracks, vec![2, 5]);
         assert_eq!(s.source_excluded_scenes, vec!["Scene X"]);
     }
 
     #[test]
-    fn future_v9_settings_are_quarantined() {
-        let d = TempDir::new("v9-quarantine");
-        let body = r#"{ "version": 9, "settings": { "obs_host": "from-v9", "auto_manage_obs_source": false } }"#;
+    fn future_v10_settings_are_quarantined() {
+        let d = TempDir::new("v10-quarantine");
+        let body = r#"{ "version": 10, "settings": { "obs_host": "from-v10", "auto_manage_obs_source": false } }"#;
         raw_doc(&d.path().join("settings.json"), body);
         assert_eq!(load_settings(d.path()), Settings::default());
         assert_eq!(

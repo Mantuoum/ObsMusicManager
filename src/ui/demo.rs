@@ -180,6 +180,17 @@ fn scene_demo_playlist_selected(s: &mut AppState) {
     select_playlist_item(s);
 }
 
+/// Main screen with Scene 2 excluded: the Scenes panel hides it, a selection on the excluded
+/// scene falls back to the visible current scene (Scene 1), and Scene Playlist shows Scene 1.
+fn scene_demo_excluded_main(s: &mut AppState) {
+    scene_demo(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.settings.source_excluded_scenes = vec!["Scene 2".into()];
+    s.last_snapshot = Arc::new(snap);
+    s.selected_scene = Some("Scene 2".into());
+    fix_selected_scene(s);
+}
+
 /// Pins a toast with no expiry (frozen demo snapshots never run `poll`).
 fn frozen_toast(s: &mut AppState, kind: ToastKind, message: &str) {
     s.toast = Some(ToastState {
@@ -279,6 +290,7 @@ fn scene_demo_offline(s: &mut AppState) {
     snap.obs.connected = false;
     snap.obs.current_scene = None;
     snap.obs.scenes.clear();
+    snap.obs.plugin_kind_available = None;
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(false)],
         ..demo_plugin_install_missing()
@@ -385,6 +397,7 @@ fn scene_demo_settings_obs(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = false;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(false);
     snap.plugin_link = PluginLinkView::default();
     snap.plugin_install = demo_plugin_install_missing();
     set_frozen_snapshot(s, snap);
@@ -461,6 +474,7 @@ fn scene_wizard_cable_done(s: &mut AppState) {
         "Created 'Scene Music'; added it to 2 scenes; select \"CABLE Output\" as the device for 'Scene Music' in OBS (Source Properties) if it is not set yet."
             .into(),
     );
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(true)],
         selected_obs_path: None,
@@ -497,6 +511,7 @@ fn scene_demo_plugin_connected(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = true;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Connected,
         plugin_version: Some("0.1.0".into()),
@@ -538,6 +553,7 @@ fn scene_demo_plugin_upgrade(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = false;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Connected,
         plugin_version: Some("0.0.9".into()),
@@ -577,6 +593,7 @@ fn scene_demo_plugin_elevation(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.audio_route = AudioRoute::ObsPlugin;
+    snap.obs.plugin_kind_available = Some(false);
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(true)],
         selected_obs_path: None,
@@ -604,6 +621,7 @@ fn scene_demo_plugin_deferred(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = true;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Connected,
         plugin_version: Some("0.0.9".into()),
@@ -647,6 +665,7 @@ fn scene_demo_plugin_error(s: &mut AppState) {
     snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.obs.connected = false;
     snap.obs.version.clear();
+    snap.obs.plugin_kind_available = None;
     snap.obs.error = Some(
         "Could not connect to OBS at 127.0.0.1:4455: connection refused (os error 10061)".into(),
     );
@@ -687,6 +706,7 @@ fn scene_demo_plugin_rejected(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.version = "5.5.0".into();
     snap.obs.error = None;
+    snap.obs.plugin_kind_available = Some(false);
     snap.plugin_install.obs = vec![obs_regular_install(true)];
     let notice = Notice {
         seq: 1,
@@ -709,6 +729,7 @@ fn scene_demo_plugin_working(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.audio_route = AudioRoute::ObsPlugin;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(true)],
         selected_obs_path: None,
@@ -733,6 +754,7 @@ fn scene_demo_plugin_outdated(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = false;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Connected,
         plugin_version: Some("0.0.9".into()),
@@ -765,6 +787,7 @@ fn scene_demo_plugin_nohandshake(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = false;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(false);
     snap.plugin_link = PluginLinkView::default();
     snap.plugin_install = PluginInstallView {
         obs: vec![obs_regular_install(true)],
@@ -782,12 +805,23 @@ fn scene_demo_plugin_nohandshake(s: &mut AppState) {
     focus_wizard_step(s, WizardStep::Plugin);
 }
 
+/// Settings → OBS with plugin files installed and OBS reporting the plugin kind loaded, but no
+/// source handshake yet: the plugin step reads "Loaded in OBS — waiting for a source", its
+/// health chips show files installed, plugin loaded and source waiting, and Continue is enabled.
+fn scene_demo_plugin_loaded_waiting(s: &mut AppState) {
+    scene_demo_plugin_nohandshake(s);
+    let mut snap = (*s.last_snapshot).clone();
+    snap.obs.plugin_kind_available = Some(true);
+    set_frozen_snapshot(s, snap);
+}
+
 /// Settings → OBS with OBS 32 installed (too old for the direct plugin): UnsupportedObs,
 /// Install and Uninstall disabled, no inline close/reopen note.
 fn scene_demo_plugin_unsupported(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.audio_route = AudioRoute::ObsPlugin;
+    snap.obs.plugin_kind_available = Some(false);
     snap.plugin_install = PluginInstallView {
         obs: vec![ObsInstallView {
             path: PathBuf::from(r"C:\Program Files\obs-studio"),
@@ -821,6 +855,7 @@ fn scene_demo_plugin_selected_folder(s: &mut AppState) {
     snap.obs.connected = true;
     snap.obs.streaming = false;
     snap.obs.recording = false;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Connected,
         plugin_version: Some("0.0.9".into()),
@@ -874,6 +909,7 @@ fn scene_demo_plugin_incompatible(s: &mut AppState) {
     scene_demo_settings(s, SettingsTab::Obs);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.audio_route = AudioRoute::ObsPlugin;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Incompatible,
         plugin_version: Some("0.2.0".into()),
@@ -906,6 +942,7 @@ fn scene_demo_plugin_route_offline(s: &mut AppState) {
     snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.audio.device_name = "OBS source plugin (direct)".into();
     snap.audio.device_ok = true;
+    snap.obs.plugin_kind_available = Some(true);
     snap.plugin_link = PluginLinkView {
         state: PluginLinkState::Error,
         plugin_version: None,
@@ -927,6 +964,7 @@ fn scene_demo_plugin_route_missing(s: &mut AppState) {
     snap.settings.audio_route = AudioRoute::ObsPlugin;
     snap.audio.device_name = "OBS source plugin (direct)".into();
     snap.audio.device_ok = true;
+    snap.obs.plugin_kind_available = Some(false);
     snap.plugin_link = PluginLinkView::default();
     snap.plugin_install = demo_plugin_install_missing();
     set_frozen_snapshot(s, snap);
@@ -942,6 +980,7 @@ fn scene_demo_setup_message(s: &mut AppState) {
     snap.audio.device_ok = true;
     snap.obs.connected = true;
     snap.obs.version = "5.5.0".into();
+    snap.obs.plugin_kind_available = Some(true);
     snap.obs.setup_ok = true;
     snap.obs.setup_message = Some(
         "Plugin source 'Scene Music (Direct)' added to 2 scenes (2 added). The VB-Cable source 'Scene Music' is left in place."
@@ -979,6 +1018,7 @@ fn scene_demo_settings_first_run(s: &mut AppState) {
     snap.obs.scenes.clear();
     snap.obs.current_scene = None;
     snap.obs.error = None;
+    snap.obs.plugin_kind_available = None;
     snap.obs.setup_message = None;
     snap.logs = vec![LogLine {
         level: "info".into(),
@@ -991,16 +1031,15 @@ fn scene_demo_settings_first_run(s: &mut AppState) {
     set_frozen_snapshot(s, snap);
 }
 
-/// Settings → OBS manage screen (setup complete) with automatic source management
-/// active: one excluded scene, tracks 1/2/4 selected and mixed per-scene live source
-/// status from the snapshot (Present, Disabled in OBS, Excluded, No songs — skipped for
-/// the empty Scene 4 playlist).
+/// Settings → OBS manage screen (setup complete) with automatic source management active:
+/// one excluded scene and mixed per-scene live source status from the snapshot (Present,
+/// Disabled in OBS, Excluded, No songs — skipped for the empty Scene 4 playlist), with the
+/// separate Scene exclusions card scrolled into view.
 fn scene_demo_settings_source_management(s: &mut AppState) {
     scene_demo_setup_message(s);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.auto_manage_obs_source = true;
     snap.settings.source_excluded_scenes = vec!["Scene 3".into()];
-    snap.settings.obs_source_audio_tracks = vec![1, 2, 4];
     snap.obs.scenes = vec![
         "Scene 1".into(),
         "Scene 2".into(),
@@ -1014,7 +1053,7 @@ fn scene_demo_settings_source_management(s: &mut AppState) {
         disabled_scenes: vec!["Scene 2".into()],
     };
     set_frozen_snapshot(s, snap);
-    scroll_demo_to(s, "obs-auto-source-card");
+    scroll_demo_to(s, "obs-scene-exclusions-card");
 }
 
 /// Guided setup complete from live source presence only (`setup_message` is `None`):
@@ -1069,18 +1108,9 @@ fn scene_source_paused(s: &mut AppState) {
     scroll_demo_to(s, "obs-auto-source-card");
 }
 
-/// Completed setup with no OBS audio tracks selected: the tracks card shows the amber
-/// warning instead of a "Mixed into" summary.
-fn scene_audio_tracks_empty(s: &mut AppState) {
-    scene_demo_setup_message(s);
-    let mut snap = (*s.last_snapshot).clone();
-    snap.settings.obs_source_audio_tracks.clear();
-    set_frozen_snapshot(s, snap);
-    scroll_demo_to(s, "obs-audio-tracks-card");
-}
-
 /// Completed setup with a saved exclusion whose scene OBS no longer reports: the exclusion
-/// list still shows the stale name as "Not in OBS" (checked, so it can be un-excluded).
+/// list still shows the stale name as "Not in OBS" (checked, so it can be un-excluded, with
+/// the Scene exclusions card scrolled into view).
 fn scene_source_stale_exclusion(s: &mut AppState) {
     scene_demo_setup_message(s);
     let mut snap = (*s.last_snapshot).clone();
@@ -1096,11 +1126,11 @@ fn scene_source_stale_exclusion(s: &mut AppState) {
         disabled_scenes: Vec::new(),
     };
     set_frozen_snapshot(s, snap);
-    scroll_demo_to(s, "obs-auto-source-card");
+    scroll_demo_to(s, "obs-scene-exclusions-card");
 }
 
-/// Completed setup with OBS connected but reporting no scenes: the card says "No scenes
-/// reported by OBS." (not the offline connect hint).
+/// Completed setup with OBS connected but reporting no scenes: the Scene exclusions card
+/// says "No scenes reported by OBS." (not the offline connect hint).
 fn scene_source_no_scenes(s: &mut AppState) {
     scene_demo_setup_message(s);
     let mut snap = (*s.last_snapshot).clone();
@@ -1109,7 +1139,7 @@ fn scene_source_no_scenes(s: &mut AppState) {
     snap.obs.current_scene = None;
     snap.obs.source_presence = ObsSourcePresence::default();
     set_frozen_snapshot(s, snap);
-    scroll_demo_to(s, "obs-auto-source-card");
+    scroll_demo_to(s, "obs-scene-exclusions-card");
 }
 
 /// Headless fixture helper: queues a scroll-into-view for `key` so the first rendered
@@ -1122,25 +1152,25 @@ fn scroll_demo_to(s: &AppState, key: &'static str) {
 }
 
 /// Settings → OBS on a truly offline first-run style screen with automatic source
-/// management off, no scenes known and only Track 6 selected: the wizard shows the offline
-/// Connect step and the Automatic source management card (scrolled into view) shows the
-/// offline connect hint and the audio tracks card has no "Mixed into" summary.
+/// management off and no scenes known: the wizard shows the offline Connect step, the
+/// Automatic source management card sits above and the Scene exclusions card (scrolled into
+/// view) shows the offline connect hint.
 fn scene_demo_settings_source_management_offline(s: &mut AppState) {
     scene_demo_setup_message(s);
     let mut snap = (*s.last_snapshot).clone();
     snap.settings.auto_manage_obs_source = false;
     snap.settings.source_excluded_scenes.clear();
-    snap.settings.obs_source_audio_tracks = vec![6];
     snap.obs.connected = false;
     snap.obs.version.clear();
     snap.obs.scenes.clear();
     snap.obs.current_scene = None;
     snap.obs.setup_message = None;
     snap.obs.error = None;
+    snap.obs.plugin_kind_available = None;
     snap.obs.source_presence = ObsSourcePresence::default();
     snap.plugin_link = PluginLinkView::default();
     set_frozen_snapshot(s, snap);
-    scroll_demo_to(s, "obs-auto-source-card");
+    scroll_demo_to(s, "obs-scene-exclusions-card");
 }
 
 /// Settings → OBS with a failed source removal result (`setup_ok = false`): the setup message
@@ -1262,6 +1292,7 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-url", scene_demo_url),
     ("demo-new-group", scene_demo_new_group),
     ("demo-playlist-selected", scene_demo_playlist_selected),
+    ("demo-excluded-main", scene_demo_excluded_main),
     ("demo-toast-error", scene_demo_toast_error),
     ("demo-toast-warning", scene_demo_toast_warning),
     ("demo-log", scene_demo_log),
@@ -1303,6 +1334,10 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-plugin-working", scene_demo_plugin_working),
     ("demo-plugin-outdated", scene_demo_plugin_outdated),
     ("demo-plugin-nohandshake", scene_demo_plugin_nohandshake),
+    (
+        "demo-plugin-loaded-waiting",
+        scene_demo_plugin_loaded_waiting,
+    ),
     ("demo-plugin-unsupported", scene_demo_plugin_unsupported),
     (
         "demo-plugin-selected-folder",
@@ -1324,7 +1359,6 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-source-stale-exclusion", scene_source_stale_exclusion),
     ("demo-source-paused", scene_source_paused),
     ("demo-auto-source-error", scene_auto_source_error),
-    ("demo-audio-tracks-empty", scene_audio_tracks_empty),
     // Guided OBS setup states (numbered checklist + step-by-step wizard + Done action tiles).
     // Aliases name the flow steps explicitly; the setup card derives its expanded step from
     // the snapshot (Connect offline, Route once connected on the default route, Plugin once

@@ -12,11 +12,11 @@ use super::theme::{ItemMetrics, Pal, Radius, Space, Widths};
 use super::track_widgets::{cover_block, kind_tag, meta_row, track_surface, ItemCtx};
 use super::widgets::{self, *};
 use super::{
-    note_cover_visible, panel_header, playlist_for_scene, toggle_select, AppState, CoverPanel,
-    PanelId,
+    note_cover_visible, panel_header, playlist_for_scene, playlist_is_excluded, scene_is_excluded,
+    selected_playlist, toggle_select, AppState, CoverPanel, PanelId,
 };
 use crate::api::{
-    Command, ItemView, OnEnter, PlayState, PlaybackView, Playlist, PlaylistId, TrackId,
+    Command, ItemView, OnEnter, PlayState, PlaybackView, Playlist, PlaylistId, Settings, TrackId,
 };
 use rune_kit::ScrollBar as _;
 
@@ -50,10 +50,14 @@ fn mark_playlist_pane(el: El) -> El {
         })
 }
 
+/// `true` when `pl` is the playback playlist and its scene is not excluded.
+fn is_live_playlist_for(pb: &PlaybackView, settings: &Settings, pl: &Playlist) -> bool {
+    !playlist_is_excluded(settings, pl) && pb.playlist_id == Some(pl.id)
+}
+
 /// `true` when this playlist is the one currently producing audio.
 fn is_live_playlist(s: &AppState, pl: &Playlist) -> bool {
-    let pb = &s.snap().playback;
-    pb.playlist_id == Some(pl.id)
+    is_live_playlist_for(&s.snap().playback, s.settings(), pl)
 }
 
 /// `true` when `tid` is the live (playing or paused) voice of playlist `pl_id`. A selected
@@ -253,7 +257,10 @@ fn playlist_item_row(
                   payload: &PlaylistItemDrag,
                   _pt: rune::PointerEvent,
                   _tx: &mut Tx| {
-                if payload.playlist_id == pl_id && payload.from != idx {
+                if payload.playlist_id == pl_id
+                    && payload.from != idx
+                    && selected_playlist(s).is_some_and(|pl| pl.id == pl_id)
+                {
                     s.selected_pane = PanelId::Playlist;
                     s.send(Command::MovePlaylistItem {
                         playlist_id: pl_id,
@@ -374,7 +381,10 @@ fn playlist_item_card(
                   payload: &PlaylistItemDrag,
                   _pt: rune::PointerEvent,
                   _tx: &mut Tx| {
-                if payload.playlist_id == pl_id && payload.from != idx {
+                if payload.playlist_id == pl_id
+                    && payload.from != idx
+                    && selected_playlist(s).is_some_and(|pl| pl.id == pl_id)
+                {
                     s.selected_pane = PanelId::Playlist;
                     s.send(Command::MovePlaylistItem {
                         playlist_id: pl_id,
@@ -416,7 +426,12 @@ fn playlist_item_card(
 
 pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
     let snap = s.snap();
-    let scene = s.selected_scene.clone();
+    // An excluded selected scene (e.g. toggled just now) behaves like no selection until the
+    // engine/poll fallback moves the selection to a visible scene.
+    let scene = s
+        .selected_scene
+        .clone()
+        .filter(|sc| !scene_is_excluded(s.settings(), sc));
     let pl = playlist_for_scene(snap, scene.as_deref());
 
     let count = pl.map(|pl| format!("{}", pl.items.len()));
@@ -440,15 +455,13 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                   payload: &LibraryDrag,
                   _pt: rune::PointerEvent,
                   _tx: &mut Tx| {
-                s.selected_pane = PanelId::Playlist;
-                let Some(pid) =
-                    playlist_for_scene(s.snap(), s.selected_scene.as_deref()).map(|pl| pl.id)
-                else {
+                let Some(pid) = selected_playlist(s).map(|pl| pl.id) else {
                     return;
                 };
                 if payload.track_ids.is_empty() {
                     return;
                 }
+                s.selected_pane = PanelId::Playlist;
                 s.send(Command::AddToPlaylist {
                     playlist_id: pid,
                     track_ids: payload.track_ids.clone(),
@@ -464,7 +477,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             ),
             None => (
                 "No scene selected".to_string(),
-                "Connect OBS and select a scene in the Scenes panel to edit its playlist."
+                "Select a scene in the Scenes panel to edit its playlist. Excluded scenes are managed in Settings \u{2192} OBS."
                     .to_string(),
             ),
         };
@@ -746,6 +759,39 @@ mod tests {
             !item_is_playing(&stopped, 1, true, 3),
             "Stopped clears the playing highlight"
         );
+    }
+
+    #[test]
+    fn live_playlist_is_ignored_when_its_scene_is_excluded() {
+        let pl = Playlist {
+            id: 7,
+            name: "Scene 3".into(),
+            scene: Some("Scene 3".into()),
+            mode: Default::default(),
+            on_enter: Default::default(),
+            items: vec![1],
+            paused: false,
+        };
+        let pb = PlaybackView {
+            state: PlayState::Playing,
+            playlist_id: Some(7),
+            ..PlaybackView::default()
+        };
+        assert!(is_live_playlist_for(&pb, &Settings::default(), &pl));
+        let excluded = Settings {
+            source_excluded_scenes: vec!["Scene 3".into()],
+            ..Settings::default()
+        };
+        assert!(!is_live_playlist_for(&pb, &excluded, &pl));
+        let other_playing = PlaybackView {
+            playlist_id: Some(8),
+            ..pb
+        };
+        assert!(!is_live_playlist_for(
+            &other_playing,
+            &Settings::default(),
+            &pl
+        ));
     }
 
     #[test]

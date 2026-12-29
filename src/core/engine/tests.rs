@@ -3107,8 +3107,7 @@ fn obs_request_commands_forward_to_worker() {
         &cmds[1],
         ObsCommand::SetupSource {
             route: crate::api::AudioRoute::Cable,
-            audio_tracks,
-        } if audio_tracks == &vec![1u8]
+        }
     ));
     match &cmds[2] {
         ObsCommand::Connect(cfg) => {
@@ -4346,6 +4345,190 @@ fn scene_switch_crossfade_uses_transition_and_fade_out() {
         scene: "Scene 4".into(),
     }));
     assert!(w.audio_cmds().is_empty());
+}
+
+#[test]
+fn obs_switching_to_excluded_scene_silences_and_does_not_start_playlist() {
+    let dir = TestDir::new("excluded-scene-switch");
+    let lib = fixture(dir.path(), 3);
+    let pls = vec![
+        playlist(
+            1,
+            "One",
+            Some("Scene 1"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[101],
+        ),
+        playlist(
+            2,
+            "Blocked",
+            Some("Scene 2"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[102],
+        ),
+        playlist(
+            3,
+            "Three",
+            Some("Scene 3"),
+            PlaybackMode::Ordered,
+            OnEnter::Fresh,
+            &[103],
+        ),
+    ];
+    let settings = Settings {
+        source_excluded_scenes: vec!["Scene 2".into()],
+        ..cable_settings()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, settings);
+    obs_scene(&mut e, "Scene 1");
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    let old_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = w.audio_cmds();
+    let _ = w.obs_cmds();
+
+    // Switching to an excluded scene crossfades the old voice out and never starts
+    // the excluded scene's playlist.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 2".into(),
+    }));
+    assert_eq!(e.live_scene.as_deref(), Some("Scene 2"));
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.playback.scene, None);
+    assert_eq!(e.playback.playlist_id, None);
+    assert_eq!(e.playback.track_id, None);
+    assert!(e.current.is_none());
+    assert!(e.runtimes.values().all(|rt| !rt.active));
+    assert!(
+        logs_contain(
+            &e,
+            "OBS scene: \"Scene 2\" (excluded from music, staying silent)"
+        ),
+        "excluded scene logs the silent transition"
+    );
+    let cmds = w.audio_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::FadeOut { duration_ms: 500 }
+    ));
+    assert_eq!(e.deferred_cancels.len(), 1);
+    assert!(!old_cancel.load(Ordering::Acquire));
+
+    // Repeated scene reports for the excluded scene are ignored.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 2".into(),
+    }));
+    assert!(w.audio_cmds().is_empty());
+    assert!(w.obs_cmds().is_empty());
+
+    // Switching to a normal scene afterwards plays its playlist normally.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 3".into(),
+    }));
+    assert_eq!(e.live_scene.as_deref(), Some("Scene 3"));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.scene.as_deref(), Some("Scene 3"));
+    assert_eq!(e.playback.playlist_id, Some(3));
+    assert_eq!(e.playback.track_id, Some(103));
+    assert!(logs_contain(
+        &e,
+        "OBS scene: \"Scene 3\" → playlist \"Three\""
+    ));
+    let _ = w.audio_cmds();
+
+    // From a paused voice the excluded scene stops immediately (no fade/wake) and
+    // the old playlist's paused state/position remain saved.
+    e.handle_command(Command::TogglePause);
+    assert_eq!(e.playback.state, PlayState::Paused);
+    let _ = w.audio_cmds();
+    e.handle_internal(InternalEvent::Obs(ObsEvent::CurrentScene {
+        scene: "Scene 2".into(),
+    }));
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.playback.scene, None);
+    assert_eq!(e.playback.playlist_id, None);
+    assert!(e.current.is_none());
+    assert!(e.playlist(3).is_some_and(|p| p.paused));
+    assert!(e.runtimes.get(&3).and_then(|rt| rt.saved.clone()).is_some());
+    assert_eq!(audio_kinds(&w), vec!["stop"]);
+}
+
+#[test]
+fn excluding_and_unexcluding_live_scene_silences_and_reactivates() {
+    let dir = TestDir::new("exclude-live-scene");
+    let lib = fixture(dir.path(), 3);
+    let pls = vec![playlist(
+        1,
+        "One",
+        Some("Scene 1"),
+        PlaybackMode::Ordered,
+        OnEnter::Fresh,
+        &[101, 102],
+    )];
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
+    obs_scene(&mut e, "Scene 1");
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.track_id, Some(101));
+    let old_cancel = Arc::clone(&e.current.as_ref().unwrap().cancel);
+    let _ = w.audio_cmds();
+    let _ = w.obs_cmds();
+
+    // Excluding the live scene silences it with the scene transition and clears the
+    // playback bindings while keeping `live_scene`.
+    let mut excluded = e.settings.clone();
+    excluded.source_excluded_scenes = vec!["Scene 1".into()];
+    e.handle_command(Command::UpdateSettings(Box::new(excluded)));
+    assert_eq!(e.live_scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.playback.scene, None);
+    assert_eq!(e.playback.playlist_id, None);
+    assert_eq!(e.playback.track_id, None);
+    assert!(e.current.is_none());
+    assert!(e.runtimes.values().all(|rt| !rt.active));
+    assert!(e.runtimes.get(&1).and_then(|rt| rt.saved.clone()).is_some());
+    assert!(logs_contain(&e, "excluded from music, staying silent"));
+    let cmds = w.audio_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        AudioCommand::FadeOut { duration_ms: 500 }
+    ));
+    assert_eq!(e.deferred_cancels.len(), 1);
+    assert!(!old_cancel.load(Ordering::Acquire));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].excluded_scenes, auto_scene_names(&["Scene 1"]));
+    assert!(syncs[0].targets.is_empty());
+
+    // An unrelated settings edit while excluded changes nothing.
+    let mut unrelated = e.settings.clone();
+    unrelated.minimize_to_tray = !unrelated.minimize_to_tray;
+    e.handle_command(Command::UpdateSettings(Box::new(unrelated)));
+    assert_eq!(e.playback.state, PlayState::Stopped);
+    assert_eq!(e.live_scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.playback.scene, None);
+    assert!(w.audio_cmds().is_empty());
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
+
+    // Unexcluding the live scene reactivates it per its on_enter rule.
+    let mut unexcluded = e.settings.clone();
+    unexcluded.source_excluded_scenes.clear();
+    e.handle_command(Command::UpdateSettings(Box::new(unexcluded)));
+    assert_eq!(e.live_scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.playback.state, PlayState::Playing);
+    assert_eq!(e.playback.scene.as_deref(), Some("Scene 1"));
+    assert_eq!(e.playback.playlist_id, Some(1));
+    // `OnEnter::Fresh` starts a fresh track when the live scene becomes eligible again.
+    assert_eq!(e.playback.track_id, Some(102));
+    assert!(e.current.is_some());
+    assert_eq!(audio_kinds(&w), vec!["resume", "transition"]);
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].targets, auto_scene_names(&["Scene 1"]));
+    assert!(syncs[0].excluded_scenes.is_empty());
 }
 
 #[test]
@@ -7819,26 +8002,50 @@ fn installer_events_update_view_notice_and_log() {
         targets: Vec::new(),
         pending: None,
     };
-    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(
-        view.clone(),
-    )));
+    assert!(
+        e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(
+            view.clone(),
+        )))
+    );
     assert_eq!(e.snapshot().plugin_install, view);
     assert!(e.notice.is_none());
     assert!(e.logs.is_empty());
 
-    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::Notice {
-        level: NoticeLevel::Success,
-        message: "Installed OBS plugin 0.1.0".into(),
-    }));
+    // A periodic/duplicate install view doesn't request a repaint.
+    assert!(
+        !e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(
+            view.clone(),
+        )))
+    );
+    let changed_view = PluginInstallView {
+        state: crate::api::PluginInstallState::Missing,
+        detail: Some("plugin files are missing".into()),
+        ..view.clone()
+    };
+    assert!(
+        e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(
+            changed_view.clone(),
+        )))
+    );
+    assert_eq!(e.snapshot().plugin_install, changed_view);
+
+    assert!(
+        e.handle_internal(InternalEvent::PluginInstall(InstallEvent::Notice {
+            level: NoticeLevel::Success,
+            message: "Installed OBS plugin 0.1.0".into(),
+        }))
+    );
     let notice = e.notice.as_ref().expect("installer notice");
     assert_eq!(notice.level, NoticeLevel::Success);
     assert_eq!(notice.message, "Installed OBS plugin 0.1.0");
     assert_eq!(e.snapshot().notice.as_ref(), Some(notice));
 
-    e.handle_internal(InternalEvent::PluginInstall(InstallEvent::Log {
-        level: "warn".into(),
-        text: "installer warning".into(),
-    }));
+    assert!(
+        e.handle_internal(InternalEvent::PluginInstall(InstallEvent::Log {
+            level: "warn".into(),
+            text: "installer warning".into(),
+        }))
+    );
     assert!(e
         .logs
         .iter()
@@ -7902,8 +8109,9 @@ fn obs_connection_and_activity_push_install_context() {
     e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
         version: "5.5.0".into(),
     }));
+    assert_eq!(e.obs.plugin_kind_available, None);
     let cmds = w.install_cmds();
-    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds.len(), 2);
     match &cmds[0] {
         InstallCommand::Context(ctx) => {
             assert_eq!(ctx.link, connected_view);
@@ -7913,6 +8121,7 @@ fn obs_connection_and_activity_push_install_context() {
         }
         other => panic!("expected Context, got {other:?}"),
     }
+    assert!(matches!(&cmds[1], InstallCommand::Scan));
 
     e.handle_internal(InternalEvent::Obs(ObsEvent::Activity {
         streaming: true,
@@ -7944,20 +8153,29 @@ fn obs_connection_and_activity_push_install_context() {
             if ctx.obs_connected && ctx.obs_streaming && ctx.obs_recording
     ));
 
+    assert!(
+        e.handle_internal(InternalEvent::Obs(ObsEvent::PluginKindObserved {
+            available: true,
+        }))
+    );
+    assert_eq!(e.obs.plugin_kind_available, Some(true));
+
     e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
         reason: "gone".into(),
     }));
     assert!(!e.obs.connected);
     assert!(!e.obs.streaming);
     assert!(!e.obs.recording);
+    assert_eq!(e.obs.plugin_kind_available, None);
     let cmds = w.install_cmds();
-    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds.len(), 2);
     assert!(matches!(
         &cmds[0],
         InstallCommand::Context(ctx)
             if !ctx.obs_connected && !ctx.obs_streaming && !ctx.obs_recording
                 && ctx.link == connected_view
     ));
+    assert!(matches!(&cmds[1], InstallCommand::Scan));
 }
 
 #[test]
@@ -7976,7 +8194,6 @@ fn setup_obs_source_uses_current_audio_route() {
         &cmds[0],
         ObsCommand::SetupSource {
             route: AudioRoute::ObsPlugin,
-            ..
         }
     ));
     assert!(logs_contain(&e, "OBS plugin (direct)"));
@@ -7996,7 +8213,6 @@ fn setup_obs_source_uses_current_audio_route() {
         &cmds[0],
         ObsCommand::SetupSource {
             route: AudioRoute::Cable,
-            ..
         }
     ));
     assert!(logs_contain(&e2, "VB-Cable"));
@@ -8053,7 +8269,7 @@ struct SyncCall {
     targets: Vec<String>,
     cleanup_scenes: Vec<String>,
     cleanup_sources: Vec<crate::obs::CleanupSource>,
-    tracks: Vec<u8>,
+    excluded_scenes: Vec<String>,
 }
 
 fn sync_cmds(cmds: &[ObsCommand]) -> Vec<SyncCall> {
@@ -8065,14 +8281,14 @@ fn sync_cmds(cmds: &[ObsCommand]) -> Vec<SyncCall> {
                 target_scenes,
                 cleanup_scenes,
                 cleanup_sources,
-                audio_tracks,
+                excluded_scenes,
             } => Some(SyncCall {
                 generation: *generation,
                 route: *route,
                 targets: target_scenes.clone(),
                 cleanup_scenes: cleanup_scenes.clone(),
                 cleanup_sources: cleanup_sources.clone(),
-                tracks: audio_tracks.clone(),
+                excluded_scenes: excluded_scenes.clone(),
             }),
             _ => None,
         })
@@ -8083,18 +8299,6 @@ fn cleanup_names(sources: &[crate::obs::CleanupSource]) -> Vec<(AudioRoute, Stri
     sources
         .iter()
         .map(|source| (source.route, source.name.clone()))
-        .collect()
-}
-
-fn apply_track_cmds(cmds: &[ObsCommand]) -> Vec<(AudioRoute, Vec<u8>)> {
-    cmds.iter()
-        .filter_map(|cmd| match cmd {
-            ObsCommand::ApplySourceAudioTracks {
-                route,
-                audio_tracks,
-            } => Some((*route, audio_tracks.clone())),
-            _ => None,
-        })
         .collect()
 }
 
@@ -8142,14 +8346,12 @@ fn obs_observed(
     source_found: bool,
     present: &[&str],
     disabled: &[&str],
-    tracks: Option<&[u8]>,
 ) {
     engine.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
         route,
         source_found,
         present_scenes: auto_scene_names(present),
         disabled_scenes: auto_scene_names(disabled),
-        audio_tracks: tracks.map(|t| t.to_vec()),
     }));
 }
 
@@ -8176,29 +8378,27 @@ fn auto_sync_sends_only_eligible_non_excluded_targets_and_cleanup_scenes() {
     let cmds = w.obs_cmds();
     let syncs = sync_cmds(&cmds);
     assert_eq!(syncs.len(), 1);
-    let (route, previous, targets, cleanup, tracks) = {
-        let call = &syncs[0];
-        (
-            &call.route,
-            &call.cleanup_sources,
-            &call.targets,
-            &call.cleanup_scenes,
-            &call.tracks,
-        )
-    };
-    assert_eq!(*route, AudioRoute::Cable);
-    assert!(previous.is_empty(), "no pending cleanup on first sync");
+    let call = &syncs[0];
+    assert_eq!(call.route, AudioRoute::Cable);
+    assert!(
+        call.cleanup_sources.is_empty(),
+        "no pending cleanup on first sync"
+    );
     assert_eq!(
-        targets,
-        &auto_scene_names(&["Scene 1", "Scene 4"]),
+        call.targets,
+        auto_scene_names(&["Scene 1", "Scene 4"]),
         "Scene 2 has an empty playlist and Scene 3 is excluded; OBS order is kept"
     );
     assert_eq!(
-        cleanup,
-        &auto_scene_names(&["Scene 1", "Scene 2", "Scene 4"]),
+        call.cleanup_scenes,
+        auto_scene_names(&["Scene 1", "Scene 2", "Scene 4"]),
         "cleanup covers all managed scenes and never the excluded Scene 3"
     );
-    assert_eq!(tracks, &vec![1], "default audio tracks");
+    assert_eq!(
+        call.excluded_scenes,
+        auto_scene_names(&["Scene 3"]),
+        "the excluded scene is sent for excluded-scene cleanup"
+    );
 }
 
 #[test]
@@ -8365,11 +8565,15 @@ fn auto_sync_excludes_all_scenes_with_empty_targets_and_cleanup() {
         syncs[0].cleanup_scenes.is_empty(),
         "no cleanup when every scene is excluded"
     );
+    assert_eq!(
+        syncs[0].excluded_scenes,
+        auto_scene_names(&["Scene 1", "Scene 2", "Scene 4"])
+    );
 }
 
 #[test]
-fn auto_manage_off_sends_no_sync_but_applies_track_changes_once() {
-    let dir = TestDir::new("auto-off-tracks");
+fn auto_manage_off_sends_no_sync_without_exclusions() {
+    let dir = TestDir::new("auto-off-basic");
     let lib = fixture(dir.path(), 3);
     let settings = Settings {
         auto_manage_obs_source: false,
@@ -8377,44 +8581,15 @@ fn auto_manage_off_sends_no_sync_but_applies_track_changes_once() {
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, auto_playlists(), settings);
     auto_obs(&mut e, &["Scene 1", "Scene 2", "Scene 4"], None);
-    let cmds = w.obs_cmds();
     assert!(
-        sync_cmds(&cmds).is_empty(),
-        "auto management off never sends a sync"
+        sync_cmds(&w.obs_cmds()).is_empty(),
+        "auto management off without exclusions never sends a sync"
     );
-    assert_eq!(
-        apply_track_cmds(&cmds),
-        vec![(AudioRoute::Cable, vec![1])],
-        "connecting applies the saved track selection to the active source"
-    );
-
-    // Changing tracks applies to the active source directly (auto management stays off).
-    let mut next = e.settings.clone();
-    next.obs_source_audio_tracks = vec![2, 4];
-    e.handle_command(Command::UpdateSettings(Box::new(next)));
-    let cmds = w.obs_cmds();
-    assert!(
-        sync_cmds(&cmds).is_empty(),
-        "no sync while auto management is off"
-    );
-    assert_eq!(
-        apply_track_cmds(&cmds),
-        vec![(AudioRoute::Cable, vec![2, 4])]
-    );
-    assert!(e.auto_sync.pending_tracks.is_some());
 
     // Echoing the same settings sends nothing.
+    let _ = w.obs_cmds();
     e.handle_command(Command::UpdateSettings(Box::new(e.settings.clone())));
     assert!(w.obs_cmds().is_empty());
-
-    // A newer selection supersedes the in-flight one instead of waiting for it.
-    let mut newer = e.settings.clone();
-    newer.obs_source_audio_tracks = vec![3];
-    e.handle_command(Command::UpdateSettings(Box::new(newer)));
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![3])]
-    );
 
     // Playlist changes while auto management is off never trigger a sync.
     e.handle_command(Command::AddToPlaylist {
@@ -8422,37 +8597,12 @@ fn auto_manage_off_sends_no_sync_but_applies_track_changes_once() {
         track_ids: vec![101],
     });
     assert!(sync_cmds(&w.obs_cmds()).is_empty());
-}
 
-#[test]
-fn auto_sync_api_track_change_is_carried_by_the_sync() {
-    let dir = TestDir::new("auto-tracks-sync");
-    let lib = fixture(dir.path(), 3);
-    let (mut e, w) = Engine::for_test(
-        dir.path().to_path_buf(),
-        lib,
-        auto_playlists(),
-        cable_settings(),
-    );
-    auto_obs(&mut e, &["Scene 1", "Scene 4"], None);
-    obs_synced_ok(&mut e, AudioRoute::Cable, &["Scene 1", "Scene 4"], &[]);
-    let _ = w.obs_cmds();
-
+    // Unrelated settings edits never trigger a sync either.
     let mut next = e.settings.clone();
-    next.obs_source_audio_tracks = vec![2, 4];
+    next.scene_transition_ms = 250;
     e.handle_command(Command::UpdateSettings(Box::new(next)));
-    let cmds = w.obs_cmds();
-    let syncs = sync_cmds(&cmds);
-    assert_eq!(
-        syncs.len(),
-        1,
-        "track change converges via one sync: {cmds:?}"
-    );
-    assert_eq!(syncs[0].tracks, vec![2, 4]);
-    assert!(
-        apply_track_cmds(&cmds).is_empty(),
-        "no duplicate ApplySourceAudioTracks while auto management is on"
-    );
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
 }
 
 #[test]
@@ -8485,7 +8635,7 @@ fn auto_manage_toggle_and_exclusions_trigger_syncs_when_changed() {
     assert_eq!(syncs[0].targets, auto_scene_names(&["Scene 1", "Scene 4"]));
     obs_synced_ok(&mut e, AudioRoute::Cable, &[], &[]);
 
-    // Excluding a scene changes targets and cleanup scenes.
+    // Excluding a scene changes targets, cleanup scenes and the excluded list.
     let mut excluded = e.settings.clone();
     excluded.source_excluded_scenes = vec!["Scene 1".into()];
     e.handle_command(Command::UpdateSettings(Box::new(excluded)));
@@ -8496,6 +8646,7 @@ fn auto_manage_toggle_and_exclusions_trigger_syncs_when_changed() {
         syncs[0].cleanup_scenes,
         auto_scene_names(&["Scene 2", "Scene 4"])
     );
+    assert_eq!(syncs[0].excluded_scenes, auto_scene_names(&["Scene 1"]));
 }
 
 #[test]
@@ -8525,7 +8676,8 @@ fn playlist_changes_trigger_auto_sync_when_a_scene_gains_or_loses_songs() {
     );
     obs_synced_ok(&mut e, AudioRoute::Cable, &["Scene 2"], &[]);
 
-    // Removing its last track removes Scene 2 from the targets again.
+    // Removing its last track removes Scene 2 from the targets again; the active
+    // source stays placed in every non-excluded scene (no cleanup/excluded targets).
     e.handle_command(Command::RemoveFromPlaylist {
         playlist_id: 2,
         index: 0,
@@ -8533,6 +8685,39 @@ fn playlist_changes_trigger_auto_sync_when_a_scene_gains_or_loses_songs() {
     let syncs = sync_cmds(&w.obs_cmds());
     assert_eq!(syncs.len(), 1);
     assert_eq!(syncs[0].targets, auto_scene_names(&["Scene 1", "Scene 4"]));
+    assert!(syncs[0].cleanup_sources.is_empty());
+    assert!(syncs[0].excluded_scenes.is_empty());
+}
+
+#[test]
+fn adding_first_track_to_an_empty_scene_playlist_targets_the_scene() {
+    let dir = TestDir::new("auto-first-track");
+    let lib = fixture(dir.path(), 3);
+    let mut pls = auto_playlists();
+    pls[1].items.clear(); // Scene 2 starts empty.
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, pls, cable_settings());
+    auto_obs(&mut e, &["Scene 1", "Scene 2", "Scene 4"], None);
+    let first = sync_cmds(&w.obs_cmds());
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].targets,
+        auto_scene_names(&["Scene 1", "Scene 4"]),
+        "the empty Scene 2 playlist is not a target yet"
+    );
+    obs_synced_ok(&mut e, AudioRoute::Cable, &["Scene 1", "Scene 4"], &[]);
+    let _ = w.obs_cmds();
+
+    e.handle_command(Command::AddToPlaylist {
+        playlist_id: 2,
+        track_ids: vec![101],
+    });
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1, "adding the first track triggers a sync");
+    assert_eq!(
+        syncs[0].targets,
+        auto_scene_names(&["Scene 1", "Scene 2", "Scene 4"]),
+        "the scene with its first playlist track becomes a target"
+    );
 }
 
 #[test]
@@ -8699,7 +8884,7 @@ fn auto_sync_failure_is_logged_quietly_and_retries_when_plugin_becomes_ready() {
 }
 
 #[test]
-fn manual_setup_result_clears_pending_tracks_without_syncing() {
+fn manual_setup_forwards_route_and_successful_result_resyncs() {
     let dir = TestDir::new("auto-manual-setup");
     let lib = fixture(dir.path(), 3);
     let (mut e, w) = Engine::for_test(
@@ -8712,50 +8897,37 @@ fn manual_setup_result_clears_pending_tracks_without_syncing() {
     obs_synced_ok(&mut e, AudioRoute::Cable, &["Scene 1", "Scene 4"], &[]);
     let _ = w.obs_cmds();
 
-    let mut next = e.settings.clone();
-    next.obs_source_audio_tracks = vec![2, 4];
-    e.handle_command(Command::UpdateSettings(Box::new(next)));
-    let _ = w.obs_cmds();
-    assert!(e.auto_sync.pending_tracks.is_some());
-
     e.handle_command(Command::SetupObsSource);
     let cmds = w.obs_cmds();
+    assert_eq!(cmds.len(), 1);
     match &cmds[0] {
         ObsCommand::SetupSource {
             route: AudioRoute::Cable,
-            audio_tracks,
-        } => assert_eq!(audio_tracks, &vec![2, 4]),
+        } => {}
         other => panic!("expected SetupSource, got {other:?}"),
     }
-    assert_eq!(
-        e.auto_sync
-            .pending_tracks
-            .as_ref()
-            .map(|p| p.tracks.clone()),
-        Some(vec![2, 4])
-    );
+
+    // A failed manual setup reports its error and does not trigger a sync.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
+        ok: false,
+        message: "failed".into(),
+    }));
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
+
+    // A successful manual setup clears the error and triggers a fresh sync.
     e.handle_internal(InternalEvent::Obs(ObsEvent::SetupResult {
         ok: true,
         message: "ok".into(),
     }));
-    // The manual setup success clears the pending gate and triggers a fresh sync
-    // carrying the current selection.
     let cmds = w.obs_cmds();
     let syncs = sync_cmds(&cmds);
     assert_eq!(syncs.len(), 1, "successful manual setup resumes auto-sync");
-    assert_eq!(syncs[0].tracks, vec![2, 4]);
-    assert_eq!(
-        e.auto_sync
-            .pending_tracks
-            .as_ref()
-            .map(|p| p.tracks.clone()),
-        Some(vec![2, 4])
-    );
+    assert_eq!(syncs[0].targets, auto_scene_names(&["Scene 1", "Scene 4"]));
 }
 
 #[test]
-fn obs_side_track_change_updates_settings_once_without_writes_on_noop_polls() {
-    let dir = TestDir::new("obs-tracks-two-way");
+fn obs_source_observed_updates_presence_without_writes_on_noop_polls() {
+    let dir = TestDir::new("obs-presence-polls");
     let lib = fixture(dir.path(), 3);
     let (mut e, w) = Engine::for_test(
         dir.path().to_path_buf(),
@@ -8768,258 +8940,55 @@ fn obs_side_track_change_updates_settings_once_without_writes_on_noop_polls() {
     let _ = w.obs_cmds();
     e.dirty.settings = false;
 
-    // The first poll confirms the state already accounted for: no settings change,
-    // no dirty flag, no commands.
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1", "Scene 4"],
-        &[],
-        Some(&[1]),
+    // A poll matching the state already accounted for is a snapshot no-op.
+    let changed = e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
+        route: AudioRoute::Cable,
+        source_found: true,
+        present_scenes: auto_scene_names(&["Scene 1", "Scene 4"]),
+        disabled_scenes: Vec::new(),
+    }));
+    assert!(!changed, "identical poll is not snapshot-visible");
+    assert!(
+        !e.dirty.settings,
+        "presence is runtime state, never persisted"
     );
-    assert_eq!(e.settings.obs_source_audio_tracks, vec![1]);
-    assert!(!e.dirty.settings, "no-op poll never dirties settings");
     assert!(w.obs_cmds().is_empty(), "no-op poll sends no commands");
-    assert!(e.obs.source_presence.present_in("Scene 1"));
-    assert!(e.obs.source_presence.present_in("Scene 4"));
 
-    // Identical poll again: still nothing (no log, no dirty, no commands).
-    let logs_before = e.logs.len();
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1", "Scene 4"],
-        &[],
-        Some(&[1]),
-    );
-    assert_eq!(e.logs.len(), logs_before, "identical polls log nothing");
+    // A disabled item changes presence (snapshot-visible) but not the sync
+    // signature (disabled items never trigger a sync).
+    let changed = e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
+        route: AudioRoute::Cable,
+        source_found: true,
+        present_scenes: auto_scene_names(&["Scene 1", "Scene 4"]),
+        disabled_scenes: auto_scene_names(&["Scene 4"]),
+    }));
+    assert!(changed);
+    assert!(e.obs.source_presence.disabled_in("Scene 4"));
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
     assert!(!e.dirty.settings);
-    assert!(w.obs_cmds().is_empty());
 
-    // OBS-side change (user toggled Track 2/4 in OBS): settings adopt it once.
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1", "Scene 4"],
-        &[],
-        Some(&[2, 4]),
-    );
-    assert_eq!(e.settings.obs_source_audio_tracks, vec![2, 4]);
-    assert!(
-        e.dirty.settings,
-        "a real OBS-side change marks settings dirty once"
-    );
-    assert!(
-        w.obs_cmds().is_empty(),
-        "adopting OBS tracks never echoes an apply back to OBS"
-    );
-    assert!(logs_contain(&e, "OBS audio tracks changed in OBS"));
-    e.dirty.settings = false;
-
-    // Repeated identical poll after adoption: no writes, no commands, no logs.
+    // Identical poll again: still nothing.
     let logs_before = e.logs.len();
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1", "Scene 4"],
-        &[],
-        Some(&[2, 4]),
-    );
-    assert!(!e.dirty.settings);
-    assert!(w.obs_cmds().is_empty());
+    let changed = e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
+        route: AudioRoute::Cable,
+        source_found: true,
+        present_scenes: auto_scene_names(&["Scene 1", "Scene 4"]),
+        disabled_scenes: auto_scene_names(&["Scene 4"]),
+    }));
+    assert!(!changed);
     assert_eq!(e.logs.len(), logs_before);
+    assert!(w.obs_cmds().is_empty());
 
     // Observations from another route are ignored entirely.
-    obs_observed(&mut e, AudioRoute::ObsPlugin, false, &[], &[], None);
+    let changed = e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
+        route: AudioRoute::ObsPlugin,
+        source_found: false,
+        present_scenes: Vec::new(),
+        disabled_scenes: Vec::new(),
+    }));
+    assert!(!changed);
     assert!(e.obs.source_presence.present_in("Scene 1"));
     assert!(e.obs.source_presence.source_found);
-}
-
-#[test]
-fn pending_track_apply_blocks_stale_obs_polls_and_failure_warns() {
-    let dir = TestDir::new("obs-tracks-pending");
-    let lib = fixture(dir.path(), 3);
-    let settings = Settings {
-        auto_manage_obs_source: false,
-        ..cable_settings()
-    };
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, auto_playlists(), settings);
-    auto_obs(&mut e, &["Scene 1", "Scene 4"], None);
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![1])],
-        "connecting applies the saved track selection (source absent is not confirmed)"
-    );
-
-    let mut next = e.settings.clone();
-    next.obs_source_audio_tracks = vec![2];
-    e.handle_command(Command::UpdateSettings(Box::new(next)));
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![2])]
-    );
-    e.dirty.settings = false;
-
-    // Stale poll reporting the old selection while the apply is pending is ignored.
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1"],
-        &[],
-        Some(&[1]),
-    );
-    assert_eq!(
-        e.settings.obs_source_audio_tracks,
-        vec![2],
-        "a stale poll must not overwrite a pending app change"
-    );
-    assert!(!e.dirty.settings);
-    assert!(w.obs_cmds().is_empty());
-
-    // Successful apply: pending clears, quiet info log, no notice, no echo.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: true,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![2],
-        source_found: true,
-        message: "Set 'Scene Music' to Track 2.".into(),
-    }));
-    assert!(e.auto_sync.pending_tracks.is_none());
-    assert!(logs_contain(
-        &e,
-        "OBS audio tracks: Set 'Scene Music' to Track 2."
-    ));
-    assert!(
-        e.recent_notices.is_empty(),
-        "successful apply has no notice"
-    );
-    assert!(w.obs_cmds().is_empty());
-
-    // Now a real OBS-side change is adopted (the gate is closed).
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1"],
-        &[],
-        Some(&[1]),
-    );
-    assert_eq!(e.settings.obs_source_audio_tracks, vec![1]);
-    assert!(e.dirty.settings);
-    assert!(w.obs_cmds().is_empty(), "no echo after adoption");
-    e.dirty.settings = false;
-
-    // A failing apply warns once and retries the same selection once.
-    let mut next = e.settings.clone();
-    next.obs_source_audio_tracks = vec![3];
-    e.handle_command(Command::UpdateSettings(Box::new(next)));
-    let _ = w.obs_cmds();
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: false,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![3],
-        source_found: true,
-        message: "Tracks are locked (code 600)".into(),
-    }));
-    assert_eq!(
-        e.auto_sync
-            .pending_tracks
-            .as_ref()
-            .map(|p| p.tracks.clone()),
-        Some(vec![3]),
-        "first failure retries the same selection"
-    );
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![3])],
-        "one retry apply is sent"
-    );
-    let notice = e.recent_notices.back().expect("warning notice");
-    assert_eq!(notice.level, NoticeLevel::Warning);
-    assert_eq!(
-        notice.message,
-        "Could not set OBS audio tracks: Tracks are locked (code 600)"
-    );
-
-    // The retry failing too gives up (no duplicate notice) and marks the selection
-    // failed so the next OBS observation reverts to OBS's value.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: false,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![3],
-        source_found: true,
-        message: "Tracks are locked (code 600)".into(),
-    }));
-    assert!(e.auto_sync.pending_tracks.is_none());
-    assert_eq!(
-        e.auto_sync.tracks_apply_failed,
-        Some((AudioRoute::Cable, vec![3]))
-    );
-    assert_eq!(
-        e.recent_notices
-            .iter()
-            .filter(|n| n.message.contains("Tracks are locked"))
-            .count(),
-        1,
-        "the same failure is not toasted twice"
-    );
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1"],
-        &[],
-        Some(&[1]),
-    );
-    assert_eq!(
-        e.settings.obs_source_audio_tracks,
-        vec![1],
-        "reverted to OBS value"
-    );
-    assert!(e.auto_sync.tracks_apply_failed.is_none());
-
-    // A lost apply times out on the 250 ms tick, retries once, then fails visibly.
-    let mut next = e.settings.clone();
-    next.obs_source_audio_tracks = vec![5];
-    e.handle_command(Command::UpdateSettings(Box::new(next)));
-    let _ = w.obs_cmds();
-    assert!(e.auto_sync.pending_tracks.is_some());
-    if let Some(pending) = e.auto_sync.pending_tracks.as_mut() {
-        pending.at = Instant::now() - Duration::from_secs(6);
-    }
-    e.on_tick();
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![5])],
-        "timeout sends a fresh retry attempt"
-    );
-    assert!(
-        e.auto_sync
-            .pending_tracks
-            .as_ref()
-            .is_some_and(|p| p.tracks == vec![5] && p.attempt == 2),
-        "retry has a fresh pending timestamp and attempt"
-    );
-    if let Some(pending) = e.auto_sync.pending_tracks.as_mut() {
-        pending.at = Instant::now() - Duration::from_secs(6);
-    }
-    e.on_tick();
-    assert!(e.auto_sync.pending_tracks.is_none());
-    assert_eq!(
-        e.auto_sync.tracks_apply_failed,
-        Some((AudioRoute::Cable, vec![5]))
-    );
-    assert!(e
-        .recent_notices
-        .back()
-        .unwrap()
-        .message
-        .contains("timed out"));
 }
 
 #[test]
@@ -9044,19 +9013,11 @@ fn obs_presence_changes_trigger_resync_and_disabled_items_never_do() {
         true,
         &["Scene 1", "Scene 4"],
         &[],
-        Some(&[1]),
     );
     assert!(sync_cmds(&w.obs_cmds()).is_empty());
 
     // Scenario 1: source removed from an eligible scene in OBS -> re-added via sync.
-    obs_observed(
-        &mut e,
-        AudioRoute::Cable,
-        true,
-        &["Scene 1"],
-        &[],
-        Some(&[1]),
-    );
+    obs_observed(&mut e, AudioRoute::Cable, true, &["Scene 1"], &[]);
     let syncs = sync_cmds(&w.obs_cmds());
     assert_eq!(syncs.len(), 1, "missing target scene triggers a resync");
     assert_eq!(syncs[0].targets, auto_scene_names(&["Scene 1", "Scene 4"]));
@@ -9071,7 +9032,6 @@ fn obs_presence_changes_trigger_resync_and_disabled_items_never_do() {
         true,
         &["Scene 1", "Scene 4"],
         &["Scene 4"],
-        Some(&[1]),
     );
     assert!(e.obs.source_presence.disabled_in("Scene 4"));
     assert!(e.obs.source_presence.present_in("Scene 4"));
@@ -9092,7 +9052,6 @@ fn obs_presence_changes_trigger_resync_and_disabled_items_never_do() {
         true,
         &["Scene 1", "Scene 2", "Scene 4"],
         &["Scene 4"],
-        Some(&[1]),
     );
     assert!(e.obs.source_presence.present_in("Scene 2"));
     assert!(sync_cmds(&w.obs_cmds()).is_empty());
@@ -9115,7 +9074,7 @@ fn obs_presence_updates_when_source_disappears_in_obs() {
 
     // Input deleted in OBS: presence empties and every target becomes missing, so the
     // signature changes and a sync recreates it.
-    obs_observed(&mut e, AudioRoute::Cable, false, &[], &[], None);
+    obs_observed(&mut e, AudioRoute::Cable, false, &[], &[]);
     assert!(!e.obs.source_presence.source_found);
     assert!(e.obs.source_presence.present_scenes.is_empty());
     let syncs = sync_cmds(&w.obs_cmds());
@@ -9148,7 +9107,7 @@ fn manual_removal_suppresses_auto_sync_until_cleared_by_setup_route_or_toggle() 
     assert!(e.obs.auto_source_suppressed);
     assert!(e.auto_sync.suppressed);
     let _ = w.obs_cmds();
-    obs_observed(&mut e, AudioRoute::Cable, false, &[], &[], None);
+    obs_observed(&mut e, AudioRoute::Cable, false, &[], &[]);
     assert!(
         sync_cmds(&w.obs_cmds()).is_empty(),
         "presence poll must not re-add a manually removed source"
@@ -9231,207 +9190,254 @@ fn manual_removal_suppresses_auto_sync_until_cleared_by_setup_route_or_toggle() 
 }
 
 #[test]
-fn auto_manage_off_applies_saved_tracks_on_connect_and_route_change() {
-    let dir = TestDir::new("auto-off-connect-route");
+fn auto_manage_off_still_cleans_excluded_scene_without_adding_targets() {
+    let dir = TestDir::new("auto-off-excluded");
     let lib = fixture(dir.path(), 3);
     let settings = Settings {
         auto_manage_obs_source: false,
-        obs_source_audio_tracks: vec![2, 4],
         ..cable_settings()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, auto_playlists(), settings);
-
-    // Connect with auto management off: the saved selection is applied directly.
-    auto_obs(&mut e, &["Scene 1", "Scene 4"], None);
-    let cmds = w.obs_cmds();
-    assert!(sync_cmds(&cmds).is_empty());
-    assert_eq!(
-        apply_track_cmds(&cmds),
-        vec![(AudioRoute::Cable, vec![2, 4])],
-        "connect applies saved tracks even with auto management off"
-    );
-    assert!(e.auto_sync.pending_tracks.is_some());
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: true,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![2, 4],
-        source_found: true,
-        message: "Set 'Scene Music' to Track 2, Track 4.".into(),
-    }));
-    let _ = w.obs_cmds();
-
-    // Route change with auto management off still applies the saved selection to
-    // the new route (it is not seeded as already applied).
-    let mut next = e.settings.clone();
-    next.audio_route = AudioRoute::ObsPlugin;
-    e.handle_command(Command::UpdateSettings(Box::new(next)));
-    let cmds = w.obs_cmds();
-    assert!(sync_cmds(&cmds).is_empty());
-    assert_eq!(
-        apply_track_cmds(&cmds),
-        vec![(AudioRoute::ObsPlugin, vec![2, 4])],
-        "route change applies saved tracks even with auto management off"
-    );
-}
-
-#[test]
-fn missing_source_track_apply_is_not_confirmed_and_applies_before_adopting() {
-    let dir = TestDir::new("tracks-missing-source");
-    let lib = fixture(dir.path(), 3);
-    let settings = Settings {
-        auto_manage_obs_source: false,
-        obs_source_audio_tracks: vec![2, 4],
-        ..cable_settings()
-    };
-    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, auto_playlists(), settings);
-    auto_obs(&mut e, &["Scene 1"], None);
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![2, 4])]
-    );
-
-    // Worker answers ok but source_found=false: the selection stays unconfirmed.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: true,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![2, 4],
-        source_found: false,
-        message: "No source named 'Scene Music' exists in OBS yet".into(),
-    }));
-    assert!(e.auto_sync.pending_tracks.is_none());
-    assert!(e.auto_sync.confirmed_tracks.is_none());
-    assert_eq!(e.settings.obs_source_audio_tracks, vec![2, 4]);
-    let _ = w.obs_cmds();
-
-    // First poll with source_found=true reports OBS's default Track 1: the saved
-    // selection is applied once BEFORE adopting OBS's value (no overwrite).
-    let logs_before = e.logs.len();
-    let repaint = e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
-        route: AudioRoute::Cable,
-        source_found: true,
-        present_scenes: auto_scene_names(&["Scene 1"]),
-        disabled_scenes: Vec::new(),
-        audio_tracks: Some(vec![1]),
-    }));
+    auto_obs(&mut e, &["Scene 1", "Scene 2", "Scene 4"], None);
     assert!(
-        e.settings.obs_source_audio_tracks == vec![2, 4],
-        "the first poll must not overwrite the saved selection with OBS defaults"
+        sync_cmds(&w.obs_cmds()).is_empty(),
+        "auto management off without exclusions never sends a sync"
     );
-    assert!(!e.dirty.settings);
-    assert!(!logs_contain(&e, "OBS audio tracks changed in OBS"));
-    assert_eq!(e.logs.len(), logs_before, "no adoption log on this poll");
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![2, 4])],
-        "the saved selection is applied once the source exists"
+    obs_observed(
+        &mut e,
+        AudioRoute::Cable,
+        true,
+        &["Scene 1", "Scene 4"],
+        &[],
     );
-    assert!(e.auto_sync.pending_tracks.is_some());
-    assert!(repaint, "presence change is snapshot-visible");
+    let _ = w.obs_cmds();
 
-    // While that apply is in flight, another OBS poll still cannot overwrite it.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
-        route: AudioRoute::Cable,
-        source_found: true,
-        present_scenes: auto_scene_names(&["Scene 1"]),
-        disabled_scenes: Vec::new(),
-        audio_tracks: Some(vec![1]),
-    }));
-    assert_eq!(e.settings.obs_source_audio_tracks, vec![2, 4]);
-    assert!(w.obs_cmds().is_empty());
+    // Excluding a scene with auto management off sends a cleanup-only sync: no
+    // targets/cleanup placement, only the excluded list.
+    let mut next = e.settings.clone();
+    next.source_excluded_scenes = vec!["Scene 1".into()];
+    e.handle_command(Command::UpdateSettings(Box::new(next)));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert!(syncs[0].targets.is_empty(), "auto off never adds targets");
+    assert!(syncs[0].cleanup_scenes.is_empty());
+    assert!(syncs[0].cleanup_sources.is_empty());
+    assert_eq!(syncs[0].excluded_scenes, auto_scene_names(&["Scene 1"]));
 
-    // Confirmed apply closes the gate; an identical poll is a no-op.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: true,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![2, 4],
-        source_found: true,
-        message: "Set 'Scene Music' to Track 2, Track 4.".into(),
+    // The same settings do not resend.
+    e.handle_command(Command::UpdateSettings(Box::new(e.settings.clone())));
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
+
+    // The cleanup result removes the excluded scene from presence.
+    obs_synced_ok(&mut e, AudioRoute::Cable, &[], &["Scene 1"]);
+    assert!(e.obs.source_presence.source_found);
+    assert!(!e.obs.source_presence.present_in("Scene 1"));
+    assert!(e.obs.source_presence.present_in("Scene 4"));
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
+
+    // Clearing exclusions sends nothing and resets the signature so excluding the
+    // same scene again sends a fresh cleanup-only sync.
+    let mut cleared = e.settings.clone();
+    cleared.source_excluded_scenes.clear();
+    e.handle_command(Command::UpdateSettings(Box::new(cleared)));
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
+    let mut again = e.settings.clone();
+    again.source_excluded_scenes = vec!["Scene 1".into()];
+    e.handle_command(Command::UpdateSettings(Box::new(again)));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1, "re-excluding resends after signature reset");
+    assert_eq!(syncs[0].excluded_scenes, auto_scene_names(&["Scene 1"]));
+    obs_synced_ok(&mut e, AudioRoute::Cable, &[], &[]);
+    let _ = w.obs_cmds();
+
+    // A route change resets the signature and sends a cleanup-only sync for the new
+    // route with no placement.
+    let mut route = e.settings.clone();
+    route.audio_route = AudioRoute::ObsPlugin;
+    e.handle_command(Command::UpdateSettings(Box::new(route)));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].route, AudioRoute::ObsPlugin);
+    assert_eq!(syncs[0].excluded_scenes, auto_scene_names(&["Scene 1"]));
+    assert!(syncs[0].targets.is_empty());
+    assert!(syncs[0].cleanup_scenes.is_empty());
+    assert!(syncs[0].cleanup_sources.is_empty());
+
+    // Reconnect resets the signature: the same exclusion sends again for the new
+    // OBS session.
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
+        reason: "gone".into(),
     }));
-    assert_eq!(
-        e.auto_sync.confirmed_tracks,
-        Some((AudioRoute::Cable, vec![2, 4]))
-    );
-    let logs_before = e.logs.len();
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceObserved {
-        route: AudioRoute::Cable,
-        source_found: true,
-        present_scenes: auto_scene_names(&["Scene 1"]),
-        disabled_scenes: Vec::new(),
-        audio_tracks: Some(vec![2, 4]),
+    let _ = w.obs_cmds();
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Connected {
+        version: "5.5.0".into(),
     }));
-    assert_eq!(e.logs.len(), logs_before);
-    assert!(w.obs_cmds().is_empty());
-    assert!(!e.dirty.settings);
+    let _ = w.obs_cmds();
+    e.handle_internal(InternalEvent::Obs(ObsEvent::Scenes {
+        scenes: auto_scene_names(&["Scene 1", "Scene 2", "Scene 4"]),
+        current: None,
+    }));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert!(syncs[0].targets.is_empty());
+    assert!(syncs[0].cleanup_scenes.is_empty());
+    assert!(syncs[0].cleanup_sources.is_empty());
+    assert_eq!(syncs[0].excluded_scenes, auto_scene_names(&["Scene 1"]));
 }
 
 #[test]
-fn stale_track_failure_does_not_clear_newer_pending_selection() {
-    let dir = TestDir::new("tracks-stale-failure");
+fn excluded_scenes_are_filtered_to_obs_order_and_cleared_from_presence() {
+    let dir = TestDir::new("excluded-filter-presence");
+    let lib = fixture(dir.path(), 3);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        auto_playlists(),
+        cable_settings(),
+    );
+    auto_obs(&mut e, &["Scene 1", "Scene 2", "Scene 4"], None);
+    obs_synced_ok(&mut e, AudioRoute::Cable, &["Scene 1", "Scene 4"], &[]);
+    let _ = w.obs_cmds();
+    obs_observed(
+        &mut e,
+        AudioRoute::Cable,
+        true,
+        &["Scene 1", "Scene 4"],
+        &["Scene 1"],
+    );
+    let _ = w.obs_cmds();
+
+    // Saved exclusions in arbitrary order plus a stale name that is not an OBS scene:
+    // only actual scenes are sent, in OBS order, and the stale name causes no error.
+    let mut next = e.settings.clone();
+    next.source_excluded_scenes = auto_scene_names(&["Scene 4", "Ghost", "Scene 1"]);
+    e.handle_command(Command::UpdateSettings(Box::new(next)));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(
+        syncs[0].excluded_scenes,
+        auto_scene_names(&["Scene 1", "Scene 4"]),
+        "filtered to current OBS scenes in OBS order"
+    );
+    assert!(syncs[0].targets.is_empty());
+    assert_eq!(syncs[0].cleanup_scenes, auto_scene_names(&["Scene 2"]));
+
+    // Removed-excluded-scenes results clear both present and disabled presence for
+    // those scenes while keeping source_found as reported.
+    let generation = e.auto_sync.sync_generation;
+    e.handle_internal(InternalEvent::Obs(ObsEvent::AutoSourcesSynced {
+        generation,
+        route: AudioRoute::Cable,
+        ok: true,
+        changed: true,
+        added_scenes: Vec::new(),
+        removed_scenes: auto_scene_names(&["Scene 1", "Scene 4"]),
+        cleanup_failed: false,
+        message: "removed from excluded scenes".into(),
+    }));
+    assert!(e.obs.source_presence.source_found);
+    assert!(e.obs.source_presence.present_scenes.is_empty());
+    assert!(e.obs.source_presence.disabled_scenes.is_empty());
+    assert!(logs_contain(
+        &e,
+        "OBS source auto-sync: removed from excluded scenes"
+    ));
+    assert!(sync_cmds(&w.obs_cmds()).is_empty());
+}
+
+#[test]
+fn plugin_kind_observed_updates_state_and_drives_plugin_sync() {
+    let dir = TestDir::new("plugin-kind-sync");
     let lib = fixture(dir.path(), 3);
     let settings = Settings {
-        auto_manage_obs_source: false,
-        ..cable_settings()
+        audio_route: AudioRoute::ObsPlugin,
+        ..Settings::default()
     };
     let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, auto_playlists(), settings);
-    auto_obs(&mut e, &["Scene 1"], None);
-    let _ = w.obs_cmds();
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: true,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![1],
-        source_found: true,
-        message: "ok".into(),
-    }));
+    auto_obs(&mut e, &["Scene 1", "Scene 2", "Scene 4"], None);
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].route, AudioRoute::ObsPlugin);
+    obs_synced_fail(&mut e, AudioRoute::ObsPlugin, "plugin missing");
     let _ = w.obs_cmds();
 
-    let mut to2 = e.settings.clone();
-    to2.obs_source_audio_tracks = vec![2];
-    e.handle_command(Command::UpdateSettings(Box::new(to2)));
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![2])]
+    // Plugin kind observed true changes snapshot state and retries the plugin sync
+    // because kind availability is part of the plugin-route sync signature.
+    assert!(
+        e.handle_internal(InternalEvent::Obs(ObsEvent::PluginKindObserved {
+            available: true,
+        }))
     );
-    let mut to3 = e.settings.clone();
-    to3.obs_source_audio_tracks = vec![3];
-    e.handle_command(Command::UpdateSettings(Box::new(to3)));
-    assert_eq!(
-        apply_track_cmds(&w.obs_cmds()),
-        vec![(AudioRoute::Cable, vec![3])]
-    );
+    assert_eq!(e.obs.plugin_kind_available, Some(true));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].route, AudioRoute::ObsPlugin);
 
-    // A failure for the superseded [2] selection must not clear pending [3] and
-    // must not post a notice or retry.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: false,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![2],
-        source_found: true,
-        message: "old selection failed".into(),
-    }));
-    assert_eq!(
-        e.auto_sync
-            .pending_tracks
-            .as_ref()
-            .map(|p| p.tracks.clone()),
-        Some(vec![3]),
-        "a stale failure never clears newer pending work"
+    // Repeating the same observation is not snapshot-visible and does not resend.
+    assert!(
+        !e.handle_internal(InternalEvent::Obs(ObsEvent::PluginKindObserved {
+            available: true,
+        }))
     );
-    assert!(e.recent_notices.is_empty());
     assert!(w.obs_cmds().is_empty());
 
-    // The newer selection's own success still completes normally.
-    e.handle_internal(InternalEvent::Obs(ObsEvent::SourceTracksApplied {
-        ok: true,
-        route: AudioRoute::Cable,
-        audio_tracks: vec![3],
-        source_found: true,
-        message: "Set 'Scene Music' to Track 3.".into(),
-    }));
-    assert!(e.auto_sync.pending_tracks.is_none());
-    assert_eq!(
-        e.auto_sync.confirmed_tracks,
-        Some((AudioRoute::Cable, vec![3]))
+    // A change to false is snapshot-visible and changes the signature again.
+    assert!(
+        e.handle_internal(InternalEvent::Obs(ObsEvent::PluginKindObserved {
+            available: false,
+        }))
     );
+    assert_eq!(e.obs.plugin_kind_available, Some(false));
+    assert_eq!(sync_cmds(&w.obs_cmds()).len(), 1);
+
+    // Disconnect clears the runtime value and ignores stale observations.
+    assert!(
+        e.handle_internal(InternalEvent::Obs(ObsEvent::Disconnected {
+            reason: "gone".into(),
+        }))
+    );
+    assert_eq!(e.obs.plugin_kind_available, None);
+    assert!(
+        !e.handle_internal(InternalEvent::Obs(ObsEvent::PluginKindObserved {
+            available: true,
+        }))
+    );
+    assert_eq!(e.obs.plugin_kind_available, None);
+}
+
+#[test]
+fn install_view_readiness_change_retries_plugin_sync_without_duplicate_repaints() {
+    let dir = TestDir::new("install-view-sync");
+    let lib = fixture(dir.path(), 3);
+    let settings = Settings {
+        audio_route: AudioRoute::ObsPlugin,
+        ..Settings::default()
+    };
+    let (mut e, w) = Engine::for_test(dir.path().to_path_buf(), lib, auto_playlists(), settings);
+    auto_obs(&mut e, &["Scene 1", "Scene 2", "Scene 4"], None);
+    assert_eq!(sync_cmds(&w.obs_cmds()).len(), 1);
+    obs_synced_fail(&mut e, AudioRoute::ObsPlugin, "plugin missing");
+    let _ = w.obs_cmds();
+
+    // Installer view readiness changes: visible and retries the plugin sync.
+    let viewed = PluginInstallView {
+        state: crate::api::PluginInstallState::Current,
+        detail: Some("installed".into()),
+        ..PluginInstallView::default()
+    };
+    assert!(
+        e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(
+            viewed.clone()
+        )))
+    );
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1, "install readiness change retries sync");
+    assert_eq!(syncs[0].route, AudioRoute::ObsPlugin);
+
+    // The same view again (periodic health scan) is not snapshot-visible and does
+    // not trigger another sync.
+    assert!(!e.handle_internal(InternalEvent::PluginInstall(InstallEvent::View(viewed))));
+    assert!(w.obs_cmds().is_empty());
 }
 
 #[test]

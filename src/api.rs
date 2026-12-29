@@ -1050,52 +1050,6 @@ impl<'de> Deserialize<'de> for AudioRoute {
     }
 }
 
-/// Number of audio tracks OBS offers for a source (tracks 1..=6).
-pub const OBS_AUDIO_TRACK_COUNT: u8 = 6;
-
-/// Normalize an OBS audio track selection: keep only tracks `1..=6`, sorted ascending
-/// with duplicates removed. An empty selection is valid (the source is mixed into no
-/// tracks); the default is Track 1.
-pub fn normalize_audio_tracks(tracks: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = tracks
-        .iter()
-        .copied()
-        .filter(|track| (1..=OBS_AUDIO_TRACK_COUNT).contains(track))
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-/// Toggle `track` (`1..=6`) in a selection and return the normalized result (out of
-/// range input leaves the normalized selection unchanged).
-pub fn toggle_audio_track(tracks: &[u8], track: u8) -> Vec<u8> {
-    let mut next = tracks.to_vec();
-    if (1..=OBS_AUDIO_TRACK_COUNT).contains(&track) {
-        if let Some(pos) = next.iter().position(|t| *t == track) {
-            next.remove(pos);
-        } else {
-            next.push(track);
-        }
-    }
-    normalize_audio_tracks(&next)
-}
-
-/// Human-readable track selection for logs and accessible labels: `Track 1, Track 3`
-/// or `No tracks` for an empty selection.
-pub fn audio_tracks_label(tracks: &[u8]) -> String {
-    let normalized = normalize_audio_tracks(tracks);
-    if normalized.is_empty() {
-        "No tracks".to_owned()
-    } else {
-        normalized
-            .iter()
-            .map(|track| format!("Track {track}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
 /// Normalize a scene exclusion list: trim each name, drop blanks and remove duplicates
 /// while preserving first-seen order (exact, case-sensitive scene names).
 pub fn normalize_excluded_scenes(scenes: &[String]) -> Vec<String> {
@@ -1359,104 +1313,6 @@ pub struct Settings {
     /// normalized: trimmed, no blanks, no duplicates).
     #[serde(default)]
     pub source_excluded_scenes: Vec<String>,
-    /// OBS audio tracks (`1..=6`) the app's source is mixed into for recording and
-    /// streaming; normalized ascending without duplicates. Default Track 1.
-    /// Lenient deserialization: out-of-range entries are dropped, wrong types fall
-    /// back to `[1]` and a bad value never fails the whole settings file.
-    #[serde(
-        default = "default_obs_source_audio_tracks",
-        deserialize_with = "deserialize_obs_source_audio_tracks"
-    )]
-    pub obs_source_audio_tracks: Vec<u8>,
-}
-
-fn default_obs_source_audio_tracks() -> Vec<u8> {
-    vec![1]
-}
-
-/// Lenient `obs_source_audio_tracks` deserializer: a JSON array keeps only numeric
-/// entries in `1..=6` (sorted, deduplicated by `normalize_audio_tracks`); an array
-/// with entries but no valid track falls back to `[1]` (an explicit `[]` stays
-/// empty); any non-array value (string/number/bool/null/object) falls back to `[1]`.
-fn deserialize_obs_source_audio_tracks<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct TracksVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for TracksVisitor {
-        type Value = Vec<u8>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a list of OBS audio tracks (1..=6)")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Vec<u8>, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            let mut raw: Vec<u8> = Vec::new();
-            let mut any = false;
-            while let Some(value) = seq.next_element::<serde_json::Value>()? {
-                any = true;
-                if let Some(track) = value.as_u64().and_then(|v| u8::try_from(v).ok()) {
-                    raw.push(track);
-                }
-            }
-            let normalized = normalize_audio_tracks(&raw);
-            if normalized.is_empty() && any {
-                Ok(default_obs_source_audio_tracks())
-            } else {
-                Ok(normalized)
-            }
-        }
-
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Vec<u8>, E> {
-            Ok(default_obs_source_audio_tracks())
-        }
-        fn visit_some<D2: serde::Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> Result<Vec<u8>, D2::Error> {
-            deserialize_obs_source_audio_tracks(deserializer)
-        }
-        fn visit_map<A>(self, mut map: A) -> Result<Vec<u8>, A::Error>
-        where
-            A: serde::de::MapAccess<'de>,
-        {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(default_obs_source_audio_tracks())
-        }
-    }
-
-    deserializer.deserialize_any(TracksVisitor)
 }
 
 impl Default for Settings {
@@ -1490,7 +1346,6 @@ impl Default for Settings {
             obs_install_path: None,
             auto_manage_obs_source: true,
             source_excluded_scenes: Vec::new(),
-            obs_source_audio_tracks: vec![1],
         }
     }
 }
@@ -1535,7 +1390,6 @@ impl Settings {
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty());
         self.source_excluded_scenes = normalize_excluded_scenes(&self.source_excluded_scenes);
-        self.obs_source_audio_tracks = normalize_audio_tracks(&self.obs_source_audio_tracks);
     }
 }
 
@@ -1566,6 +1420,11 @@ pub struct ObsState {
     /// manual source removal (never persisted). Cleared by an explicit manual setup,
     /// a route change, the auto-management toggle, or a disconnect.
     pub auto_source_suppressed: bool,
+    /// Whether OBS reports the Obs Music Manager plugin input kind in
+    /// `GetInputKindList` (never persisted). `None` until OBS reports it or the
+    /// connection is lost; `Some(true)` when OBS lists the plugin input kind;
+    /// `Some(false)` when OBS is connected but does not list it.
+    pub plugin_kind_available: Option<bool>,
 }
 
 impl Default for ObsState {
@@ -1583,6 +1442,7 @@ impl Default for ObsState {
             source_presence: ObsSourcePresence::default(),
             auto_source_error: None,
             auto_source_suppressed: false,
+            plugin_kind_available: None,
         }
     }
 }
@@ -1816,6 +1676,7 @@ impl Snapshot {
                 source_presence: ObsSourcePresence::default(),
                 auto_source_error: None,
                 auto_source_suppressed: false,
+                plugin_kind_available: None,
             },
             playback: PlaybackView {
                 state: PlayState::Playing,
@@ -2400,73 +2261,6 @@ mod tests {
     }
 
     #[test]
-    fn audio_track_helpers_normalize_toggle_and_label() {
-        assert_eq!(OBS_AUDIO_TRACK_COUNT, 6);
-        assert_eq!(normalize_audio_tracks(&[]), Vec::<u8>::new());
-        assert_eq!(
-            normalize_audio_tracks(&[6, 0, 2, 2, 7, 4, 1]),
-            vec![1, 2, 4, 6]
-        );
-        assert_eq!(normalize_audio_tracks(&[9, 10]), Vec::<u8>::new());
-
-        assert_eq!(toggle_audio_track(&[1], 1), Vec::<u8>::new());
-        assert_eq!(toggle_audio_track(&[], 4), vec![4]);
-        assert_eq!(toggle_audio_track(&[1, 2], 5), vec![1, 2, 5]);
-        assert_eq!(toggle_audio_track(&[1, 2, 5], 2), vec![1, 5]);
-        assert_eq!(toggle_audio_track(&[1], 0), vec![1]);
-        assert_eq!(toggle_audio_track(&[1], 7), vec![1]);
-
-        assert_eq!(audio_tracks_label(&[]), "No tracks");
-        assert_eq!(audio_tracks_label(&[3]), "Track 3");
-        assert_eq!(audio_tracks_label(&[4, 1, 4]), "Track 1, Track 4");
-    }
-
-    #[test]
-    fn obs_source_audio_tracks_deserialization_is_tolerant() {
-        for (raw, want) in [
-            (r#"{"obs_source_audio_tracks":[2,4,2]}"#, vec![2u8, 4]),
-            (r#"{"obs_source_audio_tracks":[6,1]}"#, vec![1, 6]),
-            (r#"{"obs_source_audio_tracks":[-1]}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":[300]}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":[0,7]}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":["2",null,3]}"#, vec![3]),
-            (r#"{"obs_source_audio_tracks":[]}"#, Vec::new()),
-            (r#"{"obs_source_audio_tracks":"2"}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":5}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":null}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":true}"#, vec![1]),
-            (r#"{"obs_source_audio_tracks":{"1":true}}"#, vec![1]),
-            (r#"{}"#, vec![1]),
-        ] {
-            let settings: Settings = serde_json::from_str(raw).unwrap();
-            assert_eq!(
-                settings.obs_source_audio_tracks, want,
-                "deserializing {raw}"
-            );
-        }
-
-        // A bad track value keeps every other field of the settings object.
-        let settings: Settings = serde_json::from_str(
-            r#"{"obs_source_audio_tracks":[-1],"volume":0.3,"theme":"mocha","obs_source_name":"My Tunes"}"#,
-        )
-        .unwrap();
-        assert_eq!(settings.obs_source_audio_tracks, vec![1]);
-        assert_eq!(settings.volume, 0.3);
-        assert_eq!(settings.theme, "mocha");
-        assert_eq!(settings.obs_source_name, "My Tunes");
-
-        // Valid selections still round-trip as a plain array.
-        let mut settings = Settings {
-            obs_source_audio_tracks: vec![2, 4],
-            ..Settings::default()
-        };
-        settings.normalize();
-        let json = serde_json::to_string(&settings).unwrap();
-        let back: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.obs_source_audio_tracks, vec![2, 4]);
-    }
-
-    #[test]
     fn excluded_scene_helpers_trim_dedupe_and_toggle() {
         assert_eq!(
             normalize_excluded_scenes(&[
@@ -2615,10 +2409,12 @@ mod tests {
         assert_eq!(obs.setup_message, None);
         assert_eq!(obs.auto_source_error, None);
         assert!(!obs.auto_source_suppressed);
+        assert_eq!(obs.plugin_kind_available, None);
         let demo = Snapshot::demo();
         assert!(demo.obs.setup_ok);
         assert_eq!(demo.obs.auto_source_error, None);
         assert!(!demo.obs.auto_source_suppressed);
+        assert_eq!(demo.obs.plugin_kind_available, None);
     }
 
     #[test]
