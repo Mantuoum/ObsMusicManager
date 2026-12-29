@@ -159,21 +159,9 @@ pub(super) fn tab_playback(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>)
                 ),
         )
         .child(divider(p))
-        .child(setting_row(
-            k,
-            p,
-            "Play / Pause",
-            Some("Fade on Pause and Resume"),
-            pause_switch,
-        ))
+        .child(setting_row(k, p, "Play / Pause", None, pause_switch))
         .child(divider(p))
-        .child(setting_row(
-            k,
-            p,
-            "Track changes",
-            Some("Fade on Next / Previous"),
-            track_switch,
-        ));
+        .child(setting_row(k, p, "Track changes", None, track_switch));
 
     col()
         .key("settings-playback")

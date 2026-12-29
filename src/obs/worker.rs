@@ -183,6 +183,9 @@ struct ObservedSource {
 /// Last successful top-level presence scan for the current watched route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchedPresence {
+    /// Resolved OBS input name the scan belongs to (plugin route may resolve an
+    /// existing non-derived plugin input when the exact derived name is absent).
+    source_name: String,
     source_found: bool,
     present_scenes: Vec<String>,
     disabled_scenes: Vec<String>,
@@ -815,8 +818,14 @@ impl Worker {
                     flags.source_scan_now = true;
                 }
                 ObsCommand::RemoveSource { route } => {
-                    if let Err(exit) = self.remove_source(session, config, flags, route) {
-                        return Some(exit);
+                    let ok = match self.remove_source(session, config, flags, route) {
+                        Ok(ok) => ok,
+                        Err(exit) => return Some(exit),
+                    };
+                    if ok {
+                        // A successful manual removal is never undone by an older or
+                        // in-flight auto-sync queued around it: drop/skip them.
+                        self.skip_queued_auto_syncs_after_removal();
                     }
                     flags.source_poll_now = true;
                     flags.source_scan_now = true;
@@ -1259,14 +1268,16 @@ impl Worker {
     }
 
     /// `ObsCommand::RemoveSource`: always emits exactly one `SourceRemoved`
-    /// (unless the worker is shutting down). `Err(exit)` means the session ended.
+    /// (unless the worker is shutting down). `Err(exit)` means the session ended;
+    /// `Ok(ok)` reports whether the removal result was `ok` (used to suppress
+    /// auto-syncs queued around a successful manual removal).
     fn remove_source(
         &mut self,
         session: &mut Session,
         config: &ObsConfig,
         flags: &mut SessionFlags,
         route: AudioRoute,
-    ) -> Result<(), SessionExit> {
+    ) -> Result<bool, SessionExit> {
         let outcome = match route {
             AudioRoute::Cable => self.remove_cable_steps(session, config, flags),
             AudioRoute::ObsPlugin => self.remove_plugin_steps(session, config, flags),
@@ -1282,7 +1293,7 @@ impl Worker {
                     changed,
                     message,
                 });
-                Ok(())
+                Ok(ok)
             }
             Err(RemovalExit {
                 exit: SessionExit::Shutdown,
@@ -1299,6 +1310,39 @@ impl Worker {
                 Err(exit)
             }
         }
+    }
+
+    /// Drains any commands already queued in the session channel into the deferred
+    /// queue and drops every queued `SyncAutoSources`, emitting a skipped result
+    /// for each so every sync command still gets exactly one `AutoSourcesSynced`.
+    /// Other commands keep their original relative order.
+    fn skip_queued_auto_syncs_after_removal(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.deferred.push_back(cmd);
+        }
+        let mut kept = VecDeque::new();
+        while let Some(cmd) = self.deferred.pop_front() {
+            if let ObsCommand::SyncAutoSources {
+                generation, route, ..
+            } = cmd
+            {
+                self.emit(ObsEvent::AutoSourcesSynced {
+                    generation,
+                    route,
+                    ok: true,
+                    changed: false,
+                    added_scenes: Vec::new(),
+                    removed_scenes: Vec::new(),
+                    cleanup_failed: false,
+                    message: format!(
+                        "Skipped auto-sync request {generation}; a manual source removal was performed."
+                    ),
+                });
+            } else {
+                kept.push_back(cmd);
+            }
+        }
+        self.deferred = kept;
     }
 
     /// The setup sequence. `Ok(Ok(message))` = success, `Ok(Err(message))` = a
@@ -1532,35 +1576,16 @@ impl Worker {
             }
             CallResult::Exit(exit) => return Err(exit),
         };
-        if let Some(input) = inputs.iter().find(|input| input.name == derived_name) {
-            if !input_is_plugin_kind(input) {
-                let kind = input.unversioned_kind.as_deref().unwrap_or({
-                    if input.kind.is_empty() {
-                        "unknown kind"
-                    } else {
-                        &input.kind
-                    }
-                });
-                return Ok(Err(format!(
-                    "'{derived_name}' already exists in OBS but is not an Obs Music Manager direct source ({kind}). Rename or remove it, or choose another source name in Settings."
+        let (name, existing) = match resolve_plugin_source(&inputs, &derived_name) {
+            PluginSourceResolution::WrongKind { name, input } => {
+                return Ok(Err(wrong_kind_message(
+                    &name,
+                    AudioRoute::ObsPlugin,
+                    &input,
                 )));
             }
-        }
-        let mut plugin_inputs: Vec<_> = inputs
-            .iter()
-            .filter(|input| input_is_plugin_kind(input))
-            .collect();
-        plugin_inputs.sort_by(|a, b| a.name.cmp(&b.name));
-        let existing = plugin_inputs
-            .iter()
-            .find(|input| input.name == derived_name)
-            .or_else(|| plugin_inputs.first())
-            .copied()
-            .cloned();
-        let name = existing
-            .as_ref()
-            .map(|input| input.name.clone())
-            .unwrap_or_else(|| derived_name.clone());
+            PluginSourceResolution::Resolved { name, existing } => (name, existing),
+        };
 
         // --- 3. Scene list: needed both for the target scene and to cover every scene ---
         let scene_list = match self.call(session, flags, "GetSceneList", None) {
@@ -1589,7 +1614,7 @@ impl Worker {
         // --- 4. Create the plugin input, or reuse the existing one as-is ---
         let mut created = false;
         let mut created_scene: Option<String> = None;
-        if existing.is_none() {
+        if !existing {
             let current = match self.call(session, flags, "GetCurrentProgramScene", None) {
                 CallResult::Ok(response) => protocol::parse_current_scene(&response.data),
                 CallResult::Failed(_) | CallResult::Timeout => None,
@@ -1687,39 +1712,42 @@ impl Worker {
         self.remove_scene_items_for(session, flags, &name)
     }
 
-    /// `RemoveSource` for `AudioRoute::ObsPlugin`: resolve only the exact
-    /// `obs_source_name(config.source_name, ObsPlugin)` input (no fallback to
-    /// other plugin inputs) without requiring `GetInputKindList`. It must be a
-    /// plugin-kind input; a wrong-kind exact name is a collision that removes
-    /// nothing, and a missing exact name is an ok no-op.
+    /// `RemoveSource` for `AudioRoute::ObsPlugin`: resolve the active plugin input
+    /// with the same rule as setup (`resolve_plugin_source`: exact derived name
+    /// preferred, otherwise the alphabetically first existing plugin-kind input)
+    /// without requiring `GetInputKindList`. A wrong-kind exact derived name is a
+    /// collision that removes nothing; no plugin-kind input at all is an ok no-op.
     fn remove_plugin_steps(
         &mut self,
         session: &mut Session,
         config: &ObsConfig,
         flags: &mut SessionFlags,
     ) -> Result<RemovalReport, RemovalExit> {
-        let name = obs_source_name(&config.source_name, AudioRoute::ObsPlugin);
+        let derived_name = obs_source_name(&config.source_name, AudioRoute::ObsPlugin);
         let inputs = match self.fetch_inputs_for_removal(session, flags) {
             Ok(Ok(inputs)) => inputs,
             Ok(Err(message)) => return Ok(RemovalReport::no_change(false, message)),
             Err(exit) => return Err(RemovalExit::before_any_removal(exit)),
         };
-        let Some(input) = inputs.iter().find(|input| input.name == name) else {
-            return Ok(RemovalReport::no_change(
-                true,
-                format!(
-                    "No source named \u{201c}{name}\u{201d} was found in OBS \u{2014} nothing to remove."
-                ),
-            ));
+        let name = match resolve_plugin_source(&inputs, &derived_name) {
+            PluginSourceResolution::WrongKind { name, .. } => {
+                return Ok(RemovalReport::no_change(
+                    false,
+                    format!(
+                        "Source \u{201c}{name}\u{201d} is not the OBS plugin source \u{2014} nothing was removed."
+                    ),
+                ));
+            }
+            PluginSourceResolution::Resolved { name, existing } if existing => name,
+            PluginSourceResolution::Resolved { .. } => {
+                return Ok(RemovalReport::no_change(
+                    true,
+                    format!(
+                        "No source named \u{201c}{derived_name}\u{201d} was found in OBS \u{2014} nothing to remove."
+                    ),
+                ));
+            }
         };
-        if !input_is_plugin_kind(input) {
-            return Ok(RemovalReport::no_change(
-                false,
-                format!(
-                    "Source \u{201c}{name}\u{201d} is not the OBS plugin source \u{2014} nothing was removed."
-                ),
-            ));
-        }
         self.remove_scene_items_for(session, flags, &name)
     }
 
@@ -1949,7 +1977,7 @@ impl Worker {
         cleanup_sources: &[CleanupSource],
         excluded_scenes: &[String],
     ) -> Result<SyncReport, SessionExit> {
-        let name = obs_source_name(&config.source_name, route);
+        let derived_name = obs_source_name(&config.source_name, route);
 
         // --- 1. Plugin route needs the plugin source kind in OBS ---
         if route == AudioRoute::ObsPlugin {
@@ -1977,7 +2005,11 @@ impl Worker {
             }
         }
 
-        // --- 2. Exact derived name: wrong-kind collision, or the existing input ---
+        // --- 2. Resolve the active source: route-appropriate kind and name ---
+        // Cable stays exact-name only. Plugin route uses the same resolution as
+        // setup (exact derived name preferred, else the alphabetically first
+        // existing plugin-kind input); a wrong-kind exact derived name is a
+        // collision that modifies nothing.
         let inputs = match self.call(session, flags, "GetInputList", None) {
             CallResult::Ok(response) => protocol::parse_input_list(&response.data),
             CallResult::Failed(response) => {
@@ -1993,12 +2025,29 @@ impl Worker {
             }
             CallResult::Exit(exit) => return Err(exit),
         };
-        let existing = inputs.iter().find(|input| input.name == name).cloned();
-        if let Some(input) = &existing {
-            if !input_matches_route(input, route) {
-                return Ok(SyncReport::failure(wrong_kind_message(&name, route, input)));
+        let (name, existing) = match route {
+            AudioRoute::ObsPlugin => match resolve_plugin_source(&inputs, &derived_name) {
+                PluginSourceResolution::WrongKind { name, input } => {
+                    return Ok(SyncReport::failure(wrong_kind_message(
+                        &name, route, &input,
+                    )));
+                }
+                PluginSourceResolution::Resolved { name, existing } => (name, existing),
+            },
+            AudioRoute::Cable => {
+                let existing_input = inputs.iter().find(|input| input.name == derived_name);
+                if let Some(input) = existing_input {
+                    if !input_matches_route(input, route) {
+                        return Ok(SyncReport::failure(wrong_kind_message(
+                            &derived_name,
+                            route,
+                            input,
+                        )));
+                    }
+                }
+                (derived_name, existing_input.is_some())
             }
-        }
+        };
 
         // Excluded scenes are never added to: ignore them even if a caller overlaps
         // the lists, and never create an input just to remove it from an excluded
@@ -2013,13 +2062,13 @@ impl Worker {
         // `CreateInput` always adds the new input to a scene; with no managed target
         // scene (all excluded or empty) excluded scenes must stay untouched. The
         // active source has nothing to ensure then, but pending cleanup still runs.
-        let ensure_active = !(existing.is_none() && targets.is_empty());
+        let ensure_active = !(!existing && targets.is_empty());
 
         // --- 4. Create the input when missing, inside a managed target scene only ---
         let mut created = false;
         let mut created_scene: Option<String> = None;
-        let mut active_input_exists = existing.is_some();
-        if ensure_active && existing.is_none() {
+        let mut active_input_exists = existing;
+        if ensure_active && !existing {
             let current = match self.call(session, flags, "GetCurrentProgramScene", None) {
                 CallResult::Ok(response) => protocol::parse_current_scene(&response.data),
                 CallResult::Failed(_) | CallResult::Timeout => None,
@@ -2469,7 +2518,7 @@ impl Worker {
             watch.force_scan = true;
             watch.polls_since_scan = 0;
         }
-        let name = obs_source_name(&config.source_name, route);
+        let derived_name = obs_source_name(&config.source_name, route);
         if self.known_scenes.is_empty() {
             // No scene list yet: nothing to observe.
             return Ok(());
@@ -2477,7 +2526,8 @@ impl Worker {
         let scenes = self.known_scenes.clone();
         let deadline = Instant::now() + SOURCE_POLL_BUDGET;
 
-        // 1. Input list: exact name with the route's kind.
+        // 1. Input list: resolve the active source with the route's resolution rule
+        // (Cable exact name; plugin route same rule as setup/auto-sync/remove).
         let Some(timeout) = poll_timeout(deadline) else {
             watch.force_scan = true;
             return Ok(());
@@ -2487,11 +2537,27 @@ impl Worker {
             CallResult::Failed(_) | CallResult::Timeout => return Ok(()),
             CallResult::Exit(exit) => return Err(exit),
         };
-        let found = inputs
-            .iter()
-            .any(|input| input.name == name && input_matches_route(input, route));
-        if !found {
+        let resolved_name = match route {
+            AudioRoute::Cable => inputs
+                .iter()
+                .find(|input| {
+                    input.name == derived_name && input_matches_route(input, AudioRoute::Cable)
+                })
+                .map(|input| input.name.clone()),
+            AudioRoute::ObsPlugin => match resolve_plugin_source(&inputs, &derived_name) {
+                PluginSourceResolution::Resolved {
+                    name,
+                    existing: true,
+                } => Some(name),
+                PluginSourceResolution::Resolved {
+                    existing: false, ..
+                }
+                | PluginSourceResolution::WrongKind { .. } => None,
+            },
+        };
+        let Some(name) = resolved_name else {
             watch.cached_presence = Some(WatchedPresence {
+                source_name: derived_name,
                 source_found: false,
                 present_scenes: Vec::new(),
                 disabled_scenes: Vec::new(),
@@ -2505,13 +2571,15 @@ impl Worker {
                 disabled_scenes: Vec::new(),
             };
             return self.emit_observed(watch, observed);
-        }
+        };
 
         // 2. Top-level scene item presence: first poll / changes / every Nth poll.
+        // A change in the resolved input name (e.g. a legacy plugin input replaced
+        // by the exact derived one) also forces a fresh scan.
         if watch
             .cached_presence
             .as_ref()
-            .is_none_or(|presence| !presence.source_found)
+            .is_none_or(|presence| !presence.source_found || presence.source_name != name)
         {
             watch.force_scan = true;
         }
@@ -2590,6 +2658,7 @@ impl Worker {
             }
         }
         PresenceScan::Ok(WatchedPresence {
+            source_name: name.to_owned(),
             source_found: true,
             present_scenes,
             disabled_scenes,
@@ -2857,6 +2926,58 @@ fn input_is_plugin_kind(input: &protocol::InputInfo) -> bool {
             .unversioned_kind
             .as_deref()
             .is_some_and(is_plugin_input_kind)
+}
+
+/// Result of resolving the plugin-route source against the OBS input list.
+enum PluginSourceResolution {
+    /// Use `name`: an existing plugin-kind input when `existing` is true, otherwise
+    /// the derived name to create.
+    Resolved { name: String, existing: bool },
+    /// The exact derived name exists in OBS with another kind: a collision that
+    /// must not adopt anything or modify anything.
+    WrongKind {
+        name: String,
+        input: protocol::InputInfo,
+    },
+}
+
+/// Shared plugin-route source resolution used by setup, remove, automatic sync
+/// and the source watch/presence poll: the exact derived name wins when it exists
+/// (a wrong-kind input with that exact name is a collision); otherwise the
+/// alphabetically first existing plugin-kind input is reused; otherwise the
+/// derived name is the source to create / report missing. Cable route never uses
+/// this fallback and stays exact-name only.
+fn resolve_plugin_source(
+    inputs: &[protocol::InputInfo],
+    derived_name: &str,
+) -> PluginSourceResolution {
+    if let Some(input) = inputs.iter().find(|input| input.name == derived_name) {
+        if !input_is_plugin_kind(input) {
+            return PluginSourceResolution::WrongKind {
+                name: derived_name.to_owned(),
+                input: input.clone(),
+            };
+        }
+        return PluginSourceResolution::Resolved {
+            name: derived_name.to_owned(),
+            existing: true,
+        };
+    }
+    let mut plugin_inputs: Vec<&protocol::InputInfo> = inputs
+        .iter()
+        .filter(|input| input_is_plugin_kind(input))
+        .collect();
+    plugin_inputs.sort_by(|a, b| a.name.cmp(&b.name));
+    match plugin_inputs.first() {
+        Some(input) => PluginSourceResolution::Resolved {
+            name: input.name.clone(),
+            existing: true,
+        },
+        None => PluginSourceResolution::Resolved {
+            name: derived_name.to_owned(),
+            existing: false,
+        },
+    }
 }
 
 /// True when an OBS input matches the exact source kind of `route`.

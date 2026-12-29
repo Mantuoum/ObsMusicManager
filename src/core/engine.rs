@@ -2247,6 +2247,11 @@ impl Engine {
                 );
             }
             Command::RemoveObsSource { route } => {
+                // Any auto-sync already in flight or queued is superseded by the
+                // explicit removal: make its result stale so it can never
+                // optimistically rewrite presence for a removed source. The worker
+                // also drops queued syncs around a successful manual removal.
+                self.invalidate_sync_requests();
                 let _ = self.obs_cmd.send(ObsCommand::RemoveSource { route });
                 self.log(
                     "info",

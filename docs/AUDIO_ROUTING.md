@@ -20,10 +20,23 @@ turned on?
 >
 > Automatic OBS source management (`auto_manage_obs_source`, default on) governs
 > placement/cleanup in non-excluded scenes whose playlist has songs: it adds the active
-> route's exact source an enabled top-level scene item where missing (creating it only in
-> a target scene; plugin route requires the plugin loaded), never re-enables a disabled
+> route's resolved source an enabled top-level scene item where missing (creating it only
+> in a target scene; plugin route requires the plugin loaded), never re-enables a disabled
 > item or duplicates, and **keeps an existing placed source** when a playlist later
-> becomes empty (it does not remove the active source from non-excluded scenes). It also
+> becomes empty (it does not remove the active source from non-excluded scenes). Source
+> resolution is unified on the plugin route across setup, remove, auto-sync and
+> watch/presence: the exact derived plugin-kind input `"<base> (Direct)"` wins when present
+> (a wrong-kind input with that exact name is still a collision/failure); otherwise the
+> alphabetically first existing `obs_music_manager_source` plugin-kind input is reused (so
+> legacy/custom names like `Obs Music Manager (Direct)` work consistently). Cable stays
+> exact-name only. Remove messages name the actual resolved input; pending exact
+> `CleanupSource { route, name }` entries keep no plugin fallback and never touch the
+> resolved active source. After an `ok` manual `RemoveSource` the worker drains queued
+> commands into deferred and skips/drops queued `SyncAutoSources` (one `AutoSourcesSynced
+> { ok: true, changed: false, skipped... }` each), and the engine's `RemoveObsSource`
+> command calls `invalidate_sync_requests()` immediately, so a manual removal is never
+> re-added by older/in-flight auto-sync; `WatchSource` caches the resolved input name and
+> forces a fresh presence scan if it changes. It also
 > cleans up pending exact cleanup sources from route changes/source renames (run even
 > with empty targets without creating inputs; cleanup and excluded-scene cleanup failures
 > set `cleanup_failed: true`, keep pending cleanup entries, clear the signature, dedupe repeated warn logs
@@ -43,17 +56,19 @@ turned on?
 > while the live scene is excluded `live_playlist_id()` is `None`, so transport commands/
 > media keys/tray/shortcuts cannot activate or retain its playlist and `Stop` leaves
 > `playback.scene` unset; un-excluding the live scene reactivates it per `on_enter`), and
-> the app's active exact-name source is removed from
+> the app's active resolved source is removed from
 > them via `SyncAutoSources.excluded_scenes` (filtered to current OBS scenes in OBS order;
 > stale saved names never sent) without creating/deleting inputs; excluded-scene cleanup
 > failures also flag `cleanup_failed` and retry automatically; while auto management is
 > off and exclusions exist the engine sends a cleanup-only sync so exclusion still removes
 > the source without placement. Auto-start runs when the source was added to the live
 > scene while playback was Stopped (not Paused), never after a manual Stop or in an
-> excluded scene. Manual **Remove source from all scenes** removes only the current
-> route's exact-name top-level items from all scenes (confirm dialog; no-op Info, failure
-> Warning) and pauses automatic placement (`auto_source_suppressed`) until **Set up OBS
-> source**/successful setup, a route change, toggling auto management, or reconnect;
+> excluded scene. Manual **Remove source from all scenes** removes the current route's
+> resolved source's top-level items from all scenes (plugin exact derived name else first
+> plugin-kind input; cable exact name; message names the resolved input; confirm dialog;
+> no-op Info, failure Warning) and pauses automatic placement (`auto_source_suppressed`)
+> until **Set up OBS source**/successful setup, a route change, toggling auto management,
+> or reconnect;
 > auto-sync failures show in the card/wizard (`auto_source_error`) with one deduped
 > Warning notice per distinct message. While OBS is connected the worker polls input
 > presence every 1.5 s and scans scene-item presence on the first poll/changed/every 4th
@@ -80,10 +95,19 @@ turned on?
 > actionable) and incompatible guidance is `Update the app, or uninstall and reinstall the
 > plugin`. The Automatic source management
 > switch card and Scene exclusions card are separate (`obs-auto-source-card`,
-> `obs-scene-exclusions-card`); the exclusions summary counts stale saved exclusions
+> `obs-scene-exclusions-card`, collapsed by default behind `obs-scene-exclusions-toggle`
+> header toggle showing title + summary count; expanded rows have Include switches — checked/on
+> by default = scene included, off = excluded; persisted `source_excluded_scenes` still
+> stores excluded names, empty = none excluded; existing hidden/silent/source-removal
+> behavior unchanged). The exclusions summary counts stale saved exclusions
 > separately (e.g. `1 of 4 scenes excluded · 1 not in OBS`; stale-only `1 saved exclusion
-> not in OBS`), and Help places exclusions in the `Scene exclusions` card under Manage &
-> details. Help (`F1`) is truthful that source management auto-changes
+> not in OBS`), and Help places exclusions in the collapsible `Scene exclusions` card under
+> Manage & details with the Include-switch semantics. OBS UI is lean: wizard Step 3 and
+> Plugin details keep secondary content (health chips, bundled meta, non-error link detail,
+> target folders, OBS installations, folder picker, Uninstall) behind a collapsed-by-default
+> `Show details`/`Hide details` toggle (`obs-plugin-details-toggle`), while primary status,
+> error/warning detail and primary action stay visible; the Done summary card is only badge
+> + title `You're all set up` (`obs-done-title`) + `Edit setup`. Help (`F1`) is truthful that source management auto-changes
 > OBS placement/cleanup when enabled, excluded scenes are hidden/silent with the source
 > removed, and the plugin is never auto-installed. Stats-only plugin-link updates,
 > duplicate installer views and no-op observations skip snapshot republish/repaint. Older

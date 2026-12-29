@@ -155,7 +155,7 @@ pub fn view(s: &AppState, _k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El {
         Button::new("Help & Guide (F1)")
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .help("Long explanations live in the Help & Guide (F1)")
+            .help("Open the Help & Guide (F1)")
             .on_press(|s: &mut AppState| {
                 s.screen = Screen::Help;
             })

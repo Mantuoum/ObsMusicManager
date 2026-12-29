@@ -181,9 +181,45 @@ fn switch_track(p: &Pal, on: bool) -> El {
     track
 }
 
-/// Polished Include/Exclude toggle for one scene row: a small switch track plus a label,
-/// selected/unselected wash, hover/press overlays, focusability, role="switch" + checked + label,
-/// and Enter/Space activation through `widgets::key_activate`.
+/// Visible state word of a scene's Include switch: checked/on (the default) means the scene is
+/// included; turned off means the scene is excluded from automatic source management.
+pub(super) fn exclusion_toggle_label(excluded: bool) -> &'static str {
+    if excluded {
+        "Excluded"
+    } else {
+        "Included"
+    }
+}
+
+/// Accessible name of a scene's Include switch; on/off state is carried by `checked`.
+pub(super) fn exclusion_toggle_role_label(scene: &str) -> String {
+    format!("Include {scene}")
+}
+
+/// Tooltip of a scene's Include switch: names the action toggling it performs from the current
+/// state (turning it off excludes the scene; turning it on includes it again).
+pub(super) fn exclusion_toggle_help(scene: &str, excluded: bool, in_obs: bool) -> String {
+    if excluded {
+        if in_obs {
+            format!(
+                "Include \u{201c}{scene}\u{201d} in automatic source management and playback again"
+            )
+        } else {
+            format!(
+                "\u{201c}{scene}\u{201d} is not in OBS \u{2014} turn Include on to forget this saved exclusion"
+            )
+        }
+    } else {
+        format!(
+            "Exclude \u{201c}{scene}\u{201d} from automatic source management and playback, hide it from the Scenes panel and Scene Playlist, and remove the app\u{2019}s source from it"
+        )
+    }
+}
+
+/// Polished Include switch for one scene row: checked/on by default (scene included), off means
+/// excluded. A small switch track plus a state label, selected/unselected wash, hover/press
+/// overlays, focusability, role="switch" + checked + label, and Enter/Space activation through
+/// `widgets::key_activate`.
 fn scene_exclude_toggle(
     k: &Kit,
     p: &Pal,
@@ -193,31 +229,18 @@ fn scene_exclude_toggle(
     in_obs: bool,
     on_toggle: impl Fn(&mut AppState) + 'static,
 ) -> El {
-    let visible = if excluded { "Excluded" } else { "Exclude" };
-    let help = if excluded {
-        if in_obs {
-            format!(
-                "Include \u{201c}{scene}\u{201d} in automatic source management and playback again"
-            )
-        } else {
-            format!(
-                "\u{201c}{scene}\u{201d} is not in OBS \u{2014} turn Exclude off to forget this saved exclusion"
-            )
-        }
-    } else {
-        format!(
-            "Exclude \u{201c}{scene}\u{201d} from automatic source management and playback, hide it from the Scenes panel and Scene Playlist, and remove the app\u{2019}s source from it"
-        )
-    };
+    let included = !excluded;
+    let visible = exclusion_toggle_label(excluded);
+    let help = exclusion_toggle_help(scene, excluded, in_obs);
     let toggle_fn: Rc<dyn Fn(&mut AppState)> = Rc::new(on_toggle);
     let on_press = Rc::clone(&toggle_fn);
     let on_key = Rc::clone(&toggle_fn);
-    let track = switch_track(p, excluded);
+    let track = switch_track(p, included);
     let toggle = row()
         .key(key)
         .role("switch")
-        .label(format!("Exclude {scene}"))
-        .checked(excluded)
+        .label(exclusion_toggle_role_label(scene))
+        .checked(included)
         .help(help)
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -227,10 +250,10 @@ fn scene_exclude_toggle(
         .center_y()
         .shrink()
         .radius(Radius::PILL)
-        .fill(if excluded { p.selected_fill() } else { p.card })
+        .fill(if included { p.selected_fill() } else { p.card })
         .border(
-            if excluded { 1.5 } else { 1.0 },
-            if excluded { p.accent } else { p.border_soft },
+            if included { 1.5 } else { 1.0 },
+            if included { p.accent } else { p.border_soft },
         )
         .hover(p.hover())
         .press(p.press())
@@ -239,7 +262,7 @@ fn scene_exclude_toggle(
         .child(
             text(visible.to_string())
                 .font(k.ty.small_medium)
-                .color(if excluded { p.text } else { p.muted })
+                .color(if included { p.text } else { p.muted })
                 .nowrap(),
         );
     widgets::key_activate(toggle, move |s: &mut AppState, _tx: &mut Tx| on_key(s))
@@ -460,8 +483,9 @@ pub(super) fn auto_source_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) 
     card(p).key("obs-auto-source-card").child(body)
 }
 
-/// Scene exclusions card: all OBS scenes in OBS order followed by stale saved exclusions, with
-/// live presence/status and an Include/Exclude switch per scene.
+/// Scene exclusions card: collapsed by default behind its header toggle (title + count
+/// summary). Expanded, it lists all OBS scenes in OBS order followed by stale saved exclusions,
+/// with live presence/status and an Include switch per scene (on by default; off excludes).
 pub(super) fn scene_exclusions_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) -> El {
     let st = s.settings();
     let is_excluded = |scene: &str| {
@@ -484,14 +508,48 @@ pub(super) fn scene_exclusions_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snaps
         })
         .count();
     let has_excluded = obs_excluded > 0 || stale_excluded > 0;
-    let mut header = row().w_full().min_w(0.0).gap(Space::SM).center_y().child(
-        text("Scene exclusions")
-            .key("obs-scene-exclusions-title")
-            .font(k.ty.ui_medium)
-            .color(p.text)
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    let open = s.obs_scene_exclusions_open;
+    let mut header = row()
+        .key("obs-scene-exclusions-toggle")
+        .role("button")
+        .label("Scene exclusions")
+        .help(if open {
+            "Hide the scene exclusions list"
+        } else {
+            "Show the scene exclusions list"
+        })
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_w(0.0)
+        .h(Heights::SETTINGS_BUTTON_SM)
+        .gap(Space::SM)
+        .center_y()
+        .radius(Radius::MD)
+        .hover(p.hover())
+        .press(p.press())
+        .on_press(|s: &mut AppState| {
+            s.obs_scene_exclusions_open = !s.obs_scene_exclusions_open;
+        })
+        .child(
+            icon(
+                if open {
+                    &widgets::CHEVRON_DOWN
+                } else {
+                    &widgets::CHEVRON_RIGHT
+                },
+                14.0,
+            )
+            .color(p.muted),
+        )
+        .child(
+            text("Scene exclusions")
+                .key("obs-scene-exclusions-title")
+                .font(k.ty.ui_medium)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0),
+        );
     if !listed.is_empty() {
         header = header.child(
             row()
@@ -530,51 +588,52 @@ pub(super) fn scene_exclusions_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snaps
                 ),
         );
     }
-    let mut body = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(Space::SM)
-        .child(header)
-        .child(
+    let header = widgets::key_activate(header, |s: &mut AppState, _tx: &mut Tx| {
+        s.obs_scene_exclusions_open = !s.obs_scene_exclusions_open;
+    });
+    let mut body = col().w_full().min_w(0.0).gap(Space::SM).child(header);
+    if open {
+        body = body.child(
             text("Excluded scenes are skipped by automatic source management and music playback, hidden from the Scenes panel and Scene Playlist, and the app\u{2019}s source is removed from them.")
                 .key("obs-scene-exclusions-desc")
                 .font(k.ty.small)
                 .color(p.muted)
                 .wrap(),
         );
-    if !snap.obs.connected && !listed.is_empty() {
-        body = body.child(
-            text("OBS is offline \u{2014} showing saved exclusions only.")
-                .key("obs-scene-exclusions-offline")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        );
-    }
-    body = body.child(divider(p));
-    if listed.is_empty() {
-        let empty = if snap.obs.connected {
-            "No scenes reported by OBS."
-        } else {
-            "Connect to OBS to list scenes."
-        };
-        body = body.child(
-            text(empty)
-                .key("obs-source-exclusion-empty")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        );
-    } else {
-        let mut list = col()
-            .key("obs-source-exclusions")
-            .w_full()
-            .min_w(0.0)
-            .gap(Space::XS);
-        for (index, scene) in listed.iter().enumerate() {
-            list = list.child(scene_exclusion_row(s, k, p, snap, index, scene));
+        if !snap.obs.connected && !listed.is_empty() {
+            body = body.child(
+                text("OBS is offline \u{2014} showing saved exclusions only.")
+                    .key("obs-scene-exclusions-offline")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .wrap(),
+            );
         }
-        body = body.child(list);
+        body = body.child(divider(p));
+        if listed.is_empty() {
+            let empty = if snap.obs.connected {
+                "No scenes reported by OBS."
+            } else {
+                "Connect to OBS to list scenes."
+            };
+            body = body.child(
+                text(empty)
+                    .key("obs-source-exclusion-empty")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .wrap(),
+            );
+        } else {
+            let mut list = col()
+                .key("obs-source-exclusions")
+                .w_full()
+                .min_w(0.0)
+                .gap(Space::XS);
+            for (index, scene) in listed.iter().enumerate() {
+                list = list.child(scene_exclusion_row(s, k, p, snap, index, scene));
+            }
+            body = body.child(list);
+        }
     }
     card(p).key("obs-scene-exclusions-card").child(body)
 }
@@ -750,5 +809,26 @@ mod tests {
         assert_eq!(exclusions_summary(4, 0, 1), "1 saved exclusion not in OBS");
         assert_eq!(exclusions_summary(0, 0, 1), "1 saved exclusion not in OBS");
         assert_eq!(exclusions_summary(0, 0, 2), "2 saved exclusions not in OBS");
+    }
+
+    #[test]
+    fn inclusion_toggle_is_on_by_default_and_names_its_action() {
+        // Empty source_excluded_scenes means included: the switch is on (checked) and reads
+        // "Included"; an excluded scene is off and reads "Excluded".
+        assert_eq!(exclusion_toggle_label(false), "Included");
+        assert_eq!(exclusion_toggle_label(true), "Excluded");
+        assert_eq!(exclusion_toggle_role_label("Scene 1"), "Include Scene 1");
+
+        // Included (checked): toggling off excludes the scene.
+        let included_help = exclusion_toggle_help("Scene 1", false, true);
+        assert!(included_help.contains("Exclude \u{201c}Scene 1\u{201d}"));
+        assert!(included_help.contains("remove the app\u{2019}s source"));
+        // Excluded (unchecked): toggling on includes the scene again.
+        let excluded_help = exclusion_toggle_help("Scene 1", true, true);
+        assert!(excluded_help.contains("Include \u{201c}Scene 1\u{201d}"));
+        // A stale saved exclusion is forgotten by turning Include on.
+        let stale_help = exclusion_toggle_help("Deleted Scene", true, false);
+        assert!(stale_help.contains("turn Include on"));
+        assert!(stale_help.contains("forget this saved exclusion"));
     }
 }

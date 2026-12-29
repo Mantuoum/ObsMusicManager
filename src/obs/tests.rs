@@ -2846,7 +2846,7 @@ fn remove_plugin_source_resolves_derived_name_and_leaves_cable_untouched() {
 }
 
 #[test]
-fn remove_plugin_source_does_not_fall_back_to_another_plugin_input() {
+fn remove_plugin_source_falls_back_to_sorted_first_plugin_input_when_derived_absent() {
     let mut state = mock_state(&["Scene 1", "Scene 2"], "Scene 1");
     state.inputs.push(MockInput {
         name: "Zeta Direct".into(),
@@ -2868,28 +2868,35 @@ fn remove_plugin_source_does_not_fall_back_to_another_plugin_input() {
     events.expect_connected("5.5.0");
     events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
 
-    // The derived name "Scene Music (Direct)" does not exist: never adopt or
-    // remove a differently named plugin input.
+    // The derived name "Scene Music (Direct)" does not exist: removal resolves the
+    // same deterministic plugin input as setup (alphabetically first plugin input).
     obs.send(ObsCommand::RemoveSource {
         route: AudioRoute::ObsPlugin,
     });
     events.expect_removal(
         true,
-        false,
-        "No source named \u{201c}Scene Music (Direct)\u{201d} was found in OBS \u{2014} nothing to remove.",
+        true,
+        "Removed \u{201c}Alpha Direct\u{201d} from 1 scene (2 scene items). Items inside OBS groups are left in place.",
     );
     {
         let state = mock.state();
-        assert_eq!(
-            state.scene_sources("Scene 1"),
-            vec!["Zeta Direct", "Alpha Direct", "Alpha Direct"]
-        );
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Zeta Direct"]);
         assert_eq!(state.scene_sources("Scene 2"), vec!["Zeta Direct"]);
+        assert!(
+            state
+                .inputs
+                .iter()
+                .all(|input| input.name != "Scene Music (Direct)"),
+            "removal never creates the derived input"
+        );
+        assert!(state
+            .inputs
+            .iter()
+            .any(|input| input.name == "Alpha Direct"));
         assert!(state
             .requests
             .iter()
-            .all(|(request_type, _)| request_type != "RemoveSceneItem"
-                && request_type != "RemoveInput"));
+            .all(|(request_type, _)| request_type != "RemoveInput"));
     }
     obs.send(ObsCommand::Shutdown);
 
@@ -2925,6 +2932,73 @@ fn remove_plugin_source_does_not_fall_back_to_another_plugin_input() {
                 && request_type != "RemoveInput"));
     }
     obs2.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn remove_plugin_source_removes_legacy_non_derived_plugin_input() {
+    let mut state = plugin_state(&["Scene 1", "Scene 2", "Scene 3"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: Some("cable".into()),
+    });
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music", "Obs Music Manager (Direct)"]);
+    state.insert_scene_items("Scene 2", &["Obs Music Manager (Direct)"]);
+    state.insert_scene_items("Scene 3", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2", "Scene 3"], Some("Scene 1"));
+
+    // Base name is "Scene Music" (derived "Scene Music (Direct)"), but OBS has the
+    // legacy "Obs Music Manager (Direct)" plugin input: removal targets the actual
+    // resolved plugin source instead of reporting a no-op.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(
+        true,
+        true,
+        "Removed \u{201c}Obs Music Manager (Direct)\u{201d} from 2 scenes (2 scene items). Items inside OBS groups are left in place.",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.scene_sources("Scene 1"), vec!["Scene Music"]);
+        assert!(state.scene_sources("Scene 2").is_empty());
+        assert_eq!(state.scene_sources("Scene 3"), vec!["Scene Music"]);
+        assert!(state
+            .inputs
+            .iter()
+            .any(|input| input.name == "Obs Music Manager (Direct)"));
+        assert!(state
+            .inputs
+            .iter()
+            .all(|input| input.name != "Scene Music (Direct)"));
+        assert!(state
+            .requests
+            .iter()
+            .all(|(request_type, _)| request_type != "RemoveInput"));
+    }
+
+    // Second removal resolves the same legacy input with zero scene items left.
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    events.expect_removal(
+        true,
+        false,
+        "\u{201c}Obs Music Manager (Direct)\u{201d} has no top-level scene items \u{2014} nothing to remove.",
+    );
+
+    obs.send(ObsCommand::Shutdown);
 }
 
 #[test]
@@ -3710,6 +3784,230 @@ fn sync_auto_sources_leaves_disabled_items_and_duplicates_alone() {
 }
 
 #[test]
+fn sync_auto_sources_reuses_legacy_plugin_input_without_creating_derived() {
+    let mut state = plugin_state(&["Scene 1", "Scene 2"], "Scene 2");
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Obs Music Manager (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 2"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        route: AudioRoute::ObsPlugin,
+        generation: 1,
+        cleanup_sources: Vec::new(),
+        target_scenes: scene_names(&["Scene 1", "Scene 2"]),
+        cleanup_scenes: scene_names(&["Scene 1", "Scene 2"]),
+        excluded_scenes: Vec::new(),
+    });
+    events.expect_auto_sync(
+        true,
+        true,
+        &["Scene 2"],
+        &[],
+        "Added 'Obs Music Manager (Direct)' to 1 scene (Scene 2)",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(kind, _)| kind == "CreateInput")
+                .count(),
+            0,
+            "an existing legacy plugin input must be reused, not duplicated"
+        );
+        assert!(
+            state
+                .inputs
+                .iter()
+                .all(|input| input.name != "Scene Music (Direct)"),
+            "no derived input is created while a plugin input exists"
+        );
+        let create_items: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(kind, _)| kind == "CreateSceneItem")
+            .collect();
+        assert_eq!(create_items.len(), 1);
+        assert_eq!(create_items[0].1["sceneName"], "Scene 2");
+        assert_eq!(
+            create_items[0].1["sourceName"],
+            "Obs Music Manager (Direct)"
+        );
+        assert_eq!(create_items[0].1["sceneItemEnabled"], true);
+        assert_eq!(
+            state.count_source("Scene 1", "Obs Music Manager (Direct)"),
+            1
+        );
+        assert_eq!(
+            state.count_source("Scene 2", "Obs Music Manager (Direct)"),
+            1
+        );
+        assert_eq!(
+            state
+                .monitor_types
+                .get("Obs Music Manager (Direct)")
+                .map(String::as_str),
+            Some("OBS_MONITORING_TYPE_NONE")
+        );
+    }
+
+    // Idempotent second sync uses the resolved legacy input too.
+    obs.send(ObsCommand::SyncAutoSources {
+        route: AudioRoute::ObsPlugin,
+        generation: 2,
+        cleanup_sources: Vec::new(),
+        target_scenes: scene_names(&["Scene 1", "Scene 2"]),
+        cleanup_scenes: scene_names(&["Scene 1", "Scene 2"]),
+        excluded_scenes: Vec::new(),
+    });
+    events.expect_auto_sync(
+        true,
+        false,
+        &[],
+        &[],
+        "'Obs Music Manager (Direct)' is already in place",
+    );
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn sync_auto_sources_exact_derived_name_wins_over_legacy_plugin_input() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Obs Music Manager (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        route: AudioRoute::ObsPlugin,
+        generation: 1,
+        cleanup_sources: Vec::new(),
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        excluded_scenes: Vec::new(),
+    });
+    events.expect_auto_sync(
+        true,
+        true,
+        &["Scene 1"],
+        &[],
+        "Added 'Scene Music (Direct)' to 1 scene (Scene 1)",
+    );
+    {
+        let state = mock.state();
+        assert_eq!(state.count_source("Scene 1", "Scene Music (Direct)"), 1);
+        assert_eq!(
+            state.count_source("Scene 1", "Obs Music Manager (Direct)"),
+            1,
+            "the non-derived input is not touched"
+        );
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|(kind, _)| kind == "CreateInput")
+                .count(),
+            0
+        );
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn sync_auto_sources_plugin_wrong_kind_derived_collision_fails_without_changes() {
+    let mut state = plugin_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: "ffmpeg_source".into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Obs Music Manager (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    obs.send(ObsCommand::SyncAutoSources {
+        route: AudioRoute::ObsPlugin,
+        generation: 1,
+        cleanup_sources: vec![CleanupSource {
+            route: AudioRoute::Cable,
+            name: "Scene Music".into(),
+        }],
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        excluded_scenes: Vec::new(),
+    });
+    match events.next_non_activity(Duration::from_secs(5)) {
+        ObsEvent::AutoSourcesSynced {
+            ok,
+            changed,
+            added_scenes,
+            removed_scenes,
+            message,
+            ..
+        } => {
+            assert!(!ok, "wrong-kind derived collision must fail: {message}");
+            assert!(!changed);
+            assert!(added_scenes.is_empty());
+            assert!(removed_scenes.is_empty());
+            assert!(
+                message.contains("not an Obs Music Manager direct source"),
+                "{message}"
+            );
+            assert!(message.contains("ffmpeg_source"), "{message}");
+        }
+        other => panic!("expected AutoSourcesSynced, got {other:?}"),
+    }
+    {
+        let state = mock.state();
+        assert_eq!(
+            state.count_source("Scene 1", "Obs Music Manager (Direct)"),
+            1
+        );
+        assert!(state.requests.iter().all(|(kind, _)| !matches!(
+            kind.as_str(),
+            "CreateInput"
+                | "CreateSceneItem"
+                | "RemoveSceneItem"
+                | "SetInputAudioMonitorType"
+                | "SetInputAudioMonitorEnabled"
+        )));
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
 fn sync_auto_sources_plugin_missing_fails_and_removes_nothing() {
     let mut state = mock_state(&["Scene 1"], "Scene 1");
     state.inputs.push(MockInput {
@@ -4124,6 +4422,69 @@ fn deferred_watch_source_survives_disconnect_and_reconnect() {
 }
 
 #[test]
+fn source_watch_observes_legacy_non_derived_plugin_input() {
+    let mut state = plugin_state(&["Scene 1", "Scene 2"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Obs Music Manager (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    let (route, found, present, disabled) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::ObsPlugin);
+    assert!(found, "the legacy plugin input is the app's plugin source");
+    assert_eq!(present, scene_names(&["Scene 1"]));
+    assert!(disabled.is_empty());
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn source_watch_prefers_exact_derived_plugin_input_over_legacy_input() {
+    let mut state = plugin_state(&["Scene 1", "Scene 2"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.inputs.push(MockInput {
+        name: "Scene Music (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Obs Music Manager (Direct)"]);
+    state.insert_scene_items("Scene 2", &["Scene Music (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+
+    obs.send(ObsCommand::WatchSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    let (route, found, present, _) = events.expect_source_observed();
+    assert_eq!(route, AudioRoute::ObsPlugin);
+    assert!(found);
+    assert_eq!(
+        present,
+        scene_names(&["Scene 2"]),
+        "the exact derived name wins over the legacy plugin input"
+    );
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
 fn new_scene_list_refresh_updates_watched_source_presence() {
     let mut state = mock_state(&["Scene 1"], "Scene 1");
     state.inputs.push(MockInput {
@@ -4351,12 +4712,18 @@ fn sync_cleans_multiple_pending_sources_and_renamed_old_name() {
         kind: INPUT_KIND_OBS_PLUGIN.into(),
         device_id: None,
     });
+    state.inputs.push(MockInput {
+        name: "Chill (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
     state.insert_scene_items("Scene 1", &["Scene Music", "Scene Music (Direct)"]);
     let mock = MockObs::start(None, state);
     let obs = spawn();
     let events = Events::new(obs.events.clone());
-    // Config base renamed to "Chill": active plugin source "Chill (Direct)" is
-    // newly created; both old exact sources are cleaned in the same sync.
+    // Config base renamed to "Chill" with the new exact plugin source already in
+    // OBS: the exact derived name wins as active and both old exact sources are
+    // cleaned in the same sync.
     obs.send(ObsCommand::Connect(mock.config("", "Chill", None)));
     events.expect_connected("5.5.0");
     events.expect_scenes(&["Scene 1"], Some("Scene 1"));
@@ -4382,6 +4749,7 @@ fn sync_cleans_multiple_pending_sources_and_renamed_old_name() {
         ObsEvent::AutoSourcesSynced {
             ok,
             changed,
+            added_scenes,
             removed_scenes,
             cleanup_failed,
             message,
@@ -4389,14 +4757,18 @@ fn sync_cleans_multiple_pending_sources_and_renamed_old_name() {
         } => {
             assert!(ok, "rename cleanup should succeed: {message}");
             assert!(changed);
+            assert_eq!(added_scenes, scene_names(&["Scene 1"]));
             assert_eq!(removed_scenes, scene_names(&["Scene 1"]));
             assert!(!cleanup_failed);
+            assert!(
+                message.contains("Added 'Chill (Direct)' to 1 scene"),
+                "{message}"
+            );
             assert!(message.contains("removed 'Scene Music'"), "{message}");
             assert!(
                 message.contains("removed 'Scene Music (Direct)'"),
                 "{message}"
             );
-            assert!(message.contains("Created 'Chill (Direct)'"), "{message}");
         }
         other => panic!("expected AutoSourcesSynced, got {other:?}"),
     }
@@ -4471,6 +4843,119 @@ fn superseded_queued_sync_is_skipped_on_the_worker() {
             .filter(|(kind, _)| kind == "CreateInput")
             .count();
         assert_eq!(creates, 1, "stale sync never creates an input");
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn sync_arriving_during_manual_removal_is_skipped_and_does_not_readd_source() {
+    let mut state = plugin_state(&["Scene 1", "Scene 2"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Obs Music Manager (Direct)".into(),
+        kind: INPUT_KIND_OBS_PLUGIN.into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Obs Music Manager (Direct)"]);
+    state.insert_scene_items("Scene 2", &["Obs Music Manager (Direct)"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1", "Scene 2"], Some("Scene 1"));
+
+    // Hold the removal's GetSceneList request in flight while an auto-sync arrives.
+    mock.state().slow_request_once = Some(("GetSceneList".into(), 300));
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(kind, _)| kind == "GetSceneList")
+        .count();
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::ObsPlugin,
+    });
+    wait_for_requests(&mock, "GetSceneList", before + 1);
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 7,
+        route: AudioRoute::ObsPlugin,
+        target_scenes: scene_names(&["Scene 1", "Scene 2"]),
+        cleanup_scenes: scene_names(&["Scene 1", "Scene 2"]),
+        cleanup_sources: Vec::new(),
+        excluded_scenes: Vec::new(),
+    });
+
+    events.expect_removal(
+        true,
+        true,
+        "Removed \u{201c}Obs Music Manager (Direct)\u{201d} from 2 scenes (2 scene items). Items inside OBS groups are left in place.",
+    );
+    events.expect_auto_sync(true, false, &[], &[], "Skipped auto-sync request 7");
+    {
+        let state = mock.state();
+        assert!(
+            state.scene_sources("Scene 1").is_empty(),
+            "queued auto-sync must not re-add the removed source"
+        );
+        assert!(state.scene_sources("Scene 2").is_empty());
+        assert!(state.requests.iter().all(|(kind, _)| kind != "CreateInput"
+            && kind != "CreateSceneItem"
+            && kind != "RemoveInput"));
+    }
+    obs.send(ObsCommand::Shutdown);
+}
+
+#[test]
+fn deferred_sync_queued_behind_manual_removal_is_skipped() {
+    let mut state = mock_state(&["Scene 1"], "Scene 1");
+    state.inputs.push(MockInput {
+        name: "Scene Music".into(),
+        kind: "wasapi_input_capture".into(),
+        device_id: None,
+    });
+    state.insert_scene_items("Scene 1", &["Scene Music"]);
+    let mock = MockObs::start(None, state);
+    let obs = spawn();
+    let events = Events::new(obs.events.clone());
+    obs.send(ObsCommand::Connect(mock.config("", "Scene Music", None)));
+    events.expect_connected("5.5.0");
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+
+    // Both the removal and a following sync are deferred behind a slow scene refresh.
+    mock.state().slow_request_once = Some(("GetSceneList".into(), 300));
+    let before = mock
+        .state()
+        .requests
+        .iter()
+        .filter(|(kind, _)| kind == "GetSceneList")
+        .count();
+    obs.send(ObsCommand::RefreshScenes);
+    wait_for_requests(&mock, "GetSceneList", before + 1);
+    obs.send(ObsCommand::RemoveSource {
+        route: AudioRoute::Cable,
+    });
+    obs.send(ObsCommand::SyncAutoSources {
+        generation: 9,
+        route: AudioRoute::Cable,
+        target_scenes: scene_names(&["Scene 1"]),
+        cleanup_scenes: scene_names(&["Scene 1"]),
+        cleanup_sources: Vec::new(),
+        excluded_scenes: Vec::new(),
+    });
+
+    events.expect_scenes(&["Scene 1"], Some("Scene 1"));
+    events.expect_removal(
+        true,
+        true,
+        "Removed \u{201c}Scene Music\u{201d} from 1 scene (1 scene item). Items inside OBS groups are left in place.",
+    );
+    events.expect_auto_sync(true, false, &[], &[], "Skipped auto-sync request 9");
+    {
+        let state = mock.state();
+        assert!(state.scene_sources("Scene 1").is_empty());
+        assert!(state.requests.iter().all(|(kind, _)| kind != "CreateInput"
+            && kind != "CreateSceneItem"
+            && kind != "RemoveInput"));
     }
     obs.send(ObsCommand::Shutdown);
 }

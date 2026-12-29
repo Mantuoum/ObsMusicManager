@@ -7991,6 +7991,54 @@ fn remove_obs_source_command_forwards_explicit_route_and_logs() {
 }
 
 #[test]
+fn remove_obs_source_command_invalidates_inflight_auto_sync_result() {
+    let dir = TestDir::new("remove-source-invalidate-sync");
+    let lib = fixture(dir.path(), 3);
+    let (mut e, w) = Engine::for_test(
+        dir.path().to_path_buf(),
+        lib,
+        auto_playlists(),
+        cable_settings(),
+    );
+    auto_obs(&mut e, &["Scene 1", "Scene 4"], Some("Scene 1"));
+    let syncs = sync_cmds(&w.obs_cmds());
+    assert_eq!(syncs.len(), 1, "scene list triggers one auto-sync");
+    let stale_generation = syncs[0].generation;
+
+    // The manual removal supersedes any in-flight auto-sync immediately, before
+    // the worker's removal result arrives.
+    e.handle_command(Command::RemoveObsSource {
+        route: AudioRoute::Cable,
+    });
+    let cmds = w.obs_cmds();
+    assert!(cmds.iter().any(|cmd| matches!(
+        cmd,
+        ObsCommand::RemoveSource { route } if *route == AudioRoute::Cable
+    )));
+    assert!(
+        sync_cmds(&cmds).is_empty(),
+        "the removal command must not trigger a replacement sync"
+    );
+
+    let before_presence = e.obs.source_presence.clone();
+    let visible = e.handle_internal(InternalEvent::Obs(ObsEvent::AutoSourcesSynced {
+        generation: stale_generation,
+        route: AudioRoute::Cable,
+        ok: true,
+        changed: true,
+        added_scenes: auto_scene_names(&["Scene 1", "Scene 4"]),
+        removed_scenes: Vec::new(),
+        cleanup_failed: false,
+        message: "stale auto-sync after manual removal".into(),
+    }));
+    assert!(!visible, "a stale auto-sync result is ignored");
+    assert_eq!(
+        e.obs.source_presence, before_presence,
+        "the stale result must not optimistically mark the source present"
+    );
+}
+
+#[test]
 fn source_removed_event_sets_setup_message_logs_and_notice() {
     let dir = TestDir::new("remove-source-event");
     let lib = fixture(dir.path(), 1);

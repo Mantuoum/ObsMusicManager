@@ -117,9 +117,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
             "OBS is offline"
         };
         let body = if obs.connected {
-            "Create scenes in OBS; they appear here automatically with their own playlist."
+            "Create scenes in OBS to see them here."
         } else {
-            "Start OBS and enable its WebSocket server (Tools \u{2192} WebSocket Server Settings, port 4455), then connect in Settings \u{2192} OBS."
+            "Start OBS with its WebSocket server enabled, then connect in Settings \u{2192} OBS."
         };
         root = root.child(scenes_empty_state(title, body.to_string(), k, p));
         return mark_pane(root, PanelId::Scenes);
@@ -129,7 +129,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
     if visible.is_empty() {
         root = root.child(scenes_empty_state(
             "All scenes are excluded",
-            "Every scene OBS reported is excluded: excluded scenes are hidden here, skipped during playback and their source is removed from OBS. Manage exclusions in Settings \u{2192} OBS to bring scenes back.".to_string(),
+            "Manage exclusions in Settings \u{2192} OBS to bring them back.".to_string(),
             k,
             p,
         ));
@@ -203,9 +203,9 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
                 // The playlist is named after its scene, so don't repeat the scene name; the
                 // card already shows the scene name above.
                 let detail = if pl.items.is_empty() {
-                    "No tracks yet \u{2014} drag tracks from the Library or use \u{201c}Add selected\u{201d} in Scene Playlist.".to_string()
+                    "No tracks yet \u{2014} drag tracks here from the Library.".to_string()
                 } else {
-                    format!("{count_text} in this scene's playlist")
+                    count_text.clone()
                 };
                 let help = if pl.name == scene_name {
                     detail
@@ -223,8 +223,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, _layer: &RefCell<Vec<El>>) -> El {
                 )
             }
             None => {
-                let help = "Each scene gets one playlist automatically once OBS reports the scene."
-                    .to_string();
+                let help = "Playlist not created yet.".to_string();
                 (
                     text("Playlist pending\u{2026}")
                         .key("scene-playlist")

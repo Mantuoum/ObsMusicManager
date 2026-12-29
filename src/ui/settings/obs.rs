@@ -70,6 +70,16 @@ fn link_detail(link: &PluginLinkView) -> Option<String> {
         .map(str::to_string)
 }
 
+/// True when the link detail line carries an error/warning worth showing outside the collapsed
+/// plugin details; informational/OK detail moves behind the details toggle.
+fn link_detail_visible(summary: &StatusSummary) -> bool {
+    matches!(summary.tone, StatusTone::Error | StatusTone::Warn)
+        && summary
+            .detail
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty())
+}
+
 /// Plugin files are present on disk: current, newer compatible, or installed but not yet
 /// connected to a source. Outdated (needs an update), Missing and error states are excluded.
 fn plugin_files_ready(state: PluginInstallState) -> bool {
@@ -1801,7 +1811,7 @@ fn step_heading(
             };
             ("Set up the music source".to_string(), desc.to_string())
         }
-        WizardStep::Done => ("You\u{2019}re set up".to_string(), String::new()),
+        WizardStep::Done => ("You\u{2019}re all set up".to_string(), String::new()),
     }
 }
 
@@ -2760,16 +2770,10 @@ fn plugin_health_chips_row(
 }
 
 /// Primary status row shared by the plugin wizard step and the Plugin details card: working
-/// spinner or tone dot, the context-aware primary status sentence, and optional bundled-version
-/// meta on the right.
-fn plugin_status_primary_row(
-    k: &Kit,
-    p: &Pal,
-    summary: &StatusSummary,
-    working: bool,
-    bundled: Option<&str>,
-) -> El {
-    let mut row_el = row()
+/// spinner or tone dot and the context-aware primary status sentence. Secondary meta (bundled
+/// version, health chips) lives behind the Show details toggle.
+fn plugin_status_primary_row(k: &Kit, p: &Pal, summary: &StatusSummary, working: bool) -> El {
+    row()
         .key("obs-plugin-state-row")
         .w_full()
         .min_w(0.0)
@@ -2793,17 +2797,7 @@ fn plugin_status_primary_row(
                 .wrap()
                 .grow(1.0)
                 .min_w(0.0),
-        );
-    if let Some(bundled) = bundled {
-        row_el = row_el.child(
-            text(bundled.to_string())
-                .key("obs-plugin-bundled")
-                .font(k.ty.small)
-                .color(p.faint)
-                .nowrap(),
-        );
-    }
-    row_el
+        )
 }
 
 /// Error/next-step callouts of the plugin installer (invalid-folder remediation, custom next
@@ -3003,20 +2997,13 @@ fn install_pending_row(k: &Kit, p: &Pal, install: &PluginInstallView) -> Option<
 }
 
 /// Quiet install details: target folders, detected OBS installations, selected folder and the
-/// folder picker / reset controls.
-fn install_details(k: &Kit, p: &Pal, install: &PluginInstallView, titled: bool) -> El {
+/// folder picker / reset controls. Only rendered inside the expanded plugin details.
+fn install_details(k: &Kit, p: &Pal, install: &PluginInstallView) -> El {
     let mut details = col()
         .key("obs-plugin-details")
         .w_full()
         .min_w(0.0)
         .gap(Space::SM);
-    if titled {
-        details = details.child(
-            text("Install details")
-                .font(k.ty.small_medium)
-                .color(p.faint),
-        );
-    }
     if !install.targets.is_empty() {
         let mut targets = col()
             .key("obs-plugin-targets")
@@ -3158,10 +3145,103 @@ fn install_details(k: &Kit, p: &Pal, install: &PluginInstallView, titled: bool) 
     details.child(obs_block)
 }
 
-/// Step 3 (plugin route) — Install plugin: live context-aware status + health chips, callouts,
-/// big manual action, guidance, and quiet install details (targets, folder picker) plus the
-/// quiet Uninstall action below the navigation footer.
+/// Expand/collapse toggle of the secondary plugin details (health chips, bundled version,
+/// target folders, detected OBS installations, folder picker and Uninstall). Shared by the
+/// wizard's plugin step and the Plugin details card through `obs_install_details_open`.
+fn plugin_details_toggle(s: &AppState, k: &Kit, p: &Pal) -> El {
+    let open = s.obs_install_details_open;
+    let toggle_text = if open { "Hide details" } else { "Show details" };
+    let toggle = row()
+        .key("obs-plugin-details-toggle")
+        .role("button")
+        .label(toggle_text)
+        .help("Show or hide the plugin target folders, detected OBS installations and the folder picker")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(Heights::SETUP_ROW)
+        .px(Space::XS)
+        .gap(Space::SM)
+        .center_y()
+        .radius(Radius::MD)
+        .hover(p.hover())
+        .press(p.press())
+        .on_press(|s: &mut AppState| {
+            s.obs_install_details_open = !s.obs_install_details_open;
+        })
+        .child(
+            icon(
+                if open {
+                    &widgets::CHEVRON_DOWN
+                } else {
+                    &widgets::CHEVRON_RIGHT
+                },
+                14.0,
+            )
+            .color(p.muted),
+        )
+        .child(
+            text(toggle_text)
+                .font(k.ty.small_medium)
+                .color(p.muted),
+        );
+    widgets::key_activate(toggle, |s: &mut AppState, _tx: &mut Tx| {
+        s.obs_install_details_open = !s.obs_install_details_open;
+    })
+}
+
+/// Secondary plugin details behind the Show details toggle, shared by the wizard's plugin step
+/// and the Plugin details card: health chips (files / OBS plugin-kind / source link),
+/// bundled-version meta, any non-essential link detail, target folders, detected OBS
+/// installations, folder picker and the Uninstall action.
+fn plugin_expanded_details(
+    k: &Kit,
+    p: &Pal,
+    obs: &ObsState,
+    link: &PluginLinkView,
+    install: &PluginInstallView,
+    summary: &StatusSummary,
+) -> El {
+    let mut pane = col()
+        .key("obs-plugin-details-pane")
+        .w_full()
+        .min_w(0.0)
+        .gap(Space::SM)
+        .child(plugin_health_chips_row(k, p, obs, link, install))
+        .child(
+            text(plugin_install_title(&install.bundled_plugin_version))
+                .key("obs-plugin-bundled")
+                .font(k.ty.small)
+                .color(p.faint)
+                .nowrap(),
+        );
+    if !link_detail_visible(summary) {
+        if let Some(detail) = &summary.detail {
+            pane = pane.child(
+                text(detail.clone())
+                    .key("obs-plugin-link-detail")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .wrap(),
+            );
+        }
+    }
+    pane.child(install_details(k, p, install)).child(
+        row()
+            .key("obs-plugin-uninstall-row")
+            .w_full()
+            .min_w(0.0)
+            .gap(Space::MD)
+            .center_y()
+            .flex_wrap()
+            .child(uninstall_plugin_button(k, install)),
+    )
+}
+
+/// Step 3 (plugin route) — Install plugin: live context-aware status, essential callouts, big
+/// manual action and guidance; secondary details (health chips, bundled version, target
+/// folders, folder picker and Uninstall) stay collapsed behind the Show details toggle.
 fn plugin_step(
+    s: &AppState,
     k: &Kit,
     p: &Pal,
     obs: &ObsState,
@@ -3171,22 +3251,17 @@ fn plugin_step(
     let summary = plugin_health_summary(obs, link, install);
     let working = install.state == PluginInstallState::Working;
     let mut content: Vec<El> = Vec::new();
-    content.push(plugin_status_primary_row(
-        k,
-        p,
-        &summary,
-        working,
-        Some(&plugin_install_title(&install.bundled_plugin_version)),
-    ));
-    content.push(plugin_health_chips_row(k, p, obs, link, install));
-    if let Some(detail) = &summary.detail {
-        content.push(
-            text(detail.clone())
-                .key("obs-plugin-link-detail")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        );
+    content.push(plugin_status_primary_row(k, p, &summary, working));
+    if link_detail_visible(&summary) {
+        if let Some(detail) = &summary.detail {
+            content.push(
+                text(detail.clone())
+                    .key("obs-plugin-link-detail")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .wrap(),
+            );
+        }
     }
     content.extend(install_callouts(obs, link, k, p, install));
     let actions = install_actions_row(k, p, install, obs, true, false);
@@ -3197,12 +3272,11 @@ fn plugin_step(
     if let Some(pending) = install_pending_row(k, p, install) {
         notes.push(pending);
     }
-    let details = col()
+    let mut manage = col()
         .key("obs-plugin-manage")
         .w_full()
         .min_w(0.0)
         .gap(Space::SM)
-        .child(install_details(k, p, install, true))
         .child(
             row()
                 .key("obs-plugin-manage-row")
@@ -3211,21 +3285,16 @@ fn plugin_step(
                 .gap(Space::MD)
                 .center_y()
                 .flex_wrap()
-                .child(
-                    text("Uninstall removes the plugin files from OBS.")
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(uninstall_plugin_button(k, install)),
+                .child(plugin_details_toggle(s, k, p)),
         );
+    if s.obs_install_details_open {
+        manage = manage.child(plugin_expanded_details(k, p, obs, link, install, &summary));
+    }
     StepBody {
         content,
         actions: Some(actions),
         notes,
-        details: Some(details),
+        details: Some(manage),
     }
 }
 
@@ -3621,7 +3690,7 @@ fn setup_card(
             let body = match current {
                 WizardStep::Connect => connect_step(s, k, p, obs),
                 WizardStep::Route => route_step(k, p, route),
-                WizardStep::Plugin => plugin_step(k, p, obs, link, install),
+                WizardStep::Plugin => plugin_step(s, k, p, obs, link, install),
                 WizardStep::Source => source_step(
                     k,
                     p,
@@ -3714,10 +3783,10 @@ fn source_name_for<'a>(
     }
 }
 
-/// "You're set up" card shown once setup is complete: completion badge, a one-line summary of
-/// what the active route does, the last setup result and the "Edit setup" button that
-/// reopens the wizard steps.
-fn done_summary_card(k: &Kit, p: &Pal, obs: &ObsState, route: AudioRoute) -> El {
+/// "You're all set up" card shown once setup is complete: completion badge, the title and the
+/// "Edit setup" button that reopens the wizard steps. No route subtitle or setup result
+/// callout — the action tiles and Manage & details below carry the details.
+fn done_summary_card(k: &Kit, p: &Pal) -> El {
     let badge = el()
         .size(Heights::WIZARD_DONE_BADGE, Heights::WIZARD_DONE_BADGE)
         .shrink_by(0.0)
@@ -3725,64 +3794,6 @@ fn done_summary_card(k: &Kit, p: &Pal, obs: &ObsState, route: AudioRoute) -> El 
         .fill(p.accent)
         .center()
         .child(icon(&CHECK, 24.0).color(p.on_accent()));
-    let summary_line = match route {
-        AudioRoute::ObsPlugin => format!(
-            "{} \u{00b7} plays straight into OBS and follows the active scene",
-            route_title(route)
-        ),
-        AudioRoute::Cable => format!(
-            "{} \u{00b7} plays into OBS through an Audio Input Capture",
-            route_title(route)
-        ),
-    };
-    let mut text_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(Space::XXS)
-        .child(
-            text("You\u{2019}re set up")
-                .key("obs-done-title")
-                .font(heading_style(k))
-                .color(p.text),
-        )
-        .child(
-            text(summary_line)
-                .key("obs-done-summary")
-                .font(k.ty.ui)
-                .color(p.muted)
-                .wrap(),
-        );
-    if let Some(msg) = obs
-        .setup_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        text_col = text_col.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(Space::SM)
-                .items_start()
-                .padding(Space::MD)
-                .radius(Radius::MD)
-                .fill(p.accent.alpha(0.10))
-                .border(1.0, p.accent.alpha(0.40))
-                .child(
-                    el().mt(Space::XXS)
-                        .child(icon(&CHECK, 14.0).color(p.accent)),
-                )
-                .child(
-                    text(msg.to_string())
-                        .key("obs-setup-message")
-                        .font(k.ty.small)
-                        .color(p.text)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        );
-    }
     let edit_btn = Button::new("Edit setup")
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Regular)
@@ -3804,9 +3815,16 @@ fn done_summary_card(k: &Kit, p: &Pal, obs: &ObsState, route: AudioRoute) -> El 
                 .w_full()
                 .min_w(0.0)
                 .gap(Space::LG)
-                .items_start()
+                .center_y()
                 .child(badge)
-                .child(text_col)
+                .child(
+                    text("You\u{2019}re all set up")
+                        .key("obs-done-title")
+                        .font(heading_style(k))
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(edit_btn),
         )
 }
@@ -4346,11 +4364,11 @@ fn route_manage_card(k: &Kit, p: &Pal, route: AudioRoute, install: &PluginInstal
     card
 }
 
-/// Quiet Plugin details card: header with quiet bundled-version meta, a clear status block
-/// (context-aware primary status, health chips for files / OBS plugin-kind detection / source
-/// communication, any detail line), callouts and notes, then a balanced action row (install
-/// details toggle + quiet Uninstall), divider and collapsible install details pane. The
-/// state-specific Install/Update/Reinstall or Restart action lives on the OBS plugin tile above.
+/// Quiet Plugin details card: header, a clear status block (context-aware primary status and any
+/// error/warning link detail), essential callouts and notes, then the Show details toggle and
+/// the collapsible secondary pane (health chips, bundled version, target folders, OBS
+/// installations, folder picker and Uninstall). The state-specific Install/Update/Reinstall or
+/// Restart action lives on the OBS plugin tile above.
 fn plugin_manage_card(
     s: &AppState,
     k: &Kit,
@@ -4361,21 +4379,9 @@ fn plugin_manage_card(
 ) -> El {
     let summary = plugin_health_summary(obs, link, install);
     let working = install.state == PluginInstallState::Working;
-    let mut card = compact_card(p).key("obs-plugin-install-card").child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(Space::SM)
-            .center_y()
-            .child(text("Plugin details").font(k.ty.ui_medium).color(p.text))
-            .child(
-                text(plugin_install_title(&install.bundled_plugin_version))
-                    .key("obs-plugin-bundled")
-                    .font(k.ty.small)
-                    .color(p.faint)
-                    .nowrap(),
-            ),
-    );
+    let mut card = compact_card(p)
+        .key("obs-plugin-install-card")
+        .child(text("Plugin details").font(k.ty.ui_medium).color(p.text));
     let mut status = col()
         .key("obs-plugin-status-block")
         .w_full()
@@ -4385,16 +4391,17 @@ fn plugin_manage_card(
         .radius(Radius::LG)
         .fill(p.card)
         .border(1.0, p.border_soft)
-        .child(plugin_status_primary_row(k, p, &summary, working, None))
-        .child(plugin_health_chips_row(k, p, obs, link, install));
-    if let Some(detail) = &summary.detail {
-        status = status.child(
-            text(detail.clone())
-                .key("obs-plugin-link-detail")
-                .font(k.ty.small)
-                .color(p.muted)
-                .wrap(),
-        );
+        .child(plugin_status_primary_row(k, p, &summary, working));
+    if link_detail_visible(&summary) {
+        if let Some(detail) = &summary.detail {
+            status = status.child(
+                text(detail.clone())
+                    .key("obs-plugin-link-detail")
+                    .font(k.ty.small)
+                    .color(p.muted)
+                    .wrap(),
+            );
+        }
     }
     card = card.child(status);
     for callout in install_callouts(obs, link, k, p, install) {
@@ -4406,47 +4413,6 @@ fn plugin_manage_card(
     if let Some(pending) = install_pending_row(k, p, install) {
         card = card.child(pending);
     }
-    let toggle_text = if s.obs_install_details_open {
-        "Hide install details"
-    } else {
-        "Show install details"
-    };
-    let toggle = row()
-        .key("obs-plugin-details-toggle")
-        .role("button")
-        .label(toggle_text)
-        .help("Show or hide the plugin target folders, detected OBS installations and the folder picker")
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .h(Heights::SETUP_ROW)
-        .px(Space::XS)
-        .gap(Space::SM)
-        .center_y()
-        .radius(Radius::MD)
-        .hover(p.hover())
-        .press(p.press())
-        .on_press(|s: &mut AppState| {
-            s.obs_install_details_open = !s.obs_install_details_open;
-        })
-        .child(
-            icon(
-                if s.obs_install_details_open {
-                    &widgets::CHEVRON_DOWN
-                } else {
-                    &widgets::CHEVRON_RIGHT
-                },
-                14.0,
-            )
-            .color(p.muted),
-        )
-        .child(
-            text(toggle_text)
-                .font(k.ty.small_medium)
-                .color(p.muted),
-        );
-    let toggle = widgets::key_activate(toggle, |s: &mut AppState, _tx: &mut Tx| {
-        s.obs_install_details_open = !s.obs_install_details_open;
-    });
     card = card.child(
         row()
             .key("obs-plugin-manage-row")
@@ -4455,14 +4421,12 @@ fn plugin_manage_card(
             .gap(Space::MD)
             .center_y()
             .flex_wrap()
-            .child(toggle)
-            .child(el().grow(1.0))
-            .child(uninstall_plugin_button(k, install)),
+            .child(plugin_details_toggle(s, k, p)),
     );
     if s.obs_install_details_open {
         card = card
             .child(divider_el(p))
-            .child(install_details(k, p, install, false));
+            .child(plugin_expanded_details(k, p, obs, link, install, &summary));
     }
     card
 }
@@ -4496,20 +4460,18 @@ pub(super) fn tab_obs(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> E
     let mut page = col().key("settings-obs").w_full().gap(Space::LG);
     if current == WizardStep::Done {
         let source_name = source_name_for(route, &plugin_source, &cable_source);
-        page = page
-            .child(done_summary_card(k, p, obs, route))
-            .child(action_tiles_row(
-                s,
-                k,
-                p,
-                obs,
-                link,
-                install,
-                &progress,
-                source_name,
-                &setup_help,
-                &remove_help,
-            ));
+        page = page.child(done_summary_card(k, p)).child(action_tiles_row(
+            s,
+            k,
+            p,
+            obs,
+            link,
+            install,
+            &progress,
+            source_name,
+            &setup_help,
+            &remove_help,
+        ));
     } else {
         page = page.child(setup_card(
             s,

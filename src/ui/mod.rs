@@ -474,9 +474,13 @@ pub struct AppState {
     /// Settings → OBS wizard: inline validation error from the Connect step (e.g. an invalid
     /// port). Cleared by a valid save.
     pub obs_connect_error: Option<String>,
-    /// Settings → OBS summary: the plugin card's quiet install details (targets, detected OBS
-    /// installations, folder picker) are expanded.
+    /// Settings → OBS: secondary plugin details (health chips, bundled version, target
+    /// folders, detected OBS installations, folder picker, Uninstall) are expanded. Shared by
+    /// the wizard's plugin step and the Plugin details card; collapsed by default.
     pub obs_install_details_open: bool,
+    /// Settings → OBS: the Scene exclusions card is expanded to show its explanation and
+    /// per-scene Include switches (collapsed by default behind its header toggle).
+    pub obs_scene_exclusions_open: bool,
     pub log_open: bool,
     pub toast: Option<ToastState>,
     /// Toasts waiting for the visible one to expire or be dismissed, in arrival order.
@@ -585,6 +589,7 @@ impl AppState {
             obs_route_confirmed: false,
             obs_connect_error: None,
             obs_install_details_open: false,
+            obs_scene_exclusions_open: false,
             log_open: false,
             toast: None,
             toast_queue: VecDeque::new(),

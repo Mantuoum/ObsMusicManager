@@ -109,7 +109,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             device_body = device_body.child(device_state_row(
                 k,
                 p,
-                "Scanning audio output devices\u{2026}",
+                "Scanning devices\u{2026}",
                 StatusLine::Loading,
             ));
         }
@@ -117,9 +117,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             device_body = device_body.child(device_state_row(
                 k,
                 p,
-                &format!(
-                    "Device list unavailable: {err} \u{2014} the current output stays in use until it recovers."
-                ),
+                &format!("Device list unavailable: {err}"),
                 StatusLine::Error,
             ));
         }
@@ -176,7 +174,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             device_body = device_body.child(select);
             if list.is_empty() {
                 device_body = device_body.child(
-                    text("No active render endpoints were reported.")
+                    text("No output devices found.")
                         .font(k.ty.small)
                         .color(p.faint),
                 );
@@ -187,7 +185,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
         if audio.device_ok {
             "Audio engine: ready".to_string()
         } else {
-            "Audio engine: no device in use yet".to_string()
+            "Audio engine: no device yet".to_string()
         }
     } else {
         format!("Audio engine: {}", audio.device_name)
@@ -250,7 +248,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             preview_body = preview_body.child(device_state_row(
                 k,
                 p,
-                "Scanning audio output devices\u{2026}",
+                "Scanning devices\u{2026}",
                 StatusLine::Loading,
             ));
         }
@@ -362,7 +360,7 @@ pub(super) fn tab_audio(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> 
             k,
             p,
             "Library preview",
-            Some("Previews play on this output, never through OBS."),
+            Some("Plays in the app, not through OBS."),
         ))
         .child(preview_body);
 

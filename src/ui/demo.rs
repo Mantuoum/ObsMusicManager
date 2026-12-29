@@ -332,6 +332,11 @@ fn go_settings(s: &mut AppState, tab: SettingsTab) {
 fn scene_demo_settings(s: &mut AppState, tab: SettingsTab) {
     scene_demo(s);
     go_settings(s, tab);
+    if tab == SettingsTab::Obs {
+        // Existing OBS fixtures cover the expanded Scene exclusions list; the collapsed
+        // default is asserted by `demo-source-exclusions-collapsed`.
+        s.obs_scene_exclusions_open = true;
+    }
 }
 
 /// Settings → Audio with synthetic output endpoints so the output and preview device pickers
@@ -436,6 +441,14 @@ fn scene_demo_settings_obs_expanded(s: &mut AppState) {
 fn scene_wizard_install(s: &mut AppState) {
     scene_demo_settings_obs(s);
     s.obs_route_confirmed = true;
+}
+
+/// Guided setup wizard, Step 3 (Install plugin) with the secondary plugin details expanded:
+/// health chips, bundled version, target folders, OBS installations, folder picker and the
+/// Uninstall action below the footer.
+fn scene_wizard_install_details(s: &mut AppState) {
+    scene_wizard_install(s);
+    s.obs_install_details_open = true;
 }
 
 /// Guided setup wizard, Step 2 (Audio route) with VB-Cable selected: not yet confirmed, so
@@ -889,6 +902,8 @@ fn scene_demo_plugin_selected_folder(s: &mut AppState) {
     };
     set_frozen_snapshot(s, snap);
     focus_wizard_step(s, WizardStep::Plugin);
+    // The portable folder row lives in the expanded plugin details.
+    s.obs_install_details_open = true;
 }
 
 /// Settings → Audio on the OBS plugin (direct) route: the output device picker shows the
@@ -1054,6 +1069,13 @@ fn scene_demo_settings_source_management(s: &mut AppState) {
     };
     set_frozen_snapshot(s, snap);
     scroll_demo_to(s, "obs-scene-exclusions-card");
+}
+
+/// Completed setup with the Scene exclusions card collapsed (the default state): only the
+/// header toggle and count summary show until expanded.
+fn scene_source_exclusions_collapsed(s: &mut AppState) {
+    scene_demo_settings_source_management(s);
+    s.obs_scene_exclusions_open = false;
 }
 
 /// Guided setup complete from live source presence only (`setup_message` is `None`):
@@ -1357,6 +1379,10 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ),
     ("demo-source-no-scenes", scene_source_no_scenes),
     ("demo-source-stale-exclusion", scene_source_stale_exclusion),
+    (
+        "demo-source-exclusions-collapsed",
+        scene_source_exclusions_collapsed,
+    ),
     ("demo-source-paused", scene_source_paused),
     ("demo-auto-source-error", scene_auto_source_error),
     // Guided OBS setup states (numbered checklist + step-by-step wizard + Done action tiles).
@@ -1367,6 +1393,7 @@ pub(super) const SCENES: &[SceneEntry] = &[
     ("demo-wizard-connect", scene_demo_settings_first_run),
     ("demo-wizard-route", scene_demo_settings_obs),
     ("demo-wizard-install", scene_wizard_install),
+    ("demo-wizard-install-details", scene_wizard_install_details),
     ("demo-wizard-source", scene_demo_plugin_connected),
     ("demo-wizard-done", scene_demo_setup_message),
     ("demo-wizard-live-done", scene_wizard_live_done),

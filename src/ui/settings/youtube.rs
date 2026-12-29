@@ -43,7 +43,7 @@ pub(super) fn tab_youtube(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) 
                     .color(p.muted),
             );
             let line = if saved_path.is_empty() {
-                "No path set \u{2014} uses yt-dlp.exe beside the app or on PATH.".to_string()
+                "No path set \u{2014} uses yt-dlp beside the app or on PATH.".to_string()
             } else {
                 format!("Using: {saved_path}")
             };

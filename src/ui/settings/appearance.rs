@@ -310,9 +310,9 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
 
     let title = if editing { "Edit theme" } else { "Theme maker" };
     let subtitle = if editing {
-        "Adjust the colours and save; the theme file is updated only when you press Save theme."
+        "Saved only when you press Save theme."
     } else {
-        "Build a custom theme from any palette. Nothing is saved until you press Save theme."
+        "Nothing is saved until you press Save theme."
     };
     let saving = ed.saving();
     let reset_btn = Button::new("Reset colours")
@@ -323,7 +323,7 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
         .help(if saving {
             "Saving the theme\u{2026}"
         } else {
-            "Restore the colours of the last chosen Start from theme"
+            "Restore the Start from theme\u{2019}s colours"
         })
         .on_press(|s: &mut AppState| theme_editor::reset_theme_editor(s))
         .build(k)
@@ -335,7 +335,7 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
         .help(if saving {
             "Saving the theme\u{2026}"
         } else {
-            "Close the editor without saving (Esc also cancels)"
+            "Discard changes and close (Esc)"
         })
         .on_press(|s: &mut AppState| {
             s.theme_editor = None;
@@ -351,7 +351,7 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
         .help(if saving {
             "Saving the theme\u{2026}"
         } else {
-            "Validate and save this theme; nothing is written before you press this"
+            "Save this theme"
         })
         .on_press(|s: &mut AppState, tx: &mut Tx| theme_editor::save_theme_editor(s, tx))
         .build(k)
@@ -477,10 +477,7 @@ fn theme_editor_card(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) -> El 
     let contrast = theme_editor::contrast_check(ed);
     let (contrast_ok, contrast_msg) = match theme_editor::contrast_message(&contrast) {
         Some((ok, msg)) => (Some(ok), msg),
-        None => (
-            None,
-            "Text contrast: fix the invalid colours above to see contrast hints.".to_string(),
-        ),
+        None => (None, "Fix invalid colours to check contrast.".to_string()),
     };
     let (contrast_icon, contrast_color) = match contrast_ok {
         Some(true) => (&widgets::CHECK, p.muted),
@@ -778,7 +775,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Regular)
                 .icon(&widgets::PLUS)
-                .help("Open the Theme maker (nothing is saved until you press Save theme)")
+                .help("Open the Theme maker")
                 .on_press(|s: &mut AppState| theme_editor::open_new_theme(s))
                 .build(k)
                 .key("theme-create"),
@@ -788,7 +785,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .icon(&widgets::IMPORT)
-                .help("Import a theme JSON file into config/themes")
+                .help("Import a theme JSON file")
                 .on_press(import_theme_dialog)
                 .build(k)
                 .key("theme-import"),
@@ -798,7 +795,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .icon(&widgets::PLUS)
-                .help("Create an editable theme JSON template in config/themes")
+                .help("Create a theme JSON template")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.send(Command::CreateCustomThemeTemplate);
                     toast_info(s, tx, "Creating a JSON theme template\u{2026}");
@@ -811,7 +808,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .icon(&widgets::REFRESH)
-                .help("Reload custom themes from config/themes")
+                .help("Reload custom themes")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.send(Command::ReloadCustomThemes);
                     toast_info(s, tx, "Reloading custom themes\u{2026}");
@@ -920,7 +917,7 @@ pub(super) fn tab_appearance(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>
             k,
             p,
             "Minimize to tray when closing",
-            Some("Closing hides the window; File \u{2192} Exit quits."),
+            None,
             tray_switch,
         ))
         .child(divider(p))

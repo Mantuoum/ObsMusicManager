@@ -120,7 +120,7 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
             ],
         ))
         .child(
-            text("Obs Music Manager is MIT-licensed; the bundled OBS plugin is a separate GPL-2.0-or-later component that is not linked into the app. License identifiers and dependency notices are listed in THIRD_PARTY_NOTICES.md; full license texts live in each package's repository.")
+            text("Obs Music Manager is MIT-licensed; the OBS plugin is a separate GPL-2.0-or-later component. Notices are in THIRD_PARTY_NOTICES.md.")
                 .font(k.ty.small)
                 .color(p.faint)
                 .wrap(),
@@ -139,22 +139,12 @@ pub(super) fn tab_about(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) ->
                         .gap(Space::MD)
                         .center_y()
                         .child(icon(&widgets::MUSIC, 20.0).color(p.accent))
-                        .child(
-                            text("Obs Music Manager")
-                                .font(k.ty.ui_medium)
-                                .color(p.text),
-                        )
+                        .child(text("Obs Music Manager").font(k.ty.ui_medium).color(p.text))
                         .child(
                             text(format!("Version {version}"))
                                 .font(k.ty.small)
                                 .color(p.muted),
                         ),
-                )
-                .child(
-                    text("Follows OBS Studio\u{2019}s program scene and plays its playlist through one OBS audio source.")
-                        .font(k.ty.small)
-                        .color(p.muted)
-                        .wrap(),
                 )
                 .child(link_row)
                 .child(app_actions),

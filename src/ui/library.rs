@@ -434,7 +434,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(CS::Small)
                 .icon(&widgets::IMPORT)
-                .help("Import local audio files (also: drop files or folders anywhere on the window)")
+                .help("Import audio files (or drop them anywhere)")
                 .on_press(open_files_dialog)
                 .build(k)
                 .key("library-import"),
@@ -444,7 +444,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(CS::Small)
                 .icon(&widgets::FOLDER)
-                .help("Import every supported audio file inside one or more folders (folders are scanned recursively)")
+                .help("Import audio from folders (recursive)")
                 .on_press(open_folders_dialog)
                 .build(k)
                 .key("library-import-folder"),
@@ -584,18 +584,15 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         let (title, body) = if empty_library {
             (
                 "Your library is empty",
-                "Import local audio files or add a YouTube video / playlist URL above. Groups appear in the Library panel; each OBS scene's playlist appears in the Scene Playlist panel.",
+                "Import files or add a YouTube URL above.",
             )
         } else if stale_group_filter {
             (
                 "Nothing to show here",
-                "The selected group no longer exists. Choose another filter in Show above.",
+                "That group no longer exists. Pick another filter.",
             )
         } else {
-            (
-                "Nothing to show here",
-                "There are no tracks for this filter. Choose another filter in Show above.",
-            )
+            ("Nothing to show here", "No tracks match this filter.")
         };
         root = root.child(
             col()
@@ -642,7 +639,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     if !g.collapsed || searching {
                         if sec.tracks.is_empty() && !searching {
                             rows = rows.child(
-                                text("Empty group \u{2014} select tracks and use New group, or rename / delete it.")
+                                text("Empty group")
                                     .key(format!("group-empty-{}", g.id))
                                     .font(k.ty.small)
                                     .color(p.faint)
@@ -670,7 +667,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     }
                     if sec.tracks.is_empty() && !searching {
                         rows = rows.child(
-                            text("No ungrouped tracks \u{2014} every track is in a group.")
+                            text("No ungrouped tracks")
                                 .key("ungrouped-empty")
                                 .font(k.ty.small)
                                 .color(p.faint)
@@ -806,7 +803,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     .variant(ButtonVariant::Danger)
                     .control_size(CS::Small)
                     .icon(&widgets::TRASH)
-                    .help("Remove the selected tracks from the library (files are not touched)")
+                    .help("Remove from library (files are kept)")
                     .on_press(|s: &mut AppState| {
                         s.confirm = Some(Confirm::RemoveTracks(s.selected_ids()));
                     })

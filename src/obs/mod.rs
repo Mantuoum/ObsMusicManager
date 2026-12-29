@@ -33,11 +33,14 @@
 //!   cleanup_scenes, cleanup_sources, excluded_scenes }`: automatic source
 //!   management. Emits exactly one `AutoSourcesSynced { generation, route, ok,
 //!   changed, added_scenes, removed_scenes, cleanup_failed, message }` (unless
-//!   shutting down). The active route's input is resolved by exact derived name
-//!   (`obs_source_name`, never an arbitrary differently named plugin input):
+//!   shutting down). The active route's input is resolved with the same rule as
+//!   setup (`obs_source_name` + plugin fallback): on the plugin route the exact
+//!   derived name wins when it exists, otherwise the alphabetically first existing
+//!   plugin-kind input is reused (so a legacy/custom plugin source name stays the
+//!   app's source); the cable route stays exact-name only:
 //!   - Plugin route needs the plugin kind in `GetInputKindList`; missing plugin or a
-//!     wrong-kind collision on the exact name -> `ok: false`, `changed: false`, no
-//!     modifications and no removal of any cleanup source.
+//!     wrong-kind collision on the exact derived name -> `ok: false`, `changed: false`,
+//!     no modifications and no removal of any cleanup source.
 //!   - The input is created when missing (in a target scene only, so excluded
 //!     scenes are never touched; nothing is created when `target_scenes` is empty)
 //!     or reused; monitor type NONE best effort. With no target scenes and no
@@ -65,13 +68,17 @@
 //!     `cleanup_failed: true` while still reporting what was done; the caller keeps
 //!     those cleanup entries for retry. Superseded queued syncs are skipped with a
 //!     `changed: false` result for their generation instead of being executed.
+//!     Cleanup entries remain exact `{ route, name }` targets (no plugin fallback),
+//!     and never touch the resolved active source name.
 //!   - Idempotent: an already-satisfied state returns `ok: true, changed: false`
 //!     with empty `added_scenes`/`removed_scenes`. `changed` is true iff at least
 //!     one scene item was added or removed. `removed_scenes` is deduplicated across
 //!     cleanup sources and excluded scenes. Top-level scene items only; scene items
 //!     inside OBS groups are out of scope.
 //! - `ObsCommand::WatchSource { route }`: while connected, the worker watches that
-//!   route's exact source and polls input presence every `SOURCE_POLL_INTERVAL`
+//!   route's source (resolved the same way as setup/auto-sync/remove: exact derived
+//!   name on cable, exact derived name preferred else first sorted plugin-kind input
+//!   on the plugin route) and polls input presence every `SOURCE_POLL_INTERVAL`
 //!   (1.5 s, constant); top-level scene-item presence is scanned less often (first
 //!   poll / route or scene change and every `SOURCE_PRESENCE_SCAN_EVERY`-th poll)
 //!   with one bounded overall budget per poll (remaining scene scans abort on the
@@ -85,25 +92,28 @@
 //! - `ObsCommand::RemoveSource { route }`: route-aware cleanup mirroring
 //!   `SetupSource`. Emits exactly one `SourceRemoved { ok, changed, message }` and
 //!   never deletes OBS inputs. Only top-level scene items are removed; scene items
-//!   inside OBS groups are out of scope and left in place. Both routes resolve the
-//!   target input by exact name via `crate::api::obs_source_name` — no fallback to
-//!   another input:
-//!   - `AudioRoute::Cable`: target `"<base>"` (blank base -> `"Scene Music"`). No
+//!   inside OBS groups are out of scope and left in place. The target input uses
+//!   the same resolution as setup/sync/watch, and the message names the actual
+//!   resolved input:
+//!   - `AudioRoute::Cable`: exact `"<base>"` (blank base -> `"Scene Music"`). No
 //!     input with that exact name -> `ok: true, changed: false` no-op. Exact name
 //!     present with another kind -> `ok: false` collision (nothing removed).
 //!     Otherwise every top-level scene item of that exact source is removed from
 //!     every scene (disabled items and duplicates included).
-//!   - `AudioRoute::ObsPlugin`: target `"<base> (Direct)"` (blank base ->
-//!     `"Scene Music (Direct)"`), matched as a plugin-kind input
+//!   - `AudioRoute::ObsPlugin`: resolve the plugin-kind input
 //!     (`obs_music_manager_source`, optional `_v<digits>` suffix) without requiring
-//!     `GetInputKindList`. Exact-name absence -> `ok: true, changed: false` no-op;
-//!     exact name with another kind -> `ok: false` collision (nothing removed). A
-//!     differently named plugin input is never adopted or removed. The cable source
-//!     is left untouched.
+//!     `GetInputKindList`: exact derived `"<base> (Direct)"` (blank base ->
+//!     `"Scene Music (Direct)"`) preferred, otherwise the alphabetically first
+//!     existing plugin-kind input (the same legacy/custom source setup adopts). No
+//!     plugin-kind input at all -> `ok: true, changed: false` no-op; a wrong-kind
+//!     input with the exact derived name -> `ok: false` collision (nothing removed).
+//!     The cable source is left untouched.
 //!   - `changed` is true iff at least one scene item was actually removed.
 //!     `GetSceneItemList` scene failures and `RemoveSceneItem` item failures are
 //!     tracked and reported separately; failures are collected while the remaining
-//!     scenes/items are still attempted.
+//!     scenes/items are still attempted. After an `ok` removal, any deferred or
+//!     already-queued `SyncAutoSources` is skipped (with a `changed: false` result)
+//!     so a manual removal is never undone by an older/in-flight auto-sync.
 //! - While connected, the worker probes `GetInputKindList` shortly after connect
 //!   (after Connected and the initial scene fetch) and then every
 //!   `PLUGIN_KIND_POLL_INTERVAL` (2 s) with a bounded per-request timeout, so a
@@ -189,10 +199,12 @@ pub enum ObsCommand {
     SetupSource {
         route: AudioRoute,
     },
-    /// Remove the app's OBS source for `route` from every scene. The input must
-    /// match the exact name from `api::obs_source_name` for `route`; only
-    /// top-level scene items of that exact source are removed (items inside OBS
-    /// groups are left in place; inputs are never deleted).
+    /// Remove the app's OBS source for `route` from every scene. The plugin route
+    /// resolves the source the same way as setup (exact derived name preferred,
+    /// else the alphabetically first existing plugin-kind input); the cable route
+    /// matches the exact name from `api::obs_source_name`. Only top-level scene
+    /// items of that resolved source are removed (items inside OBS groups are left
+    /// in place; inputs are never deleted).
     RemoveSource {
         route: AudioRoute,
     },
@@ -210,12 +222,12 @@ pub enum ObsCommand {
         /// Exact `{ route, name }` sources to clean up (previous routes / old names);
         /// never the active route+name.
         cleanup_sources: Vec<CleanupSource>,
-        /// Scenes never added to; top-level scene items of the active exact source
-        /// are removed from them once the input exists.
+        /// Scenes never added to; top-level scene items of the resolved active
+        /// source are removed from them once the input exists.
         excluded_scenes: Vec<String>,
     },
-    /// Watch `route`'s exact source while connected: emit `SourceObserved` when its
-    /// top-level scene presence changes.
+    /// Watch `route`'s resolved source while connected: emit `SourceObserved` when
+    /// its top-level scene presence changes.
     WatchSource {
         route: AudioRoute,
     },
@@ -269,7 +281,8 @@ pub enum ObsEvent {
     /// it changes (presence, disabled scenes) — at most once per source poll.
     SourceObserved {
         route: AudioRoute,
-        /// Exact-name input exists with the route's kind.
+        /// Resolved active input exists with the route's kind (exact name on
+        /// cable; exact derived name or first sorted plugin-kind input on plugin).
         source_found: bool,
         /// Scenes (OBS order) with at least one top-level scene item of the source.
         present_scenes: Vec<String>,

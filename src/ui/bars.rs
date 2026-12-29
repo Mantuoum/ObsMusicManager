@@ -454,7 +454,7 @@ pub fn transport(s: &AppState, k: &Kit, p: &Pal, _layer: &mut Vec<El>) -> El {
     let play_help = if has_live && !has_items && pb.state == PlayState::Stopped {
         "Playlist is empty \u{2014} add tracks first".to_string()
     } else {
-        format!("{play_label} (shortcuts are configurable in File \u{2192} Keyboard shortcuts)")
+        play_label.to_string()
     };
     let play_btn = transport_icon_btn(play_icon, play_label)
         .help(play_help)
@@ -732,7 +732,7 @@ pub fn status(s: &AppState, k: &Kit, p: &Pal) -> El {
             Button::new("Log")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .help("Show the log")
+                .help("Show log")
                 .on_press(|s: &mut AppState| s.log_open = true)
                 .build(k)
                 .key("open-log"),
@@ -823,10 +823,7 @@ pub fn log_dialog(s: &AppState, k: &Kit, p: &Pal, layer: &mut Vec<El>) {
                 .build(k),
         );
     Dialog::new("log-dialog", "Log")
-        .description(format!(
-            "Last {} (newest at the bottom)",
-            widgets::plural(lines.len(), "log line")
-        ))
+        .description(format!("Last {}", widgets::plural(lines.len(), "log line")))
         .width(Widths::DIALOG_LOG_W)
         .height(Heights::DIALOG_LOG_H)
         .body_padded(true)

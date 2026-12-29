@@ -657,11 +657,7 @@ pub fn contrast_message(check: &ContrastCheck) -> Option<(bool, String)> {
         return None;
     }
     match &check.worst {
-        None => Some((
-            true,
-            "Text contrast looks good \u{2014} text colours are at least 4.5:1 on the main surfaces."
-                .to_string(),
-        )),
+        None => Some((true, "Text contrast looks good".to_string())),
         Some(issue) => {
             let more = match check.issue_count {
                 0 | 1 => String::new(),

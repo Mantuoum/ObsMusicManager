@@ -53,21 +53,37 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   handshake overrides during the hold).
 - **Source setup:** Settings → OBS → **Set up OBS source** (manual; the source keeps
   OBS's default audio tracks — the app never calls `SetInputAudioTracks` /
-  `GetInputAudioTracks`) with the plugin
-  route checks `GetInputKindList` for source kind `obs_music_manager_source`, reuses an
-  existing plugin input (preferring the exact derived name), or creates
-  `"<cable source name> (Direct)"` (default **Scene Music (Direct)**). It is added as an
+  `GetInputAudioTracks`) on the plugin route checks `GetInputKindList` for source kind
+  `obs_music_manager_source` and uses the **unified plugin-route source resolution**
+  (shared by `SetupSource`, `RemoveSource`, `SyncAutoSources` and
+  `WatchSource`/presence): if a plugin-kind input with the exact derived name
+  `"<cable source name> (Direct)"` (default **Scene Music (Direct)**, via
+  `api::obs_source_name`) exists it wins; a wrong-kind input with that exact name is still
+  a collision/failure; otherwise the alphabetically first existing plugin-kind input is
+  reused (so legacy/custom names such as `Obs Music Manager (Direct)` work consistently
+  across setup, auto-sync, presence and remove). If none exists, `CreateInput` uses the
+  derived name. **Cable route stays exact-name only.** The source is added as an
   enabled scene item in every scene with monitoring NONE best effort; the VB-Cable input
-  is never modified or removed. **Exact-name rule elsewhere:** automatic source
-  management and **Remove source from all scenes** (`Command::RemoveObsSource { route }` →
-  `ObsCommand::RemoveSource { route }` → `ObsEvent::SourceRemoved { ok, changed, message }`)
-  target only the exact derived name `"<base> (Direct)"` (via `api::obs_source_name`) as a
-  plugin-kind input — they never adopt a differently named plugin input. Remove works on
-  top-level scene items of that exact source in all scenes (disabled/duplicates included),
-  never deletes inputs, leaves items inside OBS groups; missing input is an ok no-op
-  (`changed: false`, Info notice), wrong-kind collision fails, success (`changed: true`)
-  is a Success notice, failure Warning; `obs.setup_message`/`setup_ok` updated and UI
-  confirms first. A successful removal sets runtime `auto_source_suppressed` (automatic
+  is never modified or removed. **Remove source from all scenes** (`Command::RemoveObsSource
+  { route }` → `ObsCommand::RemoveSource { route }` →
+  `ObsEvent::SourceRemoved { ok, changed, message }`) uses the same route resolution,
+  names the actual resolved input in its message, and works on
+  top-level scene items of that resolved source in all scenes (disabled/duplicates
+  included), never deletes inputs, leaves items inside OBS groups; missing input is an ok
+  no-op (`changed: false`, Info notice), wrong-kind exact derived name collision fails,
+  success (`changed: true`) is a Success notice, failure Warning;
+  `obs.setup_message`/`setup_ok` updated and UI confirms first. Pending exact
+  `CleanupSource { route, name }` entries keep no plugin fallback and never touch the
+  resolved active source. After an `ok` `RemoveSource` the worker drains queued commands
+  into deferred and skips/drops any queued `SyncAutoSources`, emitting one `AutoSourcesSynced
+  { ok: true, changed: false, skipped... }` per dropped sync, and the engine's
+  `Command::RemoveObsSource` handler calls `invalidate_sync_requests()` immediately so an
+  in-flight sync cannot optimistically rewrite presence; a manual removal is never re-added
+  by older/in-flight auto-sync. `WatchSource` caches the resolved input name and forces a
+  fresh presence scan if it changes. Tests cover legacy plugin-name remove/watch/auto-sync,
+  exact-name precedence, wrong-kind derived collision sync, queued sync races around
+  removal and engine invalidation. A successful removal sets runtime `auto_source_suppressed`
+  (automatic
   placement/cleanup paused until explicit Set up OBS source / successful setup, route
   change, auto-management toggle, or disconnect/reconnect; the confirm dialog notes the
   pause when automatic management is on); auto only starts playback when it added the
@@ -96,9 +112,20 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   duplicate/unchanged `View` events. UI plugin details/wizard/checklist/Done use one
   coherent health summary combining files, OBS loaded detection and pipe communication
   (`Files: …`, `OBS: plugin loaded` / `plugin not loaded` / `checking…` / `connect to
-  check`, `Source: connected` / `Source: waiting for a source` / older plugin etc.) with the
-  same health chips row in the details card and wizard plugin step; status `Loaded in OBS —
-  waiting for a source`. The setup-progress plugin step completes from a healthy current
+  check`, `Source: connected` / `Source: waiting for a source` / older plugin etc.); status
+  `Loaded in OBS — waiting for a source`. **Lean hierarchy:** wizard Step 3 (`plugin_step`)
+  and the Plugin details card keep the primary status row, primary action and essential
+  error/warning detail + callouts/notes visible, while secondary content — health chips,
+  bundled version meta, non-error link detail, Target folders / OBS installations tabs,
+  folder picker and the Uninstall action (`obs-plugin-uninstall-row`) — sits behind a
+  collapsed-by-default `Show details` / `Hide details` toggle (`obs-plugin-details-toggle`,
+  shared `AppState.obs_install_details_open`; demo `demo-wizard-install-details`).
+  Error/warn link detail stays visible outside the toggle; tiny/redundant labels ("Install
+  details" heading, "Uninstall removes the plugin files from OBS.", header bundled meta)
+  were removed. The Done summary card is lean too: badge + title `You're all set up`
+  (`obs-done-title`) + `Edit setup` only (route subtitle and setup result callout removed
+  from the Done card; wizard Source step still shows `obs-setup-message`). The
+  setup-progress plugin step completes from a healthy current
   handshake with ready files OR OBS reporting the plugin kind loaded with ready files
   (Current/NewerCompatible/NoHandshake, no unhealthy handshake), so setup can advance before
   a source creates the pipe handshake. A healthy current handshake with no pending action
@@ -108,14 +135,18 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   incompatible/error/working/pending states keep their own status, and an older handshake
   still needs the plugin update. The `NoHandshake` button label is `Reinstall plugin` (not
   `Install plugin`) and non-primary when not actionable; incompatible guidance is `Update
-  the app, or uninstall and reinstall the plugin` (helper/tooltip aligned). The details
-  card has a status block (primary status + chips + detail), balanced Show/Hide install
-  details toggle + Uninstall row, then Target folders / OBS installations sections.
+  the app, or uninstall and reinstall the plugin` (helper/tooltip aligned).
 - **Automatic source management & exclusions (schema v9):** `auto_manage_obs_source`
   (default on; separate switch-only Automatic source management card
   `obs-auto-source-card`/`obs-auto-source-manage`) + `source_excluded_scenes` (separate
-  Scene exclusions card `obs-scene-exclusions-card` with rows, status badges, switch-style
-  Include/Exclude `obs-source-exclude-*`, summary separating stale saved exclusions from
+  Scene exclusions card `obs-scene-exclusions-card`, **collapsed by default** behind an
+  accessible header toggle `obs-scene-exclusions-toggle` (`role=button`, Enter/Space)
+  showing title + exclusion summary count; expanded rows have status badges and **Include
+  switches** `obs-source-exclude-*` role=switch (checked/on by default = scene included,
+  off = excluded; visible `Included`/`Excluded`, accessible label `Include <scene>`;
+  persisted `source_excluded_scenes` still stores excluded names, empty = none excluded;
+  demo `demo-source-exclusions-collapsed`, existing OBS demos expand it explicitly), summary
+  separating stale saved exclusions from
   OBS totals e.g. `1 of 4 scenes excluded · 1 not in OBS` and stale-only `1 saved exclusion
   not in OBS` / `2 saved exclusions not in OBS`, offline/stale handling; Library "Add to…"
   placeholder is `No visible scene playlists` when playlists exist but all are excluded,
@@ -134,7 +165,7 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   scene is excluded `live_playlist_id()` is `None`, so transport commands/media keys/tray/
   shortcuts cannot activate or retain its playlist and `Stop` leaves `playback.scene` unset;
   un-excluding the live scene reactivates per `on_enter`; unrelated settings edits do not
-  reactivate), and the app's active exact-name source is removed from them via
+  reactivate), and the app's active resolved source is removed from them via
   `SyncAutoSources.excluded_scenes` (filtered to current OBS scenes in OBS order; stale
   names never sent) without creating/deleting inputs (failures collected as `ok: false`
   and set `cleanup_failed: true`). On natural triggers the engine sends
@@ -152,7 +183,8 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   and exclusions exist the engine sends a cleanup-only sync (empty target/cleanup/cleanup
   sources + excluded list) so exclusion still removes the active source without placing
   it anywhere; with OFF and no exclusions it sends nothing. Pending cleanup keeps exact
-  `CleanupSource { route, name }` entries (bounded 8, deduped, never active route+name):
+  `CleanupSource { route, name }` entries (bounded 8, deduped, never active route+name; no
+  plugin fallback and never touching the resolved active source):
   route changes and `obs_source_name` renames queue old exact names for both routes, rapid
   changes accumulate, returning to a route cancels its pending cleanup; cleanup runs once
   the active source is ensured or no longer needed (runs even with empty targets without
@@ -163,12 +195,14 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   an automatic retry after ~3 s (`AUTO_SYNC_CLEANUP_RETRY`, cleared on success/route/name
   change/disconnect/suppression/invalidation). Limitation: stale inactive-route/
   old-name items in scenes excluded at cleanup time (or appearing later) are not
-  retroactively cleaned after confirmation (excluded cleanup applies the active exact-name
+  retroactively cleaned after confirmation (excluded cleanup applies the active resolved
   source to current OBS excluded scenes). With the plugin route the worker requires the
   plugin kind in `GetInputKindList` (missing plugin or wrong-kind collision on the exact
-  name → `ok: false`, no modifications and no cleanup), creates the exact-name source only
-  in a target scene when missing (nothing when `target_scenes` is empty), sets monitor
-  NONE best effort, adds an enabled top-level scene item only where missing
+  derived name → `ok: false`, no modifications and no cleanup) and uses the unified
+  resolution: exact derived name wins when present, else reuses the alphabetically first
+  existing plugin-kind input; creates the derived-name input only in a target scene when
+  none exists (nothing when `target_scenes` is empty); cable remains exact-name only. Sets
+  monitor NONE best effort, adds an enabled top-level scene item only where missing
   (existing/disabled items left alone — never re-enables — never duplicates). Emits
   `AutoSourcesSynced { generation, route, ok, changed, added_scenes, removed_scenes,
   cleanup_failed, message }` (log only). Auto-sync failure sets runtime
@@ -179,7 +213,13 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   after a manual Stop (`manual_stopped`). A successful manual Remove sets
   `auto_source_suppressed = true` (pauses automatic placement/cleanup until Setup click /
   successful setup, route change, auto-management toggle, or disconnect/reconnect; card
-  shows paused hint; confirm dialog notes it). `WatchSource` polls while connected (1.5 s
+  shows paused hint; confirm dialog notes it). After an `ok` manual `RemoveSource` the
+  worker drains queued commands into deferred and skips/drops queued `SyncAutoSources`
+  (one `AutoSourcesSynced { ok: true, changed: false, skipped... }` per dropped sync), and
+  engine `Command::RemoveObsSource` calls `invalidate_sync_requests()` immediately so
+  in-flight sync cannot rewrite presence. `WatchSource` uses the route resolution, caches
+  the resolved input name and forces a fresh presence scan if it changes; it polls while
+  connected (1.5 s
   input presence; scene-item presence scan on first poll / route or scene change / every
   4th poll ≈ 6 s; 2 s overall poll budget aborting remaining scans on first failure;
   750 ms per request; cached scene list; no polling disconnected; survives reconnect and
@@ -533,7 +573,21 @@ allocation), `scene_has_songs` from `scene_track_count > 0`, Help places exclusi
 `Scene exclusions` card under Manage & details. `cargo test --lib` **812
 passed / 5 ignored**, UI smoke **70 scenes / 140 runs** all pass (removed
 `demo-audio-tracks-empty`; added `demo-excluded-main`, `demo-plugin-loaded-waiting`),
-fmt/clippy clean; release idle not re-measured on this build yet. Local stub-OBS plugin
+fmt/clippy clean; release idle not re-measured on this build yet. **Unified source
+resolution / lean OBS UI / Include exclusions pass (2026-12-29, final):** plugin-route
+source resolution unified across SetupSource/RemoveSource/SyncAutoSources/WatchSource
+(exact derived name wins, else alphabetically first plugin-kind input reused; cable exact;
+remove messages name the resolved input; pending cleanup exact/no fallback); worker drops
+queued `SyncAutoSources` after an ok remove (one skipped `AutoSourcesSynced` each) and
+engine `RemoveObsSource` invalidates sync requests immediately; `WatchSource` caches the
+resolved name; tests cover legacy name remove/watch/auto-sync, exact-name precedence,
+wrong-kind derived collision sync, queued sync races and engine invalidation; OBS UI lean
+hierarchy (plugin details/wizard Step 3 secondary content behind collapsed `Show details`/
+`Hide details`, lean Done summary, Scene exclusions collapsed with Include switches).
+Gates: `cargo test --lib` **822 passed, 0 failed, 5 ignored**, `tests/mvp_flow.rs` 1
+passed / 1 ignored, doc tests 0, UI smoke **72 scenes / 144 runs** all pass (added
+`demo-wizard-install-details`, `demo-source-exclusions-collapsed`), fmt/clippy clean;
+release idle not re-measured on this build yet. Local stub-OBS plugin
 build verified with CTest 2/2
 (`plugin_tests`, `plugin_pipe_tests`); UI smoke at F-01 was 35 scenes / 70 runs
 (`scripts/ui-smoke.ps1`; latest verified run in `plan.md`), including the plugin/OBS demo
@@ -576,7 +630,9 @@ are tracked in `docs/BACKLOG.md` §5.12 Phase 4.
 - Periodic health checks are detect-and-guide only: they never install, update, uninstall,
   restart, elevate or write anything; all those actions stay explicit manual clicks.
 - Automatic source management only touches top-level scene items of the active route's
-  exact-named source and never installs the plugin; items inside OBS groups are left alone.
+  resolved source (plugin: exact derived name else existing plugin-kind input, legacy
+  names included; cable: exact name) and never installs the plugin; items inside OBS groups
+  are left alone.
 - Audio only (PCM, no video/telemetry); legacy/duplicate cleanup removes only exact
   app-owned plugin names, never other plugins or OBS scenes/config.
 

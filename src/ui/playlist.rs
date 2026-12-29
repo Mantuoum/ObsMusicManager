@@ -473,12 +473,11 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         let (title, body) = match &scene {
             Some(sc) => (
                 format!("Playlist for \u{201c}{sc}\u{201d} is not ready yet"),
-                "Each OBS scene gets one playlist automatically. Connect OBS or refresh scenes in Settings \u{2192} OBS to load it.".to_string(),
+                "Connect OBS or refresh scenes in Settings \u{2192} OBS.".to_string(),
             ),
             None => (
                 "No scene selected".to_string(),
-                "Select a scene in the Scenes panel to edit its playlist. Excluded scenes are managed in Settings \u{2192} OBS."
-                    .to_string(),
+                "Select a scene in Scenes to edit its playlist.".to_string(),
             ),
         };
         return mark_playlist_pane(
@@ -597,7 +596,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
                     .color(p.muted),
             )
             .child(
-                text("Drag tracks here from the Library, or select tracks and use \u{201c}Add selected\u{201d} below.")
+                text("Drag tracks here, or select them in the Library and use Add selected.")
                     .font(k.ty.small)
                     .color(p.faint)
                     .wrap()
@@ -640,7 +639,7 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
         .help(if sel_count == 0 {
             "Select tracks in the Library first"
         } else {
-            "Add the selected library tracks to this playlist"
+            "Add selected tracks to this playlist"
         })
         .on_press(move |s: &mut AppState| {
             if !add_ids.is_empty() {
