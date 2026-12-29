@@ -19,8 +19,9 @@ untracked local draft - leave it untracked.
   disjoint files. Stop and report if a shared contract must change. The main agent edits
   coordination files (`plan.md`, `context.md`) and small integration fixes only when no
   sub-agent is available.
-- **Public repo:** `https://github.com/Mantuoum/ObsMusicManager` (`master`). Never commit
-  credentials, runtime `config/`, `config/tools/yt-dlp.exe`, `config/covers/`, built DLLs/zips,
+- **Public repo:** `https://github.com/Mantuoum/ObsMusicManager` (`master`). Published release:
+  `v0.3.0` (`Cargo.toml` version `0.3.0`); the OBS plugin payload has its own version `0.1.0`.
+  Never commit credentials, runtime `config/`, `config/tools/yt-dlp.exe`, `config/covers/`, built DLLs/zips,
   media or logs. Push/tag/release only when the user explicitly asks. A release tag `v*` must
   equal the `Cargo.toml` version; `PLUGIN_VERSION` in `src/plugin/protocol.rs` and
   `plugin/src/plugin.cpp` must match (CI checks both).
