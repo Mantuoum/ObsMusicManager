@@ -4627,7 +4627,10 @@ fn sync_excluded_scene_failures_make_sync_not_ok_and_continue() {
             assert!(changed, "Scene 3 was still cleaned: {message}");
             assert!(added_scenes.is_empty());
             assert_eq!(removed_scenes, scene_names(&["Scene 3"]));
-            assert!(!cleanup_failed);
+            assert!(
+                cleanup_failed,
+                "excluded-scene cleanup failures must flag cleanup_failed for automatic retry"
+            );
             assert!(
                 message.contains("could not check excluded \u{201c}Scene 1\u{201d}"),
                 "{message}"

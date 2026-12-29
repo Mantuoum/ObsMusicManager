@@ -109,17 +109,24 @@ This supersedes older wording in the historical sections below. Behaviour contra
   `obs-source-tracks-*`, status badge **Present / Disabled in OBS / No songs — skipped /
   Not present / Excluded / Not in OBS**, switch-style Include/Exclude
   `obs-source-exclude-*` role=switch, summary `No scenes excluded` / `1 of 4 scenes
-  excluded` / `All N scenes excluded`, offline/stale handling
+  excluded` / `All N scenes excluded` with stale saved exclusions counted separately (e.g.
+  `1 of 4 scenes excluded · 1 not in OBS`; stale-only `1 saved exclusion not in OBS` / `2
+  saved exclusions not in OBS`), offline/stale handling
   `obs-scene-exclusions-offline`). Only non-excluded scenes whose playlist has songs are
   placement targets; automatic placement adds the source as soon as a playlist gets music
   and **keeps an existing placed source** when the playlist later becomes empty (does NOT
   remove the active source from non-excluded scenes). Excluded scenes are never
   auto-changed/cleaned/auto-started (manual Set up/Remove still work everywhere), are
   hidden from the Scenes panel, Scene Playlist selection/panel and Library "Add to…"
-  menu (saved playlists stay, visible only in Settings exclusions), play silent when OBS
+  menu (saved playlists stay, visible only in Settings exclusions; Library Add-to…
+  placeholder `No visible scene playlists` when playlists exist but all are excluded, else
+  `No playlists yet`), play silent when OBS
   switches to them (engine saves old position, fades/stops old voice with scene-transition
   semantics, clears playback scene/playlist/track bindings + active runtime, keeps
-  `live_scene` internally, never starts the excluded playlist; un-excluding the live scene
+  `live_scene` internally, never starts the excluded playlist; while the live scene is
+  excluded `live_playlist_id()` is `None` so transport commands/media keys/tray/shortcuts
+  cannot activate or retain its playlist and `Stop` leaves `playback.scene` unset;
+  un-excluding the live scene
   reactivates it per its `on_enter` rule; unrelated settings edits do not reactivate;
   auto-start skips them), and the app's active exact-name source is removed from them.
   `SyncAutoSources { generation, route, target_scenes, cleanup_scenes, cleanup_sources,
@@ -130,12 +137,21 @@ This supersedes older wording in the historical sections below. Behaviour contra
   missing (existing/disabled left alone — never re-enables — never duplicates), remove
   active exact-name items from `excluded_scenes` without creating/deleting inputs
   (`excluded_scenes` filtered to current OBS scenes in OBS order; stale names never sent;
-  failures collected as `ok: false`), and clean up pending exact `CleanupSource { route,
-  name }` entries from non-excluded scenes (route swaps and `obs_source_name` renames
-  accumulate them, cleanup runs even with empty targets without creating inputs, missing
-  input confirmed no-op, wrong-kind left alone, failure sets `cleanup_failed` and keeps
-  entries for retry; stale items in scenes excluded at cleanup time or appearing later
-  are not retroactively cleaned once confirmed). While auto management is ON the full
+  failures collected as `ok: false` and set `cleanup_failed`), and clean up pending exact
+  `CleanupSource { route, name }` entries from non-excluded scenes (route swaps and
+  `obs_source_name` renames accumulate them, cleanup runs even with empty targets without
+  creating inputs, missing input confirmed no-op, wrong-kind left alone, cleanup or
+  excluded-scene cleanup failure sets `cleanup_failed`, keeps pending cleanup entries, clears the
+  signature, dedupes repeated identical warn logs and arms an automatic retry after ~3 s
+  (`AUTO_SYNC_CLEANUP_RETRY`, cleared on success/route/name change/disconnect/suppression/
+  invalidation); stale items in scenes excluded at cleanup time or appearing later
+  are not retroactively cleaned once confirmed). On the plugin route sync waits for the
+  first `PluginKindObserved` or Connected handshake (whichever first), with the kind
+  component pinned out of the signature while the link is Connected, so initial connect
+  sends one sync; on success all scenes in the sent request's `target_scenes` are
+  optimistically marked present (not just `added_scenes`) so reconnects/satisfied layouts
+  don't trigger a third sync, while auto-start still uses only genuinely `added_scenes`
+  and poll-reported missing scenes resend. While auto management is ON the full
   sync carries the excluded list; while OFF and exclusions exist the engine sends a
   cleanup-only sync (empty target/cleanup/cleanup_sources + excluded list) so exclusion
   still removes the active source without placing it anywhere; with OFF and no
@@ -180,7 +196,17 @@ This supersedes older wording in the historical sections below. Behaviour contra
   after it (rows, statuses, Include/Exclude switch, summary, offline/stale handling).
   Plugin step is complete when a healthy current handshake has ready files OR OBS reports
   the plugin kind loaded (`plugin_kind_available == Some(true)`) with ready files
-  (Current/NewerCompatible/NoHandshake, no unhealthy handshake). Done also derives from
+  (Current/NewerCompatible/NoHandshake, no unhealthy handshake); a healthy current handshake
+  with no pending action overrides lagging discovery (`Missing`/`NoHandshake`/`Outdated`) for
+  step done/Done tile `Connected` (Ok)/Continue while Files chip stays `Files: installed`
+  (unhealthy/outdated/incompatible/error/working/pending unchanged; `plugin_files_chip`
+  preserved). `NoHandshake` button label is `Reinstall plugin` (non-primary when not
+  actionable); incompatible guidance is `Update the app, or uninstall and reinstall the
+  plugin`. Settings → OBS summary counts stale saved exclusions separately (`1 of 4 scenes
+  excluded · 1 not in OBS`; stale-only `1 saved exclusion not in OBS` / `2 saved exclusions
+  not in OBS`), Help places exclusions in the `Scene exclusions` card under Manage &
+  details, and `fix_selected_scene` runs once per poll (borrowing, no per-poll allocation)
+  with `scene_has_songs` derived from `scene_track_count > 0`. Done also derives from
   live presence: `source_found` + every non-excluded song-bearing scene has source
   present & enabled (zero song-bearing scenes → `source_found` enough), OR successful
   manual setup message; persists across restart/reconnect. Connection collapsed when
@@ -193,6 +219,10 @@ This supersedes older wording in the historical sections below. Behaviour contra
   Engine handlers only publish/repaint on snapshot-visible changes: stats-only plugin link
   updates, stale preview/source chatter, duplicate/unchanged installer `View` events
   (full-view compare), unchanged Activity and no-op/wrong-route observations skip publish.
+  OBS `Disconnected` backoff retries refresh installer context/`Scan` only on a real
+  transition (`was_connected || reason_changed`); the installer health tick keeps doing
+  read-only checks while a pending action is blocked on `NeedsElevation`, and `rescan()`
+  updates `obs_running_last` so an engine-triggered `Scan` doesn't add a discovery pass.
 - **Themes (final):** **11 built-in palettes** — dark Graphite, Macchiato, Mocha, Frappe,
   Ember, Mosslight, Foundry; light Latte, Nordic Frost, Oatgrass, Lavender Haze
   (`api::BUILTIN_PALETTES`, 4-column card grid `Widths::THEME_CARD = 160`). In-app
@@ -215,8 +245,8 @@ This supersedes older wording in the historical sections below. Behaviour contra
   `themes/` pack = 14 importable themes (9 dark + 5 light), 6 promoted built-ins removed;
   `themes/README.md` + `themes/preview.html`; validator passes 14/14 (1573 checks);
   `themes/README.md` custom-theme steps fixed in 33a5f60.
-- **Tests / smoke / release measurements (verified 2026-12-29):**
-  `cargo test --lib` **802 passed, 5 ignored** (0 failed); `tests/mvp_flow.rs` **1 passed,
+- **Tests / smoke / release measurements (verified 2026-12-29, incl. blind-review fixes):**
+  `cargo test --lib` **812 passed, 5 ignored** (0 failed); `tests/mvp_flow.rs` **1 passed,
   1 ignored**; doc tests 0; UI smoke **70 scenes / 140 runs** at 1280×800 and 960×600, all
   pass; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean. Demo
   changes: removed `demo-audio-tracks-empty`; added `demo-excluded-main` and
@@ -232,7 +262,8 @@ This supersedes older wording in the historical sections below. Behaviour contra
   watch poll). Budgets in `SPEC.md` §1.1 unchanged. Disk-write discipline: no per-poll
   writes or settings dirtying on no-op observations; auto polling only while connected;
   periodic plugin health checks are read-only (cheap process check while OBS is closed,
-  target-DLL view rebuild while open, no logs/notices/writes from a health tick); Theme
+  target-DLL view rebuild while open, no logs/notices/writes from a health tick, and it
+  keeps running while pending is blocked on `NeedsElevation`); Theme
   maker drafts write nothing.
 
 Landed follow-ups beyond the original F-01..F-25 table: automatic OBS source management
@@ -515,7 +546,7 @@ Three independent multiplicative gains, each in `0..=1`, default `1` for scene a
 > (Install plugin / Update plugin / Reinstall plugin), Settings → OBS is the blended
 > guided tab with live-presence Done and Manage & details below the wizard, UI smoke is
 > **70 scenes / 140 runs** (all pass; `demo-audio-tracks-empty` removed; added
-> `demo-excluded-main` and `demo-plugin-loaded-waiting`), and tests are **802 lib passed
+> `demo-excluded-main` and `demo-plugin-loaded-waiting`), and tests are **812 lib passed
 > / 5 ignored**. Automatic source management + exclusions, periodic detect-and-guide
 > plugin health detection (2026-12-29), and the bugfix/speedup pass fixes (suppression
 > after manual Remove, deduped auto-source error, pending cleanup/generation guards,
@@ -1787,7 +1818,7 @@ ABI/protocol findings.
 
 **Phase 4 — hardening, E2E, measurement, review (~1.5-2.5 days).** **Code landed + partial verification 2026-12-23** (remaining manual checks listed below; not fully done).
 
-**Verified 2026-12-23 (partial, after Critic round 5; historical — current 2026-12-29 state: 802 lib tests, UI smoke 70 scenes / 140 runs, schema v9, see §0):** gates green — `cargo fmt --check`,
+**Verified 2026-12-23 (partial, after Critic round 5; historical — current 2026-12-29 state: 812 lib tests, UI smoke 70 scenes / 140 runs, schema v9, see §0):** gates green — `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` **663 passed (5 ignored
 live)**, `tests/mvp_flow.rs` 1 passed (1 ignored), doc tests 0; UI smoke script covers **35
 scenes × 2 sizes = 70 runs** (historical; current UI smoke is 70 scenes / 140 runs — list in
@@ -1849,7 +1880,7 @@ SetupSource real-UI click.
 ### 5.14 Done when (whole feature)
 
 **Code landed 2026-12-23 (Phases 1–4); partial verification** — see §5.12 Phase 4 for what
-was verified at that time (then 663 lib tests, UI smoke 35 scenes / 70 runs; current 2026-12-29 state: 802 lib tests, UI smoke 70 scenes / 140 runs, schema v9 — see §0; plugin
+was verified at that time (then 663 lib tests, UI smoke 35 scenes / 70 runs; current 2026-12-29 state: 812 lib tests, UI smoke 70 scenes / 140 runs, schema v9 — see §0; plugin
 CTest 2/2, portable OBS 33.0.3 tone/helper/reconnect E2E, debug-build probe) and what
 remains open (~1 h soak, release-build budget measurements, full programmatic E2E matrix +
 latency p95, real UAC prompt, SetupSource real-UI click). Phase 0 proof delivered 2026-12-22 (plugin + tone client in `plugin/`,

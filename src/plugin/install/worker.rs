@@ -209,6 +209,10 @@ impl Worker {
         let platform = self.platform.clone();
         let version_of = |p: &Path| platform.exe_version(p);
         self.discovery = discover::discover(&input, &*self.fs, &version_of);
+        // Keep health tracking in sync with discovery so an engine-triggered Scan
+        // (or rescan after a transition) does not cause a redundant discovery pass
+        // on the next health tick.
+        self.obs_running_last = Some(self.discovery.any_running());
     }
 
     fn build_view_with(
@@ -938,7 +942,7 @@ impl Worker {
     /// Never writes files, stages/applies plugin changes, logs, shows notices or elevates.
     pub(crate) fn on_health_tick(&mut self) -> Vec<InstallEvent> {
         let mut events = Vec::new();
-        if self.is_shutdown() || !self.scanned || self.pending.is_some() {
+        if self.is_shutdown() || !self.scanned {
             return events;
         }
         let running = self.platform.any_obs_running();

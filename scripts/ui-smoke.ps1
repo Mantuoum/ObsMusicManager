@@ -557,7 +557,7 @@ $scenes = @(
         Scene = 'demo-plugin-nohandshake'
         Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-state-row', 'obs-plugin-state', 'obs-plugin-bundled', 'obs-plugin-health', 'obs-plugin-files-status', 'obs-plugin-kind-status', 'obs-plugin-comm-status', 'obs-plugin-detail', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-wizard-next', 'obs-wizard-helper')
         Absent = @('obs-plugin-link-state', 'obs-plugin-link-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note')
-        Label = @{ 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Label = @{ 'obs-plugin-install' = @('Reinstall plugin'); 'obs-wizard-next' = @('Continue') }
         Text = @{ 'obs-plugin-state' = @('restart OBS to load it'); 'obs-plugin-files-status' = @('Files: installed'); 'obs-plugin-kind-status' = @('OBS: plugin not loaded'); 'obs-plugin-comm-status' = @('Source: waiting for a source'); 'obs-plugin-detail' = @('Restart OBS to load the plugin, then set up OBS source.'); 'obs-wizard-helper' = @('Restart OBS to load the plugin'); 'obs-setup-progress' = @('2 of 4 done') }
         MinHeight = @{ 'obs-plugin-install' = 44 }
     },
@@ -565,7 +565,7 @@ $scenes = @(
         Scene = 'demo-plugin-loaded-waiting'
         Keys = @('settings-tab-obs', 'obs-wizard-step-plugin', 'obs-plugin-state-row', 'obs-plugin-state', 'obs-plugin-bundled', 'obs-plugin-health', 'obs-plugin-files-status', 'obs-plugin-kind-status', 'obs-plugin-comm-status', 'obs-plugin-detail', 'obs-plugin-target-0', 'obs-plugin-install', 'obs-wizard-next', 'obs-setup-progress', 'obs-step-connect-status', 'obs-step-route-status', 'obs-step-source-status')
         Absent = @('obs-plugin-link-state', 'obs-plugin-link-detail', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note', 'obs-wizard-helper')
-        Label = @{ 'obs-plugin-install' = @('Install plugin'); 'obs-wizard-next' = @('Continue') }
+        Label = @{ 'obs-plugin-install' = @('Reinstall plugin'); 'obs-wizard-next' = @('Continue') }
         Text = @{ 'obs-plugin-state' = @('Loaded in OBS — waiting for a source'); 'obs-plugin-files-status' = @('Files: installed'); 'obs-plugin-kind-status' = @('OBS: plugin loaded'); 'obs-plugin-comm-status' = @('Source: waiting for a source'); 'obs-plugin-detail' = @('Set up OBS source to connect to the plugin.'); 'obs-setup-progress' = @('3 of 4 done'); 'obs-step-source-status' = @('Ready to add'); 'obs-step-route-status' = @('OBS plugin (direct)'); 'obs-step-connect-status' = @('Connected to OBS (WebSocket 5.5.0)') }
         MinHeight = @{ 'obs-plugin-install' = 44 }
     },
@@ -593,7 +593,7 @@ $scenes = @(
         Absent = @('obs-plugin-detail', 'obs-plugin-link-state', 'obs-plugin-restart-obs', 'obs-plugin-pending', 'obs-plugin-obs-note')
         Disabled = @('obs-plugin-install', 'obs-wizard-next')
         Label = @{ 'obs-plugin-install' = @('Update plugin'); 'obs-setup-badge' = @('Action needed') }
-        Text = @{ 'obs-plugin-state' = @('OBS plugin incompatible'); 'obs-plugin-files-status' = @('Files: incompatible'); 'obs-plugin-kind-status' = @('OBS: plugin loaded'); 'obs-plugin-comm-status' = @('Source: handshake rejected'); 'obs-wizard-helper' = @('Update the app or reinstall the plugin'); 'obs-setup-progress' = @('2 of 4 done') }
+        Text = @{ 'obs-plugin-state' = @('OBS plugin incompatible'); 'obs-plugin-files-status' = @('Files: incompatible'); 'obs-plugin-kind-status' = @('OBS: plugin loaded'); 'obs-plugin-comm-status' = @('Source: handshake rejected'); 'obs-wizard-helper' = @('Update the app, or uninstall and reinstall the plugin'); 'obs-setup-progress' = @('2 of 4 done') }
         AnyNotText = @('protocol 2', 'protocol 3', 'Plugin protocol')
     },
     @{
@@ -629,8 +629,8 @@ $scenes = @(
         }
         Checked = @{ 'obs-auto-source-manage' = $true; 'obs-source-exclude-0' = $false; 'obs-source-exclude-1' = $false; 'obs-source-exclude-2' = $true; 'obs-source-exclude-3' = $false }
         Label = @{ 'obs-source-exclude-2' = @('Exclude Scene 3') }
-        MinHeight = @{ 'obs-source-exclude-0' = 30 }
-        AnyText = @('Excluded scenes are always skipped.', 'Scene exclusions', 'No songs — skipped')
+        MinHeight = @{ 'obs-source-exclude-0' = 30; 'obs-auto-source-manage' = 30 }
+        AnyText = @('Excluded scenes are skipped by automatic source management and music playback', 'Scene exclusions', 'No songs — skipped')
         A11yRoles = @('switch')
     },
     @{
@@ -661,7 +661,7 @@ $scenes = @(
             'obs-source-status-4' = @('Not in OBS')
             'obs-source-scene-name-4' = @('Deleted Scene')
             'obs-source-tracks-4' = @('Not in OBS')
-            'obs-scene-exclusions-count' = @('2 of 5 scenes excluded')
+            'obs-scene-exclusions-count' = @('1 of 4 scenes excluded · 1 not in OBS')
         }
         Label = @{ 'obs-source-exclude-4' = @('Exclude Deleted Scene'); 'obs-source-exclude-2' = @('Exclude Scene 3') }
         Checked = @{ 'obs-source-exclude-2' = $true; 'obs-source-exclude-4' = $true; 'obs-source-exclude-0' = $false }

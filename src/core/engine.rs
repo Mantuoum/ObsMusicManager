@@ -52,6 +52,8 @@ const COVER_CACHE_CAP: usize = 64;
 const MAX_RECENT_NOTICES: usize = 8;
 /// Upper bound on pending cleanup identities (defensive; each is an exact source).
 const MAX_PENDING_CLEANUP: usize = 8;
+/// Automatic retry delay after an auto-sync failed during cleanup.
+const AUTO_SYNC_CLEANUP_RETRY: Duration = Duration::from_secs(3);
 
 /// Signature of one `SyncAutoSources` request: reconciliation sends only when this
 /// changes (or after a failed attempt when one of its inputs changes).
@@ -87,11 +89,15 @@ struct AutoSyncState {
     cleanup_pending: Vec<CleanupSource>,
     /// Cleanup entries included in the newest sync request (cleared on its result).
     sent_cleanup: Vec<CleanupSource>,
+    /// Target scenes included in the newest sync request (optimistic presence on success).
+    sent_targets: Vec<String>,
     /// Monotonic generation of the newest `SyncAutoSources` request; stale results
     /// (older generation) are ignored.
     sync_generation: u64,
     /// Last auto-sync failure message surfaced as a Warning notice (dedupe).
     last_auto_error_notice: Option<String>,
+    /// When a cleanup-failed sync should be retried automatically.
+    retry_at: Option<Instant>,
 }
 
 pub(crate) type SnapSlot = Arc<Mutex<Arc<Snapshot>>>;
@@ -870,23 +876,38 @@ impl Engine {
 
     /// Plugin readiness component of the auto-sync signature: on the plugin route it
     /// tracks the link state, install state and observed plugin-kind availability;
-    /// pinned on the cable route so plugin events never resend a cable sync.
+    /// pinned on the cable route so plugin events never resend a cable sync. While
+    /// the plugin link is Connected the handshake itself proves plugin availability,
+    /// so the kind component is pinned to `None` there (a later probe result must not
+    /// resend an otherwise identical sync).
     fn plugin_ready_key(
         &self,
         route: AudioRoute,
     ) -> (PluginLinkState, PluginInstallState, Option<bool>) {
         match route {
-            AudioRoute::ObsPlugin => (
-                self.plugin_link.state,
-                self.plugin_install.state,
-                self.obs.plugin_kind_available,
-            ),
+            AudioRoute::ObsPlugin => {
+                let kind = if self.plugin_link.state == PluginLinkState::Connected {
+                    None
+                } else {
+                    self.obs.plugin_kind_available
+                };
+                (self.plugin_link.state, self.plugin_install.state, kind)
+            }
             AudioRoute::Cable => (
                 PluginLinkState::Connected,
                 PluginInstallState::Current,
                 None,
             ),
         }
+    }
+
+    /// True when the plugin route may send an auto-sync: the handshake being
+    /// Connected proves the plugin is available, otherwise the worker's kind probe
+    /// must have reported at least once (waiting avoids a redundant sync that the
+    /// first observation would immediately supersede).
+    fn plugin_sync_ready(&self) -> bool {
+        self.plugin_link.state == PluginLinkState::Connected
+            || self.obs.plugin_kind_available.is_some()
     }
 
     /// Signature of the sync that would currently be sent (route, target/cleanup
@@ -965,16 +986,22 @@ impl Engine {
     fn invalidate_sync_requests(&mut self) {
         self.auto_sync.sync_generation = self.auto_sync.sync_generation.wrapping_add(1);
         self.auto_sync.sent_cleanup.clear();
+        self.auto_sync.sent_targets.clear();
+        self.auto_sync.retry_at = None;
     }
 
     fn set_auto_source_suppressed(&mut self, suppressed: bool) {
         self.auto_sync.suppressed = suppressed;
         self.obs.auto_source_suppressed = suppressed;
+        if suppressed {
+            self.auto_sync.retry_at = None;
+        }
     }
 
     fn clear_auto_source_error(&mut self) {
         self.obs.auto_source_error = None;
         self.auto_sync.last_auto_error_notice = None;
+        self.auto_sync.retry_at = None;
     }
 
     /// Records an auto-sync failure on `ObsState.auto_source_error` and surfaces one
@@ -1002,6 +1029,11 @@ impl Engine {
             return;
         }
         let route = self.settings.audio_route;
+        if route == AudioRoute::ObsPlugin && !self.plugin_sync_ready() {
+            // Wait for the first plugin-kind observation (or a connected handshake)
+            // before sending a plugin-route sync.
+            return;
+        }
         if self.settings.auto_manage_obs_source && !self.obs.scenes.is_empty() {
             let signature = self.auto_sync_signature();
             if self.auto_sync.last_signature.as_ref() == Some(&signature) {
@@ -1018,6 +1050,7 @@ impl Engine {
                 excluded_scenes: signature.excluded_scenes.clone(),
             });
             self.auto_sync.sent_cleanup = signature.cleanup_sources.clone();
+            self.auto_sync.sent_targets = signature.target_scenes.clone();
             self.auto_sync.last_signature = Some(signature);
         } else if !self.settings.auto_manage_obs_source {
             let excluded_scenes = self.active_excluded_scenes();
@@ -1050,6 +1083,7 @@ impl Engine {
                 excluded_scenes: signature.excluded_scenes.clone(),
             });
             self.auto_sync.sent_cleanup.clear();
+            self.auto_sync.sent_targets.clear();
             self.auto_sync.last_signature = Some(signature);
         } else {
             // Auto management is on but no scenes are known yet: nothing to sync.
@@ -1225,6 +1259,13 @@ impl Engine {
     fn on_tick(&mut self) {
         let now = Instant::now();
         self.process_deferred_cancels(now);
+        if self.auto_sync.retry_at.is_some_and(|retry_at| {
+            now >= retry_at && self.obs.connected && !self.auto_sync.suppressed
+        }) {
+            self.auto_sync.retry_at = None;
+            self.auto_sync.last_signature = None;
+            self.reconcile_auto_sources();
+        }
         if self.dirty.any() && now.duration_since(self.last_save) >= SAVE_DEBOUNCE {
             self.flush_saves();
             self.last_save = now;
@@ -1275,9 +1316,14 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// The playlist bound to the live scene (if any).
+    /// The playlist bound to the live scene (if any). An excluded live scene has
+    /// no active playlist: transport commands and auto-start must stay silent until
+    /// the scene is included again.
     fn live_playlist_id(&self) -> Option<PlaylistId> {
         let scene = self.live_scene.as_deref()?;
+        if self.scene_excluded(scene) {
+            return None;
+        }
         self.playlists
             .iter()
             .find(|p| p.scene.as_deref() == Some(scene))
@@ -3064,7 +3110,10 @@ impl Engine {
         self.consecutive_failures = 0;
         self.manual_stopped = true;
         self.playback.playlist_id = self.live_playlist_id();
-        self.playback.scene = self.live_scene.clone();
+        self.playback.scene = self
+            .live_scene
+            .clone()
+            .filter(|scene| !self.scene_excluded(scene));
         if was_active {
             self.log("info", "Stopped playback");
         }
@@ -3942,10 +3991,11 @@ impl Engine {
                     // Keep playing and keep `live_scene`: a reconnect that reports
                     // the same program scene must not restart or stop playback.
                     self.log("warn", format!("OBS disconnected: {reason}"));
+                    // Only a real transition refreshes installer status; repeated
+                    // identical backoff retries must not re-run discovery/context.
+                    self.sync_install_context();
+                    self.send_install(InstallCommand::Scan);
                 }
-                self.sync_install_context();
-                // Refresh plugin status for the disconnected session.
-                self.send_install(InstallCommand::Scan);
                 visible_change
             }
             ObsEvent::Scenes { scenes, current } => {
@@ -4054,7 +4104,9 @@ impl Engine {
                 if generation != self.auto_sync.sync_generation {
                     return false; // stale / superseded result
                 }
+                self.auto_sync.retry_at = None;
                 let sent_cleanup = std::mem::take(&mut self.auto_sync.sent_cleanup);
+                let sent_targets = std::mem::take(&mut self.auto_sync.sent_targets);
                 if ok {
                     if route == self.settings.audio_route {
                         // The cleanup entries carried by this request are confirmed.
@@ -4063,12 +4115,14 @@ impl Engine {
                             .retain(|source| !sent_cleanup.iter().any(|done| done == source));
                         self.clear_auto_source_error();
                         let mut presence_updated = false;
-                        // Optimistically record the newly added scenes as present so the
-                        // next poll confirms an already-accounted state (no echo sync).
-                        if !added_scenes.is_empty() {
+                        // Optimistically record every requested target scene as present
+                        // (not only the newly added ones) so an existing layout confirmed
+                        // by a no-change result never triggers a third echo sync when the
+                        // poll observes it. Disabled items keep their disabled flag.
+                        if !sent_targets.is_empty() {
                             let presence = &mut self.obs.source_presence;
                             presence.source_found = true;
-                            for scene in &added_scenes {
+                            for scene in &sent_targets {
                                 if !presence.present_scenes.iter().any(|known| known == scene) {
                                     presence.present_scenes.push(scene.clone());
                                 }
@@ -4111,11 +4165,16 @@ impl Engine {
                 } else {
                     // Keep the attempted signature: repeated triggers with identical
                     // inputs do not resend; a changed input (scenes, exclusions, plugin
-                    // readiness) retries automatically. Pending cleanup failures keep
-                    // their entries and retry on the next trigger instead.
-                    self.log("warn", format!("OBS source auto-sync: {message}"));
+                    // readiness) retries automatically. Cleanup failures arm a bounded
+                    // automatic retry and keep their pending entries.
+                    let new_message =
+                        self.auto_sync.last_auto_error_notice.as_deref() != Some(message.as_str());
+                    if new_message {
+                        self.log("warn", format!("OBS source auto-sync: {message}"));
+                    }
                     if cleanup_failed {
                         self.auto_sync.last_signature = None;
+                        self.auto_sync.retry_at = Some(Instant::now() + AUTO_SYNC_CLEANUP_RETRY);
                     }
                     self.set_auto_source_error(message);
                 }

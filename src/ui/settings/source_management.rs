@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use rune::{col, el, icon, row, text, Color, Cursor, El, Tx};
-use rune_kit::{Kit, Switch};
+use rune_kit::Kit;
 
 use super::super::theme::{Heights, Pal, Radius, Space};
 use super::super::widgets::{self, *};
@@ -73,9 +73,7 @@ impl SceneSourceStatus {
 /// True when `scene` has a bound playlist with at least one track (a "song-bearing"
 /// scene that automatic source management targets).
 pub(super) fn scene_has_songs(playlists: &[Playlist], scene: &str) -> bool {
-    playlists
-        .iter()
-        .any(|pl| pl.scene.as_deref() == Some(scene) && !pl.items.is_empty())
+    scene_track_count(playlists, scene) > 0
 }
 
 /// Number of tracks in `scene`'s bound playlist (0 when unbound or empty).
@@ -97,15 +95,28 @@ pub(super) fn scene_subline(in_obs: bool, track_count: usize) -> String {
     }
 }
 
-/// Summary of how many listed scenes are excluded ("No scenes excluded",
-/// "1 of 4 scenes excluded", "All 2 scenes excluded").
-pub(super) fn exclusions_summary(total: usize, excluded: usize) -> String {
-    match excluded {
-        0 => "No scenes excluded".to_string(),
-        n if total <= 1 => format!("{} excluded", widgets::plural(n, "scene")),
-        n if n >= total => format!("All {total} scenes excluded"),
-        n => format!("{n} of {total} scenes excluded"),
+/// Summary of excluded OBS scenes ("No scenes excluded", "1 of 4 scenes excluded",
+/// "All 2 scenes excluded"), with saved exclusions whose scene OBS no longer reports counted
+/// separately so stale names never inflate the OBS scene total.
+pub(super) fn exclusions_summary(obs_total: usize, obs_excluded: usize, stale: usize) -> String {
+    if obs_excluded == 0 {
+        return if stale > 0 {
+            format!("{} not in OBS", widgets::plural(stale, "saved exclusion"))
+        } else {
+            "No scenes excluded".to_string()
+        };
     }
+    let mut summary = if obs_total <= 1 {
+        format!("{} excluded", widgets::plural(obs_excluded, "scene"))
+    } else if obs_excluded >= obs_total {
+        format!("All {obs_total} scenes excluded")
+    } else {
+        format!("{obs_excluded} of {obs_total} scenes excluded")
+    };
+    if stale > 0 {
+        summary.push_str(&format!(" \u{00b7} {stale} not in OBS"));
+    }
+    summary
 }
 
 /// Scenes shown in the exclusion list: every OBS scene in order, followed by saved
@@ -149,6 +160,27 @@ pub(super) fn scene_source_status(
     SceneSourceStatus::Missing
 }
 
+/// Colored switch track shared by the Automatic source management toggle and each scene's
+/// Include/Exclude toggle.
+fn switch_track(p: &Pal, on: bool) -> El {
+    let mut track = row()
+        .w(Space::XXL)
+        .h(Space::LG)
+        .px(Space::XXS)
+        .radius(Radius::PILL)
+        .center_y()
+        .fill(if on { p.accent } else { p.card_hover })
+        .border(1.0, if on { p.accent } else { p.border });
+    if on {
+        track = track
+            .child(el().grow(1.0))
+            .child(dot(p.on_accent(), Space::MD));
+    } else {
+        track = track.child(dot(p.muted, Space::MD)).child(el().grow(1.0));
+    }
+    track
+}
+
 /// Polished Include/Exclude toggle for one scene row: a small switch track plus a label,
 /// selected/unselected wash, hover/press overlays, focusability, role="switch" + checked + label,
 /// and Enter/Space activation through `widgets::key_activate`.
@@ -180,21 +212,7 @@ fn scene_exclude_toggle(
     let toggle_fn: Rc<dyn Fn(&mut AppState)> = Rc::new(on_toggle);
     let on_press = Rc::clone(&toggle_fn);
     let on_key = Rc::clone(&toggle_fn);
-    let mut track = row()
-        .w(Space::XXL)
-        .h(Space::LG)
-        .px(Space::XXS)
-        .radius(Radius::PILL)
-        .center_y()
-        .fill(if excluded { p.accent } else { p.card_hover })
-        .border(1.0, if excluded { p.accent } else { p.border });
-    if excluded {
-        track = track
-            .child(el().grow(1.0))
-            .child(dot(p.on_accent(), Space::MD));
-    } else {
-        track = track.child(dot(p.muted, Space::MD)).child(el().grow(1.0));
-    }
+    let track = switch_track(p, excluded);
     let toggle = row()
         .key(key)
         .role("switch")
@@ -266,7 +284,7 @@ fn scene_exclusion_row(
         .any(|existing| existing == scene);
     let in_obs = snap.obs.scenes.iter().any(|existing| existing == scene);
     let track_count = scene_track_count(&snap.playlists, scene);
-    let has_songs = scene_has_songs(&snap.playlists, scene);
+    let has_songs = track_count > 0;
     let status = scene_source_status(
         scene,
         in_obs,
@@ -383,15 +401,37 @@ fn auto_source_paused_row(k: &Kit, p: &Pal) -> El {
 pub(super) fn auto_source_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) -> El {
     let st = s.settings();
     let on = st.auto_manage_obs_source;
-    let manage_switch = Switch::new(on)
+    let toggle_fn: Rc<dyn Fn(&mut AppState)> = Rc::new(move |s: &mut AppState| {
+        let next = !on;
+        s.update_settings(move |st| st.auto_manage_obs_source = next);
+    });
+    let on_press = Rc::clone(&toggle_fn);
+    let on_key = Rc::clone(&toggle_fn);
+    let manage_switch = row()
+        .key("obs-auto-source-manage")
+        .role("switch")
         .label("Automatic source management")
-        .hide_label()
-        .on_toggle(move |s: &mut AppState| {
-            let next = !on;
-            s.update_settings(move |st| st.auto_manage_obs_source = next);
+        .checked(on)
+        .help(if on {
+            "Pause automatic OBS source placement and cleanup"
+        } else {
+            "Enable automatic OBS source placement and cleanup"
         })
-        .build(k)
-        .key("obs-auto-source-manage");
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(Heights::SETTINGS_BUTTON_SM)
+        .px(Space::SM)
+        .center_y()
+        .shrink()
+        .radius(Radius::PILL)
+        .hover(p.hover())
+        .press(p.press())
+        .on_press(move |s: &mut AppState| on_press(s))
+        .child(switch_track(p, on));
+    let manage_switch =
+        widgets::key_activate(manage_switch, move |s: &mut AppState, _tx: &mut Tx| {
+            on_key(s)
+        });
     let mut body = col()
         .w_full()
         .min_w(0.0)
@@ -424,15 +464,26 @@ pub(super) fn auto_source_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) 
 /// live presence/status and an Include/Exclude switch per scene.
 pub(super) fn scene_exclusions_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snapshot) -> El {
     let st = s.settings();
+    let is_excluded = |scene: &str| {
+        st.source_excluded_scenes
+            .iter()
+            .any(|existing| existing.as_str() == scene)
+    };
     let listed = exclusion_scenes(&snap.obs.scenes, &st.source_excluded_scenes);
-    let excluded_count = listed
+    let obs_excluded = snap
+        .obs
+        .scenes
+        .iter()
+        .filter(|scene| is_excluded(scene.as_str()))
+        .count();
+    let stale_excluded = listed
         .iter()
         .filter(|scene| {
-            st.source_excluded_scenes
-                .iter()
-                .any(|existing| existing == *scene)
+            !snap.obs.scenes.iter().any(|existing| existing == *scene)
+                && is_excluded(scene.as_str())
         })
         .count();
+    let has_excluded = obs_excluded > 0 || stale_excluded > 0;
     let mut header = row().w_full().min_w(0.0).gap(Space::SM).center_y().child(
         text("Scene exclusions")
             .key("obs-scene-exclusions-title")
@@ -442,7 +493,6 @@ pub(super) fn scene_exclusions_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snaps
             .min_w(0.0),
     );
     if !listed.is_empty() {
-        let has_excluded = excluded_count > 0;
         header = header.child(
             row()
                 .h(Heights::STATUS_PILL)
@@ -464,15 +514,19 @@ pub(super) fn scene_exclusions_card(s: &AppState, k: &Kit, p: &Pal, snap: &Snaps
                     },
                 )
                 .child(
-                    text(exclusions_summary(listed.len(), excluded_count))
-                        .key("obs-scene-exclusions-count")
-                        .font(k.ty.small_medium)
-                        .color(if has_excluded {
-                            p.accent_text()
-                        } else {
-                            p.muted
-                        })
-                        .nowrap(),
+                    text(exclusions_summary(
+                        snap.obs.scenes.len(),
+                        obs_excluded,
+                        stale_excluded,
+                    ))
+                    .key("obs-scene-exclusions-count")
+                    .font(k.ty.small_medium)
+                    .color(if has_excluded {
+                        p.accent_text()
+                    } else {
+                        p.muted
+                    })
+                    .nowrap(),
                 ),
         );
     }
@@ -677,12 +731,24 @@ mod tests {
     }
 
     #[test]
-    fn exclusions_summary_counts_listed_scenes() {
-        assert_eq!(exclusions_summary(4, 0), "No scenes excluded");
-        assert_eq!(exclusions_summary(4, 1), "1 of 4 scenes excluded");
-        assert_eq!(exclusions_summary(4, 2), "2 of 4 scenes excluded");
-        assert_eq!(exclusions_summary(4, 4), "All 4 scenes excluded");
-        assert_eq!(exclusions_summary(1, 1), "1 scene excluded");
-        assert_eq!(exclusions_summary(0, 0), "No scenes excluded");
+    fn exclusions_summary_counts_obs_scenes_and_stale_ones_separately() {
+        assert_eq!(exclusions_summary(4, 0, 0), "No scenes excluded");
+        assert_eq!(exclusions_summary(4, 1, 0), "1 of 4 scenes excluded");
+        assert_eq!(exclusions_summary(4, 2, 0), "2 of 4 scenes excluded");
+        assert_eq!(exclusions_summary(4, 4, 0), "All 4 scenes excluded");
+        assert_eq!(exclusions_summary(1, 1, 0), "1 scene excluded");
+        assert_eq!(exclusions_summary(0, 0, 0), "No scenes excluded");
+        // Stale saved exclusions are reported separately and never inflate the OBS total.
+        assert_eq!(
+            exclusions_summary(4, 1, 1),
+            "1 of 4 scenes excluded \u{00b7} 1 not in OBS"
+        );
+        assert_eq!(
+            exclusions_summary(4, 4, 1),
+            "All 4 scenes excluded \u{00b7} 1 not in OBS"
+        );
+        assert_eq!(exclusions_summary(4, 0, 1), "1 saved exclusion not in OBS");
+        assert_eq!(exclusions_summary(0, 0, 1), "1 saved exclusion not in OBS");
+        assert_eq!(exclusions_summary(0, 0, 2), "2 saved exclusions not in OBS");
     }
 }

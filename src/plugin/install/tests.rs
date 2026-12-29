@@ -3567,6 +3567,66 @@ fn worker_automatic_pending_apply_never_prompts_for_elevation() {
 }
 
 #[test]
+fn health_tick_refreshes_view_while_pending_is_blocked_on_elevation() {
+    let fx = Fixture::new("w-health-blocked-pending");
+    let target = fx.portable_target();
+    let fs = Arc::new(FaultFs::new().with_deny_create(&key(&target)));
+    let mut worker = fx.worker_with_fs(fs, Some(fx.user_path_str()));
+    let _ = worker.startup();
+    fx.set_running(601, Some("\"obs64.exe\" --portable"));
+    let _ = worker.handle(InstallCommand::Context(fx.ctx(true, true, false)));
+    let ev = worker.handle(InstallCommand::InstallOrUpdate);
+    assert_eq!(last_view(&ev).state, PluginInstallState::UpdateDeferred);
+    assert_eq!(last_view(&ev).pending, Some(PendingPluginAction::Install));
+
+    // OBS exits: automatic apply is denied, remaining pending + NeedsElevation blocked.
+    locks(&fx).env.running.clear();
+    let ev = worker.on_tick();
+    assert_eq!(last_view(&ev).state, PluginInstallState::NeedsElevation);
+    assert_eq!(last_view(&ev).pending, Some(PendingPluginAction::Install));
+    assert!(
+        !worker.has_pending(),
+        "blocked pending uses the health poll, not the pending poll"
+    );
+    assert_eq!(locks(&fx).helper_calls.len(), 0);
+
+    // OBS opens again while the pending action is blocked: health tick detects the
+    // running transition and emits a fresh view without clearing pending/override.
+    let disc_before = locks(&fx).discovery_calls;
+    fx.set_running(602, Some("\"obs64.exe\" --portable"));
+    let ev = worker.on_health_tick();
+    assert!(locks(&fx).discovery_calls > disc_before);
+    let views = view_events(&ev);
+    assert_eq!(
+        views.len(),
+        1,
+        "blocked pending must not suppress health views"
+    );
+    let v = last_view(&ev);
+    assert_eq!(v.pending, Some(PendingPluginAction::Install));
+    assert_eq!(v.state, PluginInstallState::NeedsElevation);
+    assert!(v.obs.iter().any(|o| o.running));
+    assert!(log_events(&ev).is_empty());
+    assert!(notice_events(&ev).is_empty());
+
+    // An external file change while OBS stays running is reflected too.
+    write_file(&target.join(OBS_DLL), b"EXTERNAL-DLL");
+    let ev = worker.on_health_tick();
+    assert_eq!(view_events(&ev).len(), 1);
+    let v = last_view(&ev);
+    assert_eq!(v.pending, Some(PendingPluginAction::Install));
+    assert_eq!(v.state, PluginInstallState::NeedsElevation);
+    assert!(v.targets.iter().any(|t| t.path == target && t.present));
+
+    // Read-only: no apply/elevation/UAC, marker and staging remain untouched.
+    assert_eq!(read_file(&target.join(OBS_DLL)), "EXTERNAL-DLL");
+    assert_eq!(locks(&fx).helper_calls.len(), 0);
+    assert!(marker_exists(&fx));
+    assert!(staging_dir(&fx.config_dir).join(OBS_DLL).exists());
+    assert!(!worker.has_pending());
+}
+
+#[test]
 fn worker_handle_shutdown_joins_idle_and_pending_workers_quickly() {
     // Idle worker.
     let fx = Fixture::new("w-shutdown-idle");
@@ -4840,6 +4900,38 @@ fn health_tick_is_read_only_and_never_installs_restarts_or_elevates() {
     assert_eq!(read_file(&fx.payload_dir.join(OBS_DLL)), "NEW-DLL");
     assert_eq!(read_file(&fx.payload_dir.join("LICENSE")), "NEW-LICENSE");
     assert_eq!(read_file(&fx.payload_dir.join("README.txt")), "NEW-README");
+}
+
+#[test]
+fn scan_updates_obs_running_tracking_so_next_health_tick_skips_discovery() {
+    let fx = Fixture::new("w-scan-health-tracking");
+    let mut worker = fx.worker_user();
+    let _ = worker.startup();
+
+    fx.set_running(731, Some("\"obs64.exe\" --portable"));
+    let disc_before = locks(&fx).discovery_calls;
+    let ev = worker.handle(InstallCommand::Scan);
+    assert!(locks(&fx).discovery_calls > disc_before);
+    assert!(last_view(&ev).obs.iter().any(|o| o.running));
+    let disc_after_scan = locks(&fx).discovery_calls;
+
+    // OBS kept running: the scan already updated health tracking, so the next tick
+    // performs no redundant discovery and emits nothing.
+    let ev = worker.on_health_tick();
+    assert_eq!(
+        locks(&fx).discovery_calls,
+        disc_after_scan,
+        "health tick should reuse the scan's discovery state"
+    );
+    assert!(view_events(&ev).is_empty());
+
+    // The closed transition still refreshes once and clears running flags.
+    locks(&fx).env.running.clear();
+    let ev = worker.on_health_tick();
+    assert!(locks(&fx).discovery_calls > disc_after_scan);
+    let views = view_events(&ev);
+    assert_eq!(views.len(), 1);
+    assert!(!views[0].obs[0].running);
 }
 
 #[test]

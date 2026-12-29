@@ -2167,6 +2167,7 @@ impl Worker {
                 &mut removed_scenes,
                 &mut removed_by_name,
                 &mut failures,
+                &mut cleanup_failed,
             )?;
         }
 
@@ -2343,8 +2344,9 @@ impl Worker {
 
     /// Removes top-level scene items of the active source `name` from every excluded
     /// scene. Never creates an input or scene item and never deletes inputs; failures
-    /// are collected in `failures` (making the sync not ok) while the remaining
-    /// scenes/items are still attempted.
+    /// are collected in `failures` (making the sync not ok) and set `cleanup_failed`
+    /// so the engine can retry automatically, while the remaining scenes/items are
+    /// still attempted.
     #[allow(clippy::too_many_arguments)]
     fn cleanup_excluded_scenes(
         &mut self,
@@ -2355,6 +2357,7 @@ impl Worker {
         removed_scenes: &mut Vec<String>,
         removed_by_name: &mut Vec<(String, Vec<String>)>,
         failures: &mut Vec<String>,
+        cleanup_failed: &mut bool,
     ) -> Result<(), SessionExit> {
         let mut source_removed: Vec<String> = Vec::new();
         for scene in excluded_scenes {
@@ -2366,6 +2369,7 @@ impl Worker {
             ) {
                 CallResult::Ok(response) => protocol::parse_scene_items(&response.data),
                 CallResult::Failed(response) => {
+                    *cleanup_failed = true;
                     failures.push(format!(
                         "could not check excluded \u{201c}{scene}\u{201d}: {}",
                         response.error_text()
@@ -2373,6 +2377,7 @@ impl Worker {
                     continue;
                 }
                 CallResult::Timeout => {
+                    *cleanup_failed = true;
                     failures.push(format!(
                         "could not check excluded \u{201c}{scene}\u{201d}: OBS did not answer GetSceneItemList in time"
                     ));
@@ -2394,12 +2399,14 @@ impl Worker {
                         }
                     }
                     CallResult::Failed(response) => {
+                        *cleanup_failed = true;
                         failures.push(format!(
                             "could not remove '{name}' from excluded \u{201c}{scene}\u{201d}: {}",
                             response.error_text()
                         ));
                     }
                     CallResult::Timeout => {
+                        *cleanup_failed = true;
                         failures.push(format!(
                             "could not remove '{name}' from excluded \u{201c}{scene}\u{201d}: OBS did not answer RemoveSceneItem in time"
                         ));

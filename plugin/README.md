@@ -79,31 +79,47 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   probes); on OBS open/close transitions it rescans discovery; while OBS is running it
   rebuilds the plugin view cheaply from target DLL presence and emits a `View` only when
   changed. A health tick never stages/applies plugin changes, writes, logs, notices,
-  elevates or restarts anything. The OBS worker probes `GetInputKindList` right after
+  elevates or restarts anything, but it keeps running read-only checks while a pending
+  action is blocked on `NeedsElevation` (skipped only on shutdown/before the first scan);
+  `rescan()` updates `obs_running_last` so an engine-triggered `Scan` does not cause an
+  extra discovery pass on the next health tick. The OBS worker probes `GetInputKindList` right after
   connect and every 2 s while connected (`PLUGIN_KIND_POLL_INTERVAL`, bounded per-request
   timeout), emitting `PluginKindObserved { available }` only on change/first probe;
   `UnknownRequestType` disables the probe for the session and emits `false` once; generic
   failures/timeouts are silent. `ObsState.plugin_kind_available: Option<bool>` is
   runtime-only (`None` unknown/disconnected, `Some(true)` OBS lists the plugin kind,
   `Some(false)` connected but not listed) and cleared on disconnect. The engine handles
-  changes (retries auto-sync because it is part of plugin readiness), sends read-only
-  `InstallCommand::Scan` on connect/disconnect and skips publishing duplicate/unchanged
-  `View` events. UI plugin details/wizard/checklist/Done use one coherent health summary
-  combining files, OBS loaded detection and pipe communication (`Files: …`, `OBS: plugin
-  loaded` / `plugin not loaded` / `checking…` / `connect to check`, `Source: connected` /
-  `Source: waiting for a source` / older plugin etc.) with the same health chips row in
-  the details card and wizard plugin step; status `Loaded in OBS — waiting for a source`.
-  The setup-progress plugin step completes from a healthy current handshake with ready
-  files OR OBS reporting the plugin kind loaded with ready files (Current/NewerCompatible/
-  NoHandshake, no unhealthy handshake), so setup can advance before a source creates the
-  pipe handshake. The details card has a status block (primary status + chips + detail),
-  balanced Show/Hide install details toggle + Uninstall row, then Target folders / OBS
-  installations sections.
+  changes (retries auto-sync because it is part of plugin readiness, pinned out of the
+  signature while the link is Connected), sends read-only `InstallCommand::Scan` on
+  connect/disconnect only for a real transition (`was_connected || reason_changed`; repeated
+  identical `Disconnected` backoff retries do not rescan) and skips publishing
+  duplicate/unchanged `View` events. UI plugin details/wizard/checklist/Done use one
+  coherent health summary combining files, OBS loaded detection and pipe communication
+  (`Files: …`, `OBS: plugin loaded` / `plugin not loaded` / `checking…` / `connect to
+  check`, `Source: connected` / `Source: waiting for a source` / older plugin etc.) with the
+  same health chips row in the details card and wizard plugin step; status `Loaded in OBS —
+  waiting for a source`. The setup-progress plugin step completes from a healthy current
+  handshake with ready files OR OBS reporting the plugin kind loaded with ready files
+  (Current/NewerCompatible/NoHandshake, no unhealthy handshake), so setup can advance before
+  a source creates the pipe handshake. A healthy current handshake with no pending action
+  overrides lagging installer discovery (`Missing`/`NoHandshake`/`Outdated`): plugin step
+  done, Done tile pill `Connected` (Ok), Continue unblocked, while the Files chip remains
+  `Files: installed` (`plugin_files_chip` behavior preserved); unhealthy/outdated/
+  incompatible/error/working/pending states keep their own status, and an older handshake
+  still needs the plugin update. The `NoHandshake` button label is `Reinstall plugin` (not
+  `Install plugin`) and non-primary when not actionable; incompatible guidance is `Update
+  the app, or uninstall and reinstall the plugin` (helper/tooltip aligned). The details
+  card has a status block (primary status + chips + detail), balanced Show/Hide install
+  details toggle + Uninstall row, then Target folders / OBS installations sections.
 - **Automatic source management & exclusions (schema v9):** `auto_manage_obs_source`
   (default on; separate switch-only Automatic source management card
   `obs-auto-source-card`/`obs-auto-source-manage`) + `source_excluded_scenes` (separate
   Scene exclusions card `obs-scene-exclusions-card` with rows, status badges, switch-style
-  Include/Exclude `obs-source-exclude-*`, summary, offline/stale handling). Audio tracks
+  Include/Exclude `obs-source-exclude-*`, summary separating stale saved exclusions from
+  OBS totals e.g. `1 of 4 scenes excluded · 1 not in OBS` and stale-only `1 saved exclusion
+  not in OBS` / `2 saved exclusions not in OBS`, offline/stale handling; Library "Add to…"
+  placeholder is `No visible scene playlists` when playlists exist but all are excluded,
+  still `No playlists yet` when none). Audio tracks
   were removed in schema v9: `obs_source_audio_tracks` no longer exists (older v8 files
   carrying it load cleanly and the unknown field is dropped on next save); the app never
   calls `SetInputAudioTracks`/`GetInputAudioTracks` and the source keeps OBS defaults.
@@ -114,16 +130,25 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   they are hidden from the Scenes panel, Scene Playlist selection/panel and Library
   "Add to…" menu, play silent in the engine when OBS switches to them (save old position,
   fade/stop old voice with scene-transition semantics, clear playback bindings/active
-  runtime, keep `live_scene` internally, never start the excluded playlist; un-excluding
-  the live scene reactivates per `on_enter`; unrelated settings edits do not reactivate),
-  and the app's active exact-name source is removed from them via
+  runtime, keep `live_scene` internally, never start the excluded playlist; while the live
+  scene is excluded `live_playlist_id()` is `None`, so transport commands/media keys/tray/
+  shortcuts cannot activate or retain its playlist and `Stop` leaves `playback.scene` unset;
+  un-excluding the live scene reactivates per `on_enter`; unrelated settings edits do not
+  reactivate), and the app's active exact-name source is removed from them via
   `SyncAutoSources.excluded_scenes` (filtered to current OBS scenes in OBS order; stale
-  names never sent) without creating/deleting inputs (failures collected as `ok: false`).
-  On natural triggers the engine sends `ObsCommand::SyncAutoSources { generation, route,
-  target_scenes, cleanup_scenes, cleanup_sources, excluded_scenes }` (deduped by signature
-  incl. filtered exclusions and plugin readiness/`plugin_kind_available`; monotonic
-  generation; stale `AutoSourcesSynced` ignored and superseded queued syncs skipped by the
-  worker). While auto management is ON the full sync carries the excluded list; while OFF
+  names never sent) without creating/deleting inputs (failures collected as `ok: false`
+  and set `cleanup_failed: true`). On natural triggers the engine sends
+  `ObsCommand::SyncAutoSources { generation, route, target_scenes, cleanup_scenes,
+  cleanup_sources, excluded_scenes }` (deduped by signature incl. filtered exclusions and
+  plugin readiness/`plugin_kind_available`; on the plugin route sync waits for the first
+  `PluginKindObserved` or Connected handshake, whichever comes first, and pins the kind
+  component out of the signature while the link is Connected, so initial connect sends one
+  sync; monotonic generation; stale `AutoSourcesSynced` ignored and superseded queued syncs
+  skipped by the worker). On success all scenes in the sent request's `target_scenes` are
+  optimistically marked present (not just `added_scenes`; disabled items keep their flag)
+  to avoid a redundant poll-triggered third sync on reconnects/satisfied layouts; auto-start
+  still uses only genuinely `added_scenes` and poll-reported missing scenes still resend.
+  While auto management is ON the full sync carries the excluded list; while OFF
   and exclusions exist the engine sends a cleanup-only sync (empty target/cleanup/cleanup
   sources + excluded list) so exclusion still removes the active source without placing
   it anywhere; with OFF and no exclusions it sends nothing. Pending cleanup keeps exact
@@ -132,8 +157,11 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   changes accumulate, returning to a route cancels its pending cleanup; cleanup runs once
   the active source is ensured or no longer needed (runs even with empty targets without
   creating inputs), verifies kind via `GetInputList`, never deletes inputs, missing input
-  is confirmed no-op, wrong-kind left alone; cleanup failures return `ok: false` with
-  `cleanup_failed: true` and keep entries for retry. Limitation: stale inactive-route/
+  is confirmed no-op, wrong-kind left alone; cleanup failures (including excluded-scene
+  cleanup failures) return `ok: false` with `cleanup_failed: true`, keep pending cleanup
+  entries, clear the signature, dedupe repeated identical warn logs, keep the deduped warning/error, and arm
+  an automatic retry after ~3 s (`AUTO_SYNC_CLEANUP_RETRY`, cleared on success/route/name
+  change/disconnect/suppression/invalidation). Limitation: stale inactive-route/
   old-name items in scenes excluded at cleanup time (or appearing later) are not
   retroactively cleaned after confirmation (excluded cleanup applies the active exact-name
   source to current OBS excluded scenes). With the plugin route the worker requires the
@@ -177,7 +205,7 @@ v9). VB-Cable remains an optional route; preview/tone mixers stay on Cable and
   `crate::plugin::PROTOCOL_VERSION` and `compare_spoken_version`.
 - **Manual trigger only (no auto-install/auto-upgrade):** discovery, install, upgrade and
   uninstall start only from a click in Settings → OBS:
-  - **Install plugin / Update plugin / Reinstall plugin** (label follows state) — discovery (running OBS, registry, default
+  - **Install plugin / Update plugin / Reinstall plugin** (label follows state; `NoHandshake` shows **Reinstall plugin**, non-primary when not actionable; incompatible guidance is `Update the app, or uninstall and reinstall the plugin`) — discovery (running OBS, registry, default
     `%ProgramFiles%\obs-studio`, saved folder), validate OBS 33+ and bundled payload, clean
     legacy owned copies, stage/apply/rollback. With OBS running connected and idle it may
     gracefully close (WM_CLOSE, wait ≤15 s; never force-killed) and relaunch OBS; while OBS is
@@ -481,7 +509,28 @@ reworked Plugin details status block/chips/Show-Hide install details + Uninstall
 split Automatic source management and Scene exclusions cards; excluded scenes hidden
 (Scenes/Scene Playlist/Library Add to…), silent, and active source removed from them
 (`SyncAutoSources.excluded_scenes`, cleanup-only sync when auto off); automatic placement
-keeps an existing placed source when a playlist becomes empty; `cargo test --lib` **802
+keeps an existing placed source when a playlist becomes empty. **Blind-review fixes in the
+same 2026-12-29 pass:** excluded live scene `live_playlist_id()` is `None` so transport/
+media keys/tray/shortcuts no-op (`Stop` leaves `playback.scene` unset); plugin-route
+auto-sync waits for first `PluginKindObserved` or Connected handshake (kind pinned out of
+the signature while Connected) so initial connect sends one sync; successful sync
+optimistically marks all sent `target_scenes` present (auto-start still only genuinely
+`added_scenes`; poll-reported missing scenes resend); cleanup/excluded-cleanup failures set
+`cleanup_failed`, clear the signature, dedupe repeated identical warn logs and arm an
+automatic ~3 s retry (`AUTO_SYNC_CLEANUP_RETRY`, cleared on success/route/name change/
+disconnect/suppression/invalidation); repeated identical `Disconnected` retries no longer
+send installer context/`Scan` (only `was_connected || reason_changed`); installer health
+tick keeps read-only checks while pending is blocked on `NeedsElevation` and `rescan()`
+updates `obs_running_last`; healthy current handshake with no pending action overrides
+lagging discovery (`Missing`/`NoHandshake`/`Outdated`) for plugin step/Done `Connected`/
+Continue while Files chip stays `Files: installed`; `NoHandshake` label `Reinstall plugin`
+(non-primary when not actionable), incompatible guidance `Update the app, or uninstall and
+reinstall the plugin`; exclusions summary separates stale saved exclusions (`1 of 4 scenes
+excluded · 1 not in OBS`; stale-only `1 saved exclusion not in OBS` / `2 saved exclusions
+not in OBS`) and Library Add-to… placeholder is `No visible scene playlists` when all
+playlists are excluded; `fix_selected_scene` once per poll (borrowing, no per-poll
+allocation), `scene_has_songs` from `scene_track_count > 0`, Help places exclusions in the
+`Scene exclusions` card under Manage & details. `cargo test --lib` **812
 passed / 5 ignored**, UI smoke **70 scenes / 140 runs** all pass (removed
 `demo-audio-tracks-empty`; added `demo-excluded-main`, `demo-plugin-loaded-waiting`),
 fmt/clippy clean; release idle not re-measured on this build yet. Local stub-OBS plugin

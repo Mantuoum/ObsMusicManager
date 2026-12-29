@@ -35,6 +35,19 @@ fn add_menu_playlists<'a>(settings: &Settings, playlists: &'a [Playlist]) -> Vec
         .collect()
 }
 
+/// Disabled placeholder shown when the Library "Add to…" menu has no visible entries: say
+/// when playlists exist but every scene playlist is hidden by scene exclusions.
+fn add_menu_placeholder(
+    all_playlists: &[Playlist],
+    visible_playlists: &[&Playlist],
+) -> &'static str {
+    if visible_playlists.is_empty() && !all_playlists.is_empty() {
+        "No visible scene playlists"
+    } else {
+        "No playlists yet"
+    }
+}
+
 /// Payload of an in-app drag from the Library panel (a track row/card or the current
 /// selection) so the Scene Playlist panel can add those tracks on drop.
 #[derive(Clone, Debug)]
@@ -756,7 +769,8 @@ pub fn panel(s: &AppState, k: &Kit, p: &Pal, layer: &RefCell<Vec<El>>) -> El {
             });
         let visible_playlists = add_menu_playlists(s.settings(), &snap.playlists);
         if visible_playlists.is_empty() {
-            add_menu = add_menu.item(MenuItem::new("No playlists yet").disabled(true));
+            let placeholder = add_menu_placeholder(&snap.playlists, &visible_playlists);
+            add_menu = add_menu.item(MenuItem::new(placeholder).disabled(true));
         } else {
             for pl in visible_playlists {
                 let pid = pl.id;
@@ -1240,6 +1254,20 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(remaining, vec![4]);
+
+        // Placeholder copy distinguishes truly no playlists from all hidden by exclusions.
+        assert_eq!(add_menu_placeholder(&[], &[]), "No playlists yet");
+        let scene_playlists = vec![pl(1, Some("Scene 1"))];
+        let all_excluded = Settings {
+            source_excluded_scenes: vec!["Scene 1".into()],
+            ..Settings::default()
+        };
+        let visible = add_menu_playlists(&all_excluded, &scene_playlists);
+        assert!(visible.is_empty());
+        assert_eq!(
+            add_menu_placeholder(&scene_playlists, &visible),
+            "No visible scene playlists"
+        );
     }
 
     #[test]

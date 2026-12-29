@@ -1139,41 +1139,51 @@ pub fn selected_playlist(s: &AppState) -> Option<&Playlist> {
 /// Pure selection rule behind [`fix_selected_scene`]: keep `selected` when it is a reported,
 /// non-excluded scene; else fall back to `current` when reported and not excluded; else the
 /// first non-excluded scene in OBS order; else `None`.
-fn valid_selected_scene(
-    selected: Option<&str>,
-    scenes: &[String],
-    current: Option<&str>,
+fn valid_selected_scene<'a>(
+    selected: Option<&'a str>,
+    scenes: &'a [String],
+    current: Option<&'a str>,
     excluded: &[String],
-) -> Option<String> {
+) -> Option<&'a str> {
     let visible = |scene: &str| {
         scenes.iter().any(|x| x.as_str() == scene) && !excluded_contains(excluded, scene)
     };
     if let Some(sel) = selected.filter(|scene| visible(scene)) {
-        return Some(sel.to_string());
+        return Some(sel);
     }
     if let Some(cur) = current.filter(|scene| visible(scene)) {
-        return Some(cur.to_string());
+        return Some(cur);
     }
     scenes
         .iter()
         .find(|scene| !excluded_contains(excluded, scene.as_str()))
-        .cloned()
+        .map(String::as_str)
 }
 
 /// Keeps `selected_scene` on a visible, non-excluded OBS scene (using the optimistic settings
 /// overlay so a just-toggled exclusion applies at once), clearing `selected_playlist_item`
-/// whenever the selection changes. Returns true when it changed.
+/// whenever the selection changes. Returns true when it changed. Borrows the resolved scene
+/// and only allocates a new string when the selection actually changes.
 fn fix_selected_scene(s: &mut AppState) -> bool {
-    let next = {
+    let (changed, next) = {
         let snap = &s.last_snapshot;
-        valid_selected_scene(
+        let next = valid_selected_scene(
             s.selected_scene.as_deref(),
             &snap.obs.scenes,
             snap.obs.current_scene.as_deref(),
             &s.settings().source_excluded_scenes,
+        );
+        let changed = s.selected_scene.as_deref() != next;
+        (
+            changed,
+            if changed {
+                next.map(str::to_string)
+            } else {
+                None
+            },
         )
     };
-    if s.selected_scene != next {
+    if changed {
         s.selected_scene = next;
         // A selection belongs to the playlist of the scene it was made in; never carry it
         // across a snapshot/auto-driven scene change.
@@ -1733,7 +1743,6 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
 
-        fix_selected_scene(s);
         sync_drafts(s);
 
         // If the group chosen in the Library "Show" filter disappeared (deleted group, snapshot
@@ -1799,7 +1808,8 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     }
 
     // Keep the selected scene visible against the latest snapshot and optimistic exclusions
-    // (e.g. toggling an exclusion in Settings hides that scene at once).
+    // (e.g. toggling an exclusion in Settings hides that scene at once), after the pending
+    // settings overlay has been reconciled so both paths use the same resolved settings.
     if fix_selected_scene(s) {
         changed = true;
     }
@@ -3737,26 +3747,26 @@ mod tests {
         // A valid visible selection stays even when the live scene differs.
         assert_eq!(
             valid_selected_scene(Some("Scene 3"), &scenes, Some("Scene 1"), &excluded),
-            Some("Scene 3".to_string())
+            Some("Scene 3")
         );
         // An excluded selection falls back to the current scene when it is visible.
         assert_eq!(
             valid_selected_scene(Some("Scene 2"), &scenes, Some("Scene 1"), &excluded),
-            Some("Scene 1".to_string())
+            Some("Scene 1")
         );
         // An excluded current scene falls back to the first visible scene in OBS order.
         assert_eq!(
             valid_selected_scene(Some("Scene 2"), &scenes, Some("Scene 2"), &excluded),
-            Some("Scene 1".to_string())
+            Some("Scene 1")
         );
         // Missing selections and current scenes are treated as invalid.
         assert_eq!(
             valid_selected_scene(Some("Gone"), &scenes, Some("Scene 2"), &excluded),
-            Some("Scene 1".to_string())
+            Some("Scene 1")
         );
         assert_eq!(
             valid_selected_scene(None, &scenes, Some("Gone"), &excluded),
-            Some("Scene 1".to_string())
+            Some("Scene 1")
         );
         // Nothing selectable -> None (all scenes excluded, or no scenes reported).
         assert_eq!(
